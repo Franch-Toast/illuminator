@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, infra_optimize]
+    branches: [main, master, infra_optimize, architecture_optimize]
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -94,6 +94,72 @@ jobs:
             bazel-testlogs/**/test.xml
           retention-days: 7
 
+  cli-smoke:
+    name: "CLI Smoke"
+    needs: backend-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.14.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}
+          repository-cache: true
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
+
+      - name: Run demo pipeline
+        run: bazel run //src/cli:illuminator -- demo --duration 1
+
+      - name: Run config-driven pipelines for 2s
+        run: |
+          bazel run //src/cli:illuminator -- \
+            run --config "$PWD/illuminator.yaml.example" --duration 2
+
+  ebpf-build:
+    name: "eBPF Skeleton Build (no attach)"
+    needs: backend-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.14.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-ebpf
+          repository-cache: true
+
+      - name: Install eBPF toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev \
+            clang llvm linux-tools-common linux-tools-generic python3
+          BPFTOOL="$(find /usr/lib/linux-tools -name bpftool -type f | head -n1)"
+          if [ -z "$BPFTOOL" ]; then
+            echo "::error::bpftool not found"; exit 1
+          fi
+          sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
+          bpftool version
+
+      - name: Build BPF probe and skeleton
+        run: |
+          bazel build //src/plugin/sources:on_cpu_profile --config=ebpf \
+            --action_env=BPF_BPFTOOL=/usr/local/bin/bpftool
+
   # ===========================================================
   # Layer 2 — Deep Checks (PR only)
   # ===========================================================
@@ -155,6 +221,11 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends \
             libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
 
+      # 新内核默认 mmap_rnd_bits=32，GCC TSAN 运行时会报
+      # "unexpected memory mapping"；降到 28 是上游推荐的工作区。
+      - name: Relax ASLR entropy for TSan
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
       - name: Run tests with ThreadSanitizer
         run: bazel test //src/... --config=tsan --test_output=errors
         env:
@@ -178,6 +249,8 @@ jobs:
     needs:
       - backend-build
       - backend-test
+      - cli-smoke
+      - ebpf-build
       - sanitizer-asan
       - sanitizer-tsan
     runs-on: ubuntu-22.04
@@ -187,12 +260,16 @@ jobs:
           echo "=== Job Results ==="
           echo "backend-build:  ${{ needs.backend-build.result }}"
           echo "backend-test:   ${{ needs.backend-test.result }}"
+          echo "cli-smoke:      ${{ needs.cli-smoke.result }}"
+          echo "ebpf-build:     ${{ needs.ebpf-build.result }}"
           echo "sanitizer-asan: ${{ needs.sanitizer-asan.result }}"
           echo "sanitizer-tsan: ${{ needs.sanitizer-tsan.result }}"
 
           # Layer-1 jobs must succeed
           if [[ "${{ needs.backend-build.result }}" != "success" ]] || \
-             [[ "${{ needs.backend-test.result }}" != "success" ]]; then
+             [[ "${{ needs.backend-test.result }}" != "success" ]] || \
+             [[ "${{ needs.cli-smoke.result }}" != "success" ]] || \
+             [[ "${{ needs.ebpf-build.result }}" != "success" ]]; then
             echo "::error::One or more Layer-1 CI jobs failed"
             exit 1
           fi

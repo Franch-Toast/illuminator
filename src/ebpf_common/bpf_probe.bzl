@@ -52,7 +52,7 @@ def bpf_skeleton(name, src, arch = "x86"):
         srcs = [":" + name + "_bpf"],
         outs = [name + ".skel.h"],
         cmd = """
-            BPFTOOL=$$(command -v bpftool || echo /usr/sbin/bpftool)
+            BPFTOOL=$${{BPF_BPFTOOL:-$$(command -v bpftool || echo /usr/sbin/bpftool)}}
             $$BPFTOOL gen skeleton $(location :{name}_bpf) > $@
         """.format(name = name),
         visibility = ["//visibility:public"],

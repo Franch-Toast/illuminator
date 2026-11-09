@@ -11,6 +11,14 @@
 namespace illuminator {
 namespace {
 
+// C++17 不支持 designated initializers，统一用辅助函数构造测试配置。
+EngineConfig MakeEngineConfig(uint32_t collect_threads, uint32_t sink_threads) {
+    EngineConfig config;
+    config.collect_pool_threads = collect_threads;
+    config.sink_pool_threads = sink_threads;
+    return config;
+}
+
 class InfrastructureManagerTest : public ::testing::Test {
 protected:
     void TearDown() override {
@@ -28,7 +36,7 @@ TEST_F(InfrastructureManagerTest, StartAndStopCleanly) {
     auto& mgr = InfrastructureManager::Instance();
     EXPECT_FALSE(mgr.IsStarted());
 
-    auto status = mgr.Start(EngineConfig{.collect_pool_threads = 2, .sink_pool_threads = 2});
+    auto status = mgr.Start(MakeEngineConfig(2, 2));
     EXPECT_TRUE(status.ok());
     EXPECT_TRUE(mgr.IsStarted());
 
@@ -42,8 +50,8 @@ TEST_F(InfrastructureManagerTest, StartAndStopCleanly) {
 
 TEST_F(InfrastructureManagerTest, DoubleStartReturnsError) {
     auto& mgr = InfrastructureManager::Instance();
-    EXPECT_TRUE(mgr.Start(EngineConfig{.sink_pool_threads = 2}).ok());
-    EXPECT_FALSE(mgr.Start(EngineConfig{.sink_pool_threads = 2}).ok());
+    EXPECT_TRUE(mgr.Start(MakeEngineConfig(0, 2)).ok());
+    EXPECT_FALSE(mgr.Start(MakeEngineConfig(0, 2)).ok());
 }
 
 TEST_F(InfrastructureManagerTest, StopBeforeStartIsNoOp) {
@@ -53,7 +61,7 @@ TEST_F(InfrastructureManagerTest, StopBeforeStartIsNoOp) {
 
 TEST_F(InfrastructureManagerTest, PoolsExecuteTasks) {
     auto& mgr = InfrastructureManager::Instance();
-    mgr.Start(EngineConfig{.collect_pool_threads = 2, .sink_pool_threads = 2});
+    mgr.Start(MakeEngineConfig(2, 2));
 
     std::atomic<int> counter{0};
 
@@ -68,7 +76,7 @@ TEST_F(InfrastructureManagerTest, PoolsExecuteTasks) {
 
 TEST_F(InfrastructureManagerTest, TimerWheelAccessible) {
     auto& mgr = InfrastructureManager::Instance();
-    mgr.Start(EngineConfig{.sink_pool_threads = 2});
+    mgr.Start(MakeEngineConfig(0, 2));
 
     auto& tw = mgr.GetTimerWheel();
     (void)tw;  // Just verify it doesn't crash
@@ -76,7 +84,7 @@ TEST_F(InfrastructureManagerTest, TimerWheelAccessible) {
 
 TEST_F(InfrastructureManagerTest, AutoThreadCountWhenZero) {
     auto& mgr = InfrastructureManager::Instance();
-    mgr.Start(EngineConfig{.collect_pool_threads = 2, .sink_pool_threads = 0});
+    mgr.Start(MakeEngineConfig(2, 0));
 
     EXPECT_NE(mgr.GetSinkPool(), nullptr);
     EXPECT_GE(mgr.GetSinkPool()->NumThreads(), 2u);

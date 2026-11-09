@@ -57,6 +57,8 @@ enum class StatusCode {
     kUnavailable,             // 服务不可用
     kDataLoss,                // 数据丢失/损坏
     kRequiresRestart,         // 参数已保存，但需要重启组件才能生效
+    kWouldBlock,              // 当前容量不足，稍后可重试（非失败）
+    kConflict,                // 版本/状态冲突（如过期配置版本）
 };
 
 // ---- Status: 错误状态封装 ----

@@ -1,6 +1,14 @@
 # Illuminator 核心架构重设计
 
-日期：2026-11-09。状态：**设计提案，尚未实施**。代码核对基线：`ba05c04ea85fdf45469171b3354b6d17f64f3510`。
+日期：2026-11-09。状态：**已实现（Linux）**。代码核对基线：
+`ba05c04ea85fdf45469171b3354b6d17f64f3510`；当前实现与差异见
+[实施状态](implementation-status.md)。
+
+> 实现映射：M0–M6 已完成。核心为 C++17、无每 Pipeline 专属线程；5 个
+> `/proc` 指标插件、eBPF on-CPU 插件、符号化 Processor、折叠栈 Sink、
+> 配置驱动 PluginManager 和 CLI 均已落地。尚未实现的项（`dedicated`/
+> `process` 运行方式、短 Processor 融合、流式 ring buffer、HTTP 控制面）
+> 在实施状态文档中明确列出。
 
 ## 1. 核心思路
 
@@ -13,6 +21,8 @@ SourcePlugin → ProcessorPlugin[] → AggregatorPlugin（可选）→ SinkPlugi
 重点改进执行方式：**Plugin 按需在线程池中执行，同一个 Plugin 实例默认串行；Pipeline 不再创建专属 ProcessThread。**
 
 插件的输入队列、待处理事件、运行状态和在途任务计数，直接作为 `Plugin` 的内部成员。插件空闲时不占用线程，有数据或采集事件时，才提交一次有限时长的处理任务。不同插件可以并行，同一插件的业务方法不并发执行。
+
+一次处理有时间、批量或字节预算，达到预算就让出线程并重新排队，避免共享池被一个插件长期占用。插件不能依赖线程身份，也不能用 `thread_local` 保存跨调用的业务状态。
 
 普通插件和 eBPF 插件沿用同一套基类、生命周期、配置更新和停止协议。区别在采集方式：普通指标可以定时 `Collect()`，eBPF 可以收到可读通知后采集，也可以定时读取 Map。统一的是管理方式和数据接口，不要求所有采集都使用定时轮询。
 
@@ -118,14 +128,19 @@ PluginManager 与 Pipeline 统一组织“停止接收 → 排空 → 等待在�
 
 | 项目 | 范围 |
 | --- | --- |
-| 跨平台 | Linux、QNX、Windows、macOS 首批核心适配与验证；高级采集按能力分别提供 |
+| 跨平台 | Linux 为当前开发和验证平台；QNX、Windows、macOS 按同一接口后续适配；高级采集按能力分别提供 |
 | 插件扩展 | Plugin 基类 + 现有四类子类，统一生命周期与管理方式 |
 | 热插拔 | 内置插件实例创建、启用、暂停、恢复、更新、替换和删除，无需重启宿主 |
 | 动态库 | 预留 .so/.dylib/.dll 扩展，首期不承诺运行中安全卸载代码 |
 | 可视化 | 统一管理、查询、订阅接口，未来 HTTP/SSE/WebSocket 调用这些接口 |
 | 性能与可靠性 | 固定线程预算、有界队列、在途等待、分层丢失统计和真实失败状态 |
 
-吞吐、CPU 开销、延迟与 QNX 工具链兼容性仍需目标设备验证。文中的配额和阈值是候选验收条件，不是已达成的结果。本次交付为设计文档。
+吞吐、CPU 开销、延迟与 QNX 工具链兼容性仍需目标设备验证。文中的配额和阈值
+在首期实现中采用默认值（8 batches / 256 KiB / 250 μs），仍属于候选验收条件，
+不是已在目标设备上达成的结果。设计与实现的落点见
+[实施状态](implementation-status.md)。
+
+Linux 是 P1/P2 的完成标准和当前唯一验证平台；QNX、Windows、macOS 不阻塞 Linux 闭环。
 
 ## 8. 阅读导航
 
@@ -137,4 +152,22 @@ PluginManager 与 Pipeline 统一组织“停止接收 → 排空 → 等待在�
 | [04 配置、热插拔与前端接口](./core-architecture/04-control-config-hotplug.md) | PluginManager 的配置更新、实例管理、操作状态与网络协议 |
 | [05 数据、性能与实施验收](./core-architecture/05-data-performance-and-migration.md) | DataBatch、ResourceLimiter、现有目录上的迁移步骤和验收 |
 
-建议先实现 Plugin 串行调度、ThreadPool 硬容量和停止等待，再补齐 PluginManager 的热插拔与配置管理。迁移中保留 CLI 采集到录制的闭环，完成后删除专属 ProcessThread 和重复控制路径。
+上述顺序已在首期实现中执行：先完成 Plugin 串行调度、ThreadPool 硬容量和停止
+等待，再补齐 PluginManager 的热插拔与配置管理；CLI 采集到录制的闭环保留，
+专属 ProcessThread 和重复控制路径已删除。
+
+## 9. 本轮补充的关键协议
+
+本轮没有改变总体结构，只补了实现前必须明确的细节：
+
+- 每个池有独立的待处理队列，插件按类型固定属于一个池（02 §3.2）；
+- 容量满时统一走“等待登记 → 释放唤醒”，避免丢唤醒和忙转（02 §3.3）；
+- 插件回调、控制请求和异常处理的约束（02 §3.4）；
+- 线程迁移后的状态可见性（02 §3.5）；
+- `run_mode: shared / dedicated / process` 的运行方式与线程预算（03 §2.1）。
+
+本轮确认的决策：
+
+- 核心统一使用 **C++17**（QNX 目标工具链），不使用 C++20-only 特性；
+- **短 Processor 融合放到 P1**，只对满足条件的相邻链路启用（02 §10）；
+- EventLoop 采用**薄平台封装**，Linux 先用 epoll + eventfd + timerfd，其他平台后续适配（03 §7.2）。

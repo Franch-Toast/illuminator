@@ -221,12 +221,88 @@ public:
         return it != metadata_.end() ? it->second : def;
     }
 
+    // ---- 批次身份、序号与配置版本 ----
+    // 这些字段描述“谁在什么配置下产生了这批数据”，用于下游关联、
+    // 热更新后的版本核对以及前端识别实例替换（instance_version 变化）。
+    // 只做轻量记录，不在此实现完整的 schema 注册/校验。
+    void SetStreamId(uint64_t id) { stream_id_ = id; }
+    uint64_t stream_id() const { return stream_id_; }
+
+    void SetSequence(uint64_t seq) { sequence_ = seq; }
+    uint64_t sequence() const { return sequence_; }
+
+    void SetSourceInfo(std::string plugin_id, uint32_t instance_version,
+                       uint32_t config_revision) {
+        source_plugin_id_ = std::move(plugin_id);
+        source_instance_version_ = instance_version;
+        source_config_revision_ = config_revision;
+    }
+    const std::string& source_plugin_id() const { return source_plugin_id_; }
+    uint32_t source_instance_version() const { return source_instance_version_; }
+    uint32_t source_config_revision() const { return source_config_revision_; }
+
+    void SetProducerInfo(std::string plugin_id, uint32_t config_revision) {
+        producer_plugin_id_ = std::move(plugin_id);
+        producer_config_revision_ = config_revision;
+    }
+    const std::string& producer_plugin_id() const { return producer_plugin_id_; }
+    uint32_t producer_config_revision() const { return producer_config_revision_; }
+
+    void SetPipelineVersion(uint32_t version) { pipeline_version_ = version; }
+    uint32_t pipeline_version() const { return pipeline_version_; }
+
+    // ---- 保留字节估算 ----
+    // 返回该批次当前大致占用的内存字节数：Arena 实际容量 + 记录/样本容器
+    // 容量 + 标签/字段/元数据的近似开销。用于 AsyncChannel 字节预算和
+    // ResourceLimiter 准入；是上限风格的估算，不追求与分配器完全一致。
+    size_t RetainedBytes() const {
+        size_t total = arena_ ? arena_->Capacity() : 0;
+        total += records_.capacity() * sizeof(Record);
+        total += stack_samples_.capacity() * sizeof(StackSample);
+
+        // Record 内部的 labels / fields 容器各自独立分配，按容量近似计入。
+        for (const auto& rec : records_) {
+            total += rec.labels.capacity() * sizeof(Label);
+            total += rec.fields.size() *
+                     (sizeof(std::string_view) + sizeof(FieldValue) + 16);
+        }
+
+        // StackSample 的栈帧向量同样单独分配。
+        for (const auto& sample : stack_samples_) {
+            total += sample.kernel_stack.capacity() * sizeof(StackFrame);
+            total += sample.user_stack.capacity() * sizeof(StackFrame);
+        }
+
+        // 元数据与字符串去重表：按条目数做保守估算。
+        for (const auto& kv : metadata_) {
+            total += kv.first.size() + kv.second.size() + 32;
+        }
+        total += intern_cache_.size() * 48;
+
+        // 批次对象自身的固定开销。
+        total += sizeof(*this);
+        return total;
+    }
+
+    // 与 RetainedBytes() 同义，保留更直观的命名供基础设施层使用。
+    size_t ApproxBytes() const { return RetainedBytes(); }
+
 private:
     Type type_;                                             // 批次类型
     std::shared_ptr<Arena> arena_;                          // 共享 Arena 内存池
     std::vector<Record> records_;                           // 指标记录集合
     std::vector<StackSample> stack_samples_;                // 堆栈采样集合
     std::unordered_map<std::string, std::string> metadata_; // 批次元数据
+
+    // 批次身份与版本（见上方 SetStreamId/SetSourceInfo 等方法的说明）
+    uint64_t stream_id_ = 0;
+    uint64_t sequence_ = 0;
+    std::string source_plugin_id_;
+    uint32_t source_instance_version_ = 0;
+    uint32_t source_config_revision_ = 0;
+    std::string producer_plugin_id_;
+    uint32_t producer_config_revision_ = 0;
+    uint32_t pipeline_version_ = 0;
 
     // InternString 去重缓存：key/value 均指向 Arena 内存，
     // 使用 transparent hash 支持 string_view 直接查找

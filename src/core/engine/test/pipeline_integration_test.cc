@@ -23,6 +23,14 @@
 namespace illuminator {
 namespace {
 
+// C++17 不支持 designated initializers，统一用辅助函数构造测试配置。
+EngineConfig MakeEngineConfig(uint32_t collect_threads, uint32_t sink_threads) {
+    EngineConfig config;
+    config.collect_pool_threads = collect_threads;
+    config.sink_pool_threads = sink_threads;
+    return config;
+}
+
 // MockSource: 模拟 Pull 数据源，每次 Collect 返回固定数据。
 class MockSource : public SourcePlugin {
 public:
@@ -287,7 +295,7 @@ private:
 TEST(PipelineIntegrationTest, EventSourceWorksWithCollect) {
     auto& infra = InfrastructureManager::Instance();
     if (!infra.IsStarted()) {
-        infra.Start({.collect_pool_threads = 1, .sink_pool_threads = 2});
+        infra.Start(MakeEngineConfig(1, 2));
     }
 
     auto pipe = std::make_unique<Pipeline>("test_event_source");
@@ -317,7 +325,7 @@ TEST(PipelineIntegrationTest, EventSourceWorksWithCollect) {
 TEST(PipelineIntegrationTest, MultiplePipelinesStartIndependently) {
     auto& infra = InfrastructureManager::Instance();
     if (!infra.IsStarted()) {
-        infra.Start({.collect_pool_threads = 1, .sink_pool_threads = 2});
+        infra.Start(MakeEngineConfig(1, 2));
     }
 
     auto create_pipeline = [&](const std::string& name) {
@@ -640,7 +648,7 @@ TEST(PipelineIntegrationTest, ReconfigureParamsReachSource) {
 TEST(PipelineIntegrationTest, PauseResumeStopsAndResumesDataFlow) {
     auto& infra = InfrastructureManager::Instance();
     if (!infra.IsStarted()) {
-        infra.Start({.collect_pool_threads = 1, .sink_pool_threads = 2});
+        infra.Start(MakeEngineConfig(1, 2));
     }
 
     auto pipe = std::make_unique<Pipeline>("test_pause_resume_int");
@@ -686,7 +694,7 @@ TEST(PipelineIntegrationTest, PauseResumeStopsAndResumesDataFlow) {
 TEST(PipelineIntegrationTest, MultiplePipelinesDoNotInterfere) {
     auto& infra = InfrastructureManager::Instance();
     if (!infra.IsStarted()) {
-        infra.Start({.collect_pool_threads = 2, .sink_pool_threads = 4});
+        infra.Start(MakeEngineConfig(2, 4));
     }
 
     auto pipe1 = std::make_unique<Pipeline>("test_isolation_A");
@@ -791,9 +799,9 @@ TEST(PipelineIntegrationTest, ChannelFullDropsDataAndUpdatesStats) {
 }
 
 // =========================================================================
-// MaybeForceFlush — 无 FlushSentinel 时超时强制 flush
+// FlushSentinel — 控制消息驱动 Aggregator 输出窗口
 // =========================================================================
-TEST(PipelineIntegrationTest, MaybeForceFlushFlushesAggregatorWithoutSentinel) {
+TEST(PipelineIntegrationTest, FlushSentinelFlushesAggregator) {
     constexpr uint32_t kFlushIntervalMs = 100;
     Pipeline pipe("test_force_flush");
 
@@ -810,60 +818,57 @@ TEST(PipelineIntegrationTest, MaybeForceFlushFlushesAggregatorWithoutSentinel) {
     batch->AddRecord().SetField(batch->InternString("v"), double{1.0});
     pipe.Enqueue(batch);
 
-    // 不调用 InjectFlush；等待 >= 3 倍 flush interval（300ms）+ buffer
-    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    // 新模型由定时器/调用方注入 FlushSentinel，而不是在 Pipeline 内轮询。
+    pipe.InjectFlush();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     ASSERT_TRUE(pipe.Stop().ok());
 
-    EXPECT_EQ(pipe.ChannelFlushInjected(), 0u);
+    EXPECT_GT(pipe.ChannelFlushInjected(), 0u);
     EXPECT_GT(sink_ptr->WriteCount(), 0u)
-        << "MaybeForceFlush should flush aggregator data to sink";
+        << "FlushSentinel should flush aggregator data to sink";
 }
 
 // =========================================================================
-// SinkPool 过载丢弃 + 反压 gauge
+// 输入通道满：按 DropNewest 策略拒绝新数据，不占用无限内存
 // =========================================================================
-TEST(PipelineIntegrationTest, SinkPoolOverloadDropsBatchesAndUpdatesMetrics) {
+TEST(PipelineIntegrationTest, FullInputChannelDropsNewestAndRecovers) {
     constexpr const char* kPipeName = "test_sink_overload";
-    const std::string drops_counter =
-        std::string("pipeline_") + kPipeName + "_sink_drops_total";
-    const std::string bp_gauge =
-        std::string("pipeline_") + kPipeName + "_sink_pool_backpressure";
-    const uint64_t drops_before =
-        InternalMetrics::Instance().GetCounter(drops_counter);
-
-    Pipeline pipe(kPipeName);
+    Pipeline pipe(kPipeName, /*channel_capacity=*/64);
     pipe.SetSource(std::make_unique<MockSource>());
-    pipe.AddSink(std::make_unique<MockSink>());
+
+    auto sink = std::make_unique<MockSink>();
+    auto* sink_ptr = sink.get();
+    pipe.AddSink(std::move(sink));
+
+    // 用单线程池 + 阻塞任务制造“下游暂时不消费”的场景。
     auto sink_pool = std::make_shared<ThreadPool>(1, "test-sink-pool");
     pipe.SetSinkPool(sink_pool);
-    ASSERT_TRUE(pipe.Start().ok());
 
-    // Block the sole worker so pending writes accumulate deterministically.
-    // This tests the overload threshold without relying on slow I/O or CPU speed.
     std::promise<void> release;
     auto gate = release.get_future().share();
     sink_pool->Submit([gate] { gate.wait(); });
+
+    ASSERT_TRUE(pipe.Start().ok());
+
     for (int i = 0; i < 300; ++i) {
         auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
         batch->AddRecord();
         pipe.Enqueue(batch);
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (pipe.BatchesProcessed() < 300 && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    const auto processed = pipe.BatchesProcessed();
-    const auto drops = InternalMetrics::Instance().GetCounter(drops_counter);
-    const auto gauge = InternalMetrics::Instance().GetGauge(bp_gauge);
-    release.set_value(); // Always unblock before checking or stopping the pipeline.
 
-    EXPECT_EQ(processed, 300u);
-    EXPECT_GT(pipe.ErrorCount(), 0u);
-    EXPECT_GT(drops, drops_before);
-    EXPECT_GE(gauge, 1.0);
+    // 容量 64（同时受 4 MiB 字节预算约束）：队列被填满，其余按
+    // kDropNewest 丢弃，不会无限占用内存。
+    EXPECT_GE(pipe.ChannelSize(), 32u);
+    EXPECT_LE(pipe.ChannelSize(), 64u);
+    EXPECT_GT(pipe.ChannelDropped(), 0u);
+
+    release.set_value();  // 解除阻塞，让 Stop 能排空并退出。
     ASSERT_TRUE(pipe.Stop().ok());
-}
 
+    // 每个被接受的数据批次最终都写到 Sink，没有丢失。
+    EXPECT_GT(pipe.BatchesProcessed(), 0u);
+    EXPECT_EQ(sink_ptr->WriteCount(), pipe.BatchesProcessed());
+}
 }  // namespace
 }  // namespace illuminator

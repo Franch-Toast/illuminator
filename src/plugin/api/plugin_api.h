@@ -31,6 +31,7 @@
 #include "core/common/config.h"
 #include "core/common/status.h"
 #include "core/common/data_batch.h"
+#include "plugin/api/plugin_types.h"
 
 namespace illuminator {
 
@@ -79,6 +80,34 @@ public:
     virtual Status Init(const ConfigValue& config) { return Status::Ok(); }
     virtual Status Start() { return Status::Ok(); }
     virtual Status Stop() { return Status::Ok(); }
+
+    // ---- 统一控制接口（四类插件共享） ----
+    // 不支持的更新必须返回 kUnimplemented，不能静默成功；调用方据此选择
+    // 暂停后更新或重建插件。
+    virtual Status Reconfigure(const ConfigValue& /*config*/) {
+        return Status::Error(StatusCode::kUnimplemented,
+                             "Reconfigure not supported by this plugin");
+    }
+
+    // 暂停/恢复采集或输入。默认空操作；需要关闭探针/门控的插件覆写。
+    virtual Status Pause() { return Status::Ok(); }
+    virtual Status Resume() { return Status::Ok(); }
+
+    // 检查真实平台能力（权限、内核特性、设备等）。不满足时返回
+    // kUnavailable/kPermissionDenied，不能以 stub 启动后一直无数据。
+    virtual Status CheckSupport() const { return Status::Ok(); }
+
+    // 说明给定目标配置需要如何更新（在线/暂停/重建/重启宿主）。
+    virtual StatusOr<PluginUpdatePlan> PlanUpdate(
+        const ConfigValue& /*desired*/) const {
+        PluginUpdatePlan plan;
+        plan.kind = PluginUpdateKind::kUnsupported;
+        plan.reason = "plugin does not support configuration updates";
+        return plan;
+    }
+
+    // 运行方式：默认为共享池。dedicated/process 由 PluginManager 校验。
+    virtual PluginRunMode RunMode() const { return PluginRunMode::kShared; }
 
     // True when plugin started in idle/degraded mode (e.g. missing BPF object).
     virtual bool IsStub() const { return false; }

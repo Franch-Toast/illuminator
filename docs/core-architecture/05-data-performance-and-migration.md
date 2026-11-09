@@ -2,6 +2,10 @@
 
 [返回总览](../core-architecture-redesign.md)。本篇沿用当前数据类、自观测类和目录，说明如何逐步实施与验证。性能阈值仍是候选目标。
 
+> 实施状态：DataBatch 元数据、`RetainedBytes`、Arena 容量与字节预算已实现；
+> 完整 schema 注册、ResourceLimiter 准入、目标设备性能验收仍属后续项，见
+> [实施状态](../implementation-status.md)。
+
 ## 1. 扩展 DataBatch，不另建一套数据对象
 
 继续采用 DataBatch + Arena，内部按批次传递，不先转为 JSON。扩充 DataBatch 的元数据，必要时用其内部有类型结构保存：
@@ -71,7 +75,8 @@ InfrastructureManager 管理总体额度，PluginManager 在创建/更新时检�
 3. 隔离阻塞：CollectPool 做采集，SinkPool 做写入，ProcessPool 不等待慢 I/O。
 4. 批量执行：限制最大 batch 与刷新延迟，不逐 record 分配、调度和序列化。
 5. 控制尾延迟：按插件轮转，每次有限处理，限制在途数并使用背压滞回。
-6. 有基准证据后优化内存布局、线程亲和性、Pipeline 内短 Processor 合并处理或队列分片。
+6. 短 Processor 融合：在 P1 实现，只对单上游、无阻塞、无独立触发器的相邻 Processor 启用；不满足条件时保持逐级队列。
+7. 有基准证据后优化内存布局、线程亲和性或队列分片。
 
 InternalMetrics 在热路径累计原子/分片计数，定时汇总，避免每条事件拼接指标名和全局加锁。错误/过载日志限频，报告抑制数量，不让 drop 日志成为瓶颈。
 
@@ -151,16 +156,18 @@ core/engine 只依赖 plugin/api，不依赖 plugin/infra；PluginManager 可以
 
 | 阶段 | 在哪些现有类上修改 | 完成标准 |
 | --- | --- | --- |
-| P0 契约与基线 | 核对 Plugin/Pipeline 生命周期、配置和设备矩阵 | 旧 CLI 线程/延迟/内存/录制基线可复现，接口草案可评审 |
-| P1 共享调度 | Plugin 内部状态、ThreadPool 硬容量、InfrastructureManager 增加 ProcessPool、AsyncChannel 通知 | 合成采集→处理→录制闭环；无每 Pipeline 线程 |
+| P0 契约与基线 | 核对 Plugin/Pipeline 生命周期、配置和设备矩阵 | 旧 CLI 线程/延迟/内存/录制基线可复现；核心在 C++17 下编译通过；接口草案可评审 |
+| P1 共享调度 | Plugin 内部状态、ThreadPool 硬容量、InfrastructureManager 增加 ProcessPool、AsyncChannel 通知、EventLoop（Linux epoll/eventfd/timerfd）、短 Processor 融合 | Linux 上合成采集→处理→录制闭环；无每 Pipeline 线程；短 Processor 融合通过等价性验证；§8 调度器专项用例通过；README 架构图与构建参数同步更新 |
 | P2 安全启停 | PluginManager / Pipeline 统一顺序与等待，Sink 串行，资源寿命绑定 | 采集/写入并发停机、移除、失败清理确定性验证通过 |
-| P3 四平台后端 | EventLoop、TimerWheel、平台读取、Bazel toolchain | 四平台基础采集、录制、预算、启停运行通过，才发布兼容声明 |
+| P3 其他平台 | QNX/macOS/Windows 的 EventLoop 与平台读取、Bazel toolchain | 各平台单独验证后发布对应兼容声明，不作为 Linux P1/P2 的门槛 |
 | P4 配置与热插拔 | PluginRegistry 配置说明，PluginManager 更新计划、版本、操作日志 | CLI 统一接口启停/修改/删除，失败结果真实，旧广播更新可删 |
 | P5 eBPF 接入 | EbpfSourceBase 事件采集、多批输出、内核过滤、Map/Link 计数 | Linux 真机 attach/更新/stop、权限失败、lost 和快照验证 |
 | P6 前端入口 | server 协议转换，PluginManager 查询/订阅登记，StreamSink | UI 控制同一实例状态，慢客户端与录制隔离 |
 | P7 后续扩展 | SoLoader 新二进制协议、独立进程插件、原生高级追踪、可靠输出 | 各能力独立验证，不影响现有插件公共模型 |
 
-阶段表示依赖顺序，不表示已实施状态或交付日期。四平台属于首期标准，不能仅留接口便称支持。
+阶段表示依赖顺序，不表示已实施状态或交付日期。Linux 是当前开发和验证平台，也是 P1/P2 的完成标准；QNX/macOS/Windows 按同一接口后续适配，不能只留接口就声称支持。
+
+C++17 审计已完成：测试与宏中的 designated initializers 已替换，Bazel 参数已从 `-std=c++2a` 切到 `-std=c++17`，Linux 全量构建/测试通过；QNX 工具链仍需目标设备验证。
 
 首期直接把现有 Collect 放到 CollectPool 并保留实例独占调用，迁移成本较低；需要更高并发的插件再拆独立快照任务。现有同步方法不是问题本身，问题是没有统一保护它们的调用顺序和资源寿命。
 
@@ -173,6 +180,12 @@ core/engine 只依赖 plugin/api，不依赖 plugin/infra；PluginManager 可以
 | 场景 | 必须成立 |
 | --- | --- |
 | 插件刚处理完时收到新事件 | 不丢唤醒，不重复调度同一实例 |
+| 同一插件并发收到多个事件 | 任一时刻只有一个业务方法执行，待处理队列中最多一条 |
+| 池满或输出满 | 进入 Waiting，不占线程、不忙转；容量释放后回到 Ready |
+| 高频插件持续有活 | 低频插件的等待有上界，不被无限推迟 |
+| 业务方法抛出异常 | 记录失败、状态复位，后续任务仍可执行 |
+| 同一插件多个输入 | 各输入内部有序，输入之间轮转，不互相饿死 |
+| dedicated 插件 | 固定线程、不进共享队列，仍只有一个业务方法在途 |
 | Collect/Write 执行中更新或 Stop | 等当前调用结束，不并发进入或提前关闭资源 |
 | 数据队列满且大量控制请求 | 完成通知可靠，已接受控制不丢，额外请求明确拒绝 |
 | 采集慢于周期 | 不重叠采集，定时通知合并并计数 |
@@ -180,6 +193,8 @@ core/engine 只依赖 plugin/api，不依赖 plugin/infra；PluginManager 可以
 | 顺序编号批次写入 Sink | 接收顺序与副作用完成顺序一致，Flush/Stop 不交叠 |
 | 删除时任务已排队但尚未执行 | 与正在执行任务一样纳入等待，不遗漏 |
 | 定时器/监听撤销与事件并发 | 旧实例版本事件无新业务效果，资源正确归还 |
+| EventLoop 定时与唤醒 | 到期、取消、跨线程唤醒不丢不重，停止后不再回调 |
+| EventLoop 撤销与关闭 | 撤销后无回调访问已释放资源，fd 关闭无悬空访问 |
 | 嵌套数组/联合类型/非法字段更新 | 严格校验、错误带路径，不宽松转型或假成功 |
 | 两客户端从同版本修改 | 只有一个成功，另一个得到版本冲突 |
 | 准备/应用/恢复分别失败 | 实际资源与生效状态一致，部分恢复不报完整成功 |
@@ -190,7 +205,7 @@ core/engine 只依赖 plugin/api，不依赖 plugin/infra；PluginManager 可以
 | 内存/磁盘/句柄耗尽 | 受控失败，状态可定位，无持续资源泄漏 |
 | 记录配置前后崩溃 | 重启检查未完成操作，不把中断变成成功 |
 | ring 满、PID 复用、Map 并发读清 | 丢失与一致性模式真实可观察 |
-| 四平台时钟、路径、关闭 | 同服务语义，能力拒绝准确，无 Linux 头泄漏 |
+| 各平台时钟、路径、关闭 | 同服务语义，能力拒绝准确，无 Linux 头泄漏 |
 
 在支持的平台使用 ASAN/TSAN/UBSAN，结合目标设备压力测试。Linux sanitizer 通过不等于 QNX/Windows 已验证；不支持的目标需要对应替代和实际集成结果。
 
@@ -204,6 +219,7 @@ core/engine 只依赖 plugin/api，不依赖 plugin/infra；PluginManager 可以
 | 常规采集 | 多个 1Hz 系统/进程采集，典型 PID/线程规模 | CPU/RSS/I/O 满足确认的设备预算，排队 p99 不持续恶化 |
 | 稳态到过载 | 固定输入逐步到饱和前后 | 同时报告接受/处理/输出/丢弃，不用高丢弃伪造低延迟 |
 | 公平性 | 高频 profile + 低频指标 + 慢写 | 无饥饿；候选轻量处理等待 p99 <5ms，需固定平台/负载确认 |
+| 全异步 vs 融合 | 短 Processor 链路，比较每级入队与相邻 Processor 合并处理 | P1 融合前后的吞吐/延迟/CPU 对比，确认收益且语义等价 |
 | 背压与内存 | 持续过量、大 batch、多输出 | 管理内存不突破额度，RSS 稳定余量可解释，丢失分层可见 |
 | 反复热更新 | 满载修改过滤/窗口、启停/移除 Sink ≥1000 次 | 无悬空访问、乱序和回调残留，资源回到合理基线 |
 | 可视化体验 | 常规启停和状态/数据推送 | 候选指标刷新 <1s，操作按各步骤分别报告耗时 |
@@ -218,7 +234,7 @@ core/engine 只依赖 plugin/api，不依赖 plugin/infra；PluginManager 可以
 
 | 需求 | 由哪些现有类落实 | 需要的结果 |
 | --- | --- | --- |
-| 统一、跨平台、普通/eBPF 一致 | Plugin、InfrastructureManager、EbpfSourceBase | 四平台基础闭环，Linux 真探针共用管理接口 |
+| 统一、跨平台、普通/eBPF 一致 | Plugin、InfrastructureManager、EbpfSourceBase | Linux 先闭环，其他平台后续适配；Linux 真探针共用管理接口 |
 | 基类/子类扩展 | Plugin 与四类子类、PluginRegistry | 新业务不修改核心管理分支即可接入 |
 | 灵活配置与热插拔 | ConfigValue、PluginManager、Pipeline | 嵌套更新、重建、删除、失败恢复、并发操作验收 |
 | 可视化接口 | PluginManager、Pipeline 输出、StorageBackend | 前端展示实际生效状态，慢客户端隔离 |

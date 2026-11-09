@@ -16,6 +16,7 @@ cc_library(
     hdrs = [
         "api/aggregator_plugin.h",
         "api/plugin_api.h",
+        "api/plugin_types.h",
         "api/processor_plugin.h",
         "api/recording_interface.h",
         "api/sink_plugin.h",
@@ -52,6 +53,7 @@ cc_library(
 
 cc_library(
     name = "infra",
+    srcs = ["infra/plugin_manager.cc"],
     hdrs = [
         "infra/plugin_manager.h",
         "infra/plugin_registry.h",
@@ -64,6 +66,7 @@ cc_library(
     deps = [
         ":api",
         "//src/core:common",
+        "//src/core:engine",
     ],
 )
 
@@ -77,7 +80,15 @@ cc_library(
     deps = [
         ":api",
         ":infra",
+        "//src/plugin/processors:stack_symbolizer",
+        "//src/plugin/sinks:folded_stack",
         "//src/plugin/sinks:recording_sink",
+        "//src/plugin/sources:on_cpu_profile",
+        "//src/plugin/sources:process_cpu",
+        "//src/plugin/sources:system_cpu",
+        "//src/plugin/sources:system_disk",
+        "//src/plugin/sources:system_memory",
+        "//src/plugin/sources:system_network",
         # 添加新插件的 BUILD target 到这里
     ],
     alwayslink = True,

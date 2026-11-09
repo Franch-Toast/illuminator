@@ -145,5 +145,243 @@ TEST(ThreadPoolTest, SingleThreadPoolExecutesTasksSerially) {
     EXPECT_EQ(order, "ABC");
 }
 
+// 轮询等待条件成立（仅测试内部使用，避免依赖固定 sleep 时长）。
+template <typename Pred>
+bool WaitUntil(Pred pred,
+               std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred()) return true;
+        std::this_thread::yield();
+    }
+    return pred();
+}
+
+// 条目上限：队列满时 TrySubmit 返回 kFull，而不是无界堆积。
+TEST(ThreadPoolTest, QueueItemLimitRejectsWithFull) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_queue_items = 1;
+    ThreadPool pool(options);
+
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+
+    EXPECT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kAccepted);
+    EXPECT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kFull);
+
+    release.set_value();
+    blocker.wait();
+    EXPECT_TRUE(WaitUntil([&] { return pool.PendingTasks() == 0; }));
+}
+
+// 字节上限：按 TaskCost.bytes 记账，超额提交被拒绝。
+TEST(ThreadPoolTest, ByteLimitRejectsWithFull) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_queue_bytes = 100;
+    ThreadPool pool(options);
+
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+
+    EXPECT_EQ(pool.TrySubmit([] {}, ThreadPool::TaskCost{1, 60}),
+              ThreadPool::SubmitResult::kAccepted);
+    EXPECT_EQ(pool.TrySubmit([] {}, ThreadPool::TaskCost{1, 60}),
+              ThreadPool::SubmitResult::kFull);
+
+    release.set_value();
+    blocker.wait();
+    EXPECT_TRUE(WaitUntil([&] { return pool.PendingTasks() == 0; }));
+}
+
+// 在途上限：已达上限时新任务被拒绝，任务完成后恢复受理。
+TEST(ThreadPoolTest, InFlightLimitRejectsAndRecovers) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_in_flight = 1;
+    ThreadPool pool(options);
+
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+    EXPECT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kFull);
+
+    release.set_value();
+    blocker.wait();
+    EXPECT_TRUE(WaitUntil([&] { return pool.GetStats().in_flight == 0; }));
+    EXPECT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kAccepted);
+    EXPECT_TRUE(WaitUntil([&] { return pool.PendingTasks() == 0; }));
+}
+
+// Close：拒绝新任务但继续执行已接受任务，完成后 worker 退出。
+TEST(ThreadPoolTest, CloseRejectsNewWorkButDrainsAccepted) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    ThreadPool pool(options);
+
+    std::atomic<int> executed{0};
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+        executed.fetch_add(1);
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+
+    ASSERT_EQ(pool.TrySubmit([&] { executed.fetch_add(1); }),
+              ThreadPool::SubmitResult::kAccepted);
+    pool.Close();
+    EXPECT_EQ(pool.TrySubmit([&] {}), ThreadPool::SubmitResult::kClosing);
+    EXPECT_TRUE(pool.IsClosing());
+
+    release.set_value();
+    blocker.wait();
+    EXPECT_TRUE(WaitUntil([&] { return pool.PendingTasks() == 0; }));
+    EXPECT_EQ(executed.load(), 2);
+}
+
+// CancelPending：未开始的任务被取消并回调 executed=false；已开始的任务完成。
+TEST(ThreadPoolTest, CancelPendingNotifiesCancelledTasks) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_queue_items = 8;
+    ThreadPool pool(options);
+
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+
+    std::atomic<bool> done_executed{true};
+    std::atomic<bool> done_called{false};
+    ASSERT_EQ(pool.TrySubmit([] {},
+                             ThreadPool::TaskCost{},
+                             [&](bool executed) {
+                                 done_executed.store(executed);
+                                 done_called.store(true);
+                             }),
+              ThreadPool::SubmitResult::kAccepted);
+
+    pool.CancelPending();
+    EXPECT_TRUE(done_called.load());
+    EXPECT_FALSE(done_executed.load());
+    EXPECT_EQ(pool.GetStats().cancelled, 1u);
+    EXPECT_EQ(pool.PendingTasks(), 0u);
+
+    release.set_value();
+    blocker.wait();
+}
+
+// 容量等待：池满时登记 waiter，容量释放后按 FIFO 回调，重新提交成功。
+TEST(ThreadPoolTest, WaiterIsWokenWhenCapacityIsReleased) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_queue_items = 1;
+    ThreadPool pool(options);
+
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+    ASSERT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kAccepted);
+
+    std::promise<void> woken;
+    ThreadPool::WaiterId waiter_id = 0;
+    auto result = pool.TrySubmitOrWait(
+        [] {}, ThreadPool::TaskCost{}, nullptr,
+        [&] { woken.set_value(); }, &waiter_id);
+    EXPECT_EQ(result, ThreadPool::SubmitResult::kFull);
+    EXPECT_NE(waiter_id, 0u);
+    EXPECT_EQ(pool.GetStats().waiters, 1u);
+
+    release.set_value();
+    blocker.wait();
+    ASSERT_EQ(woken.get_future().wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+
+    // 容量已释放（队列与在途都清空），重新提交应成功。
+    EXPECT_TRUE(WaitUntil([&] {
+        auto stats = pool.GetStats();
+        return stats.queued_items == 0 && stats.in_flight == 0;
+    }));
+    EXPECT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kAccepted);
+    EXPECT_TRUE(WaitUntil([&] {
+        auto stats = pool.GetStats();
+        return stats.queued_items == 0 && stats.in_flight == 0;
+    }));
+}
+
+// CancelWaiter：撤销后容量释放不再触发回调。
+TEST(ThreadPoolTest, CancelWaiterSuppressesWakeup) {
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_queue_items = 1;
+    ThreadPool pool(options);
+
+    std::promise<void> started;
+    std::promise<void> release;
+    auto release_fut = release.get_future().share();
+    auto blocker = pool.Submit([&] {
+        started.set_value();
+        release_fut.wait();
+    });
+    ASSERT_TRUE(started.get_future().wait_for(std::chrono::seconds(2)) ==
+                std::future_status::ready);
+    ASSERT_EQ(pool.TrySubmit([] {}), ThreadPool::SubmitResult::kAccepted);
+
+    std::atomic<int> wake_count{0};
+    ThreadPool::WaiterId waiter_id = 0;
+    ASSERT_EQ(pool.TrySubmitOrWait(
+                  [] {}, ThreadPool::TaskCost{}, nullptr,
+                  [&] { wake_count.fetch_add(1); }, &waiter_id),
+              ThreadPool::SubmitResult::kFull);
+    pool.CancelWaiter(waiter_id);
+    EXPECT_EQ(pool.GetStats().waiters, 0u);
+
+    release.set_value();
+    blocker.wait();
+    EXPECT_TRUE(WaitUntil([&] { return pool.PendingTasks() == 0; }));
+    EXPECT_EQ(wake_count.load(), 0);
+}
+
 }  // namespace
 }  // namespace illuminator

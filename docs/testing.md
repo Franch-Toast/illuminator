@@ -1,0 +1,88 @@
+# 测试指南
+
+[返回总览](../README.md)。本项目以确定性测试为主：使用注入时钟、假文件系统、
+手动事件循环和 fake eBPF 后端，尽量避免 `sleep` 与对宿主状态的依赖。
+
+## 1. 运行方式
+
+```bash
+# 全量
+bazel test //src/... --test_output=errors
+
+# 常用子集
+bazel test //src/core/... --test_output=errors
+bazel test //src/plugin/... --test_output=errors
+
+# 单个测试
+bazel test //src/plugin/sources:system_cpu_test --test_output=all
+
+# Sanitizer
+bazel test //src/... --config=asan --test_output=errors
+bazel test //src/... --config=tsan --test_output=errors
+
+# 重新执行，忽略缓存
+bazel test //src/... --nocache_test_results --test_timeout=120
+```
+
+`make test` / `make asan` / `make tsan` 是对应的快捷方式。
+
+> TSan 在新内核上可能启动即报 `FATAL: ThreadSanitizer: unexpected memory
+> mapping`，这是 ASLR 熵值（`vm.mmap_rnd_bits=32`）与 TSan 运行时的兼容问题，
+> 不是被测代码的数据竞争。CI 在运行 TSan 前执行
+> `sudo sysctl -w vm.mmap_rnd_bits=28`；本地运行同样需要该设置。
+
+## 2. 确定性测试设施
+
+| 设施 | 路径 | 用途 |
+| --- | --- | --- |
+| `ManualClock` | `src/core/testing/manual_clock.h` | 手动推进单调时间，验证速率/间隔逻辑 |
+| `Latch` / `Gate` | `src/core/testing/latch.h` | 阻塞/放行插件执行，验证停机和并发边界 |
+| `FakeProcFs` | `src/core/testing/fake_proc_fs.h` | 注入 `/proc` 文件内容，采集插件不依赖宿主 |
+| `fixtures.h` | `src/core/testing/fixtures.h` | `/proc/stat`、`meminfo`、`diskstats`、`net/dev`、`/proc/<pid>/stat` 样例 |
+| `ManualEventLoop` | `src/core/engine/event_loop.h` 的测试路径 | 手动推进定时器与通知 |
+| fake eBPF 后端 | `on_cpu_profile_test.cc` 内部 | 不加载 BPF 也能验证配置、差分和输出 |
+
+采集插件的测试模式：
+
+1. 用 `FakeProcFs::SetFile()` 写入两份或多份 fixture；
+2. 手动推进 `ManualClock`；
+3. 调用 `Collect()`，断言第一轮为空、第二轮为预期增量；
+4. 修改配置或调用 `Pause/Resume`，断言基线被重置；
+5. 注入非法配置，断言返回结构化错误。
+
+## 3. 测试矩阵
+
+| 组件 | 测试 |
+| --- | --- |
+| 状态/配置/数据 | `status_test`、`config_test`、`yaml_config_test`、`data_batch_test` |
+| 内存/线程 | `arena_test`、`lock_free_queue_test`、`thread_pool_test` |
+| 引擎 | `async_channel_test`、`timer_wheel_test`、`event_loop_test`、`infrastructure_manager_test`、`pid_manager_test` |
+| Pipeline | `pipeline_integration_test`、`pipeline_dynamic_sink_test`、`pipeline_shutdown_test`、`stress_test` |
+| 插件基础设施 | `plugin_registry_test`、`plugin_manager_test` |
+| 指标插件 | `system_cpu_test`、`system_memory_test`、`system_disk_test`、`system_network_test`、`process_cpu_test` |
+| eBPF/符号化/折叠 | `on_cpu_profile_test`、`stack_symbolizer_test`、`folded_stack_test` |
+| 存储 | `sqlite_backend_test` |
+
+## 4. 端到端冒烟
+
+```bash
+# 合成数据 Pipeline
+bazel run //src/cli:illuminator -- demo --duration 1
+
+# 配置驱动的 5 条指标 Pipeline
+bazel run //src/cli:illuminator -- \
+  run --config "$PWD/illuminator.yaml.example" --duration 2
+
+# eBPF（需要 --config=ebpf + 权限）
+sudo scripts/ebpf_smoke.sh
+```
+
+`cli-smoke` CI job 执行前两条；`ebpf_smoke.sh` 只在本机特权环境运行。
+
+## 5. 测试编写约定
+
+- 新增核心代码必须同时新增或扩展单测；
+- 不依赖真实 `/proc`、真实时间、固定端口或 root；
+- 并发测试使用 Latch/Gate 和明确的完成条件，不用固定 `sleep` 猜测时序；
+- 断言错误时同时检查 `StatusCode` 与消息中的关键字段；
+- eBPF 真实 attach 不作为单元测试前置条件。

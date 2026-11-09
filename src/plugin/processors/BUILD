@@ -1,12 +1,28 @@
-load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 
 # ============================================================================
 # Processor 插件 BUILD 文件
 # ============================================================================
-# 所有具体 Processor 实现已清除，等待按照新架构规范重新实现。
-#
-# 添加新 Processor 时：
-#   1. 在子目录（如 filter/、stack_symbolizer/）下创建 xxx_processor.h
-#   2. 在本文件中添加 cc_library target
-#   3. 在 builtin_plugins.cc 中 #include 头文件
-# ============================================================================
+
+cc_library(
+    name = "stack_symbolizer",
+    hdrs = ["stack_symbolizer/stack_symbolizer_processor.h"],
+    include_prefix = "plugin/processors",
+    strip_include_prefix = "",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//src/core:common",
+        "//src/core:data",
+        "//src/plugin:api",
+        "//src/plugin:common_utils",
+    ],
+)
+
+cc_test(
+    name = "stack_symbolizer_test",
+    srcs = ["stack_symbolizer/stack_symbolizer_test.cc"],
+    deps = [
+        ":stack_symbolizer",
+        "@googletest//:gtest_main",
+    ],
+)

@@ -1,59 +1,53 @@
 // ============================================================================
-// Illuminator Pipeline v3 — 事件驱动异步管道引擎
+// Illuminator Pipeline v4 — 共享池上的插件串行调度管道
 // ============================================================================
 //
-// Pipeline 是数据处理的最小单元，由运行入口持有并管理生命周期。
+// 与 v3 的关键区别：Pipeline 不再拥有 ProcessThread。
 //
-// 架构概览：
-//   TimerWheel (1 thread)  — 全局定时调度，触发 Collect 和 Flush 事件
-//   CollectPool (M threads) — 并行执行 Source::Collect()
-//   ProcessThread (1 per pipeline) — 纯事件处理器 (variant dispatch)
-//   SinkPool (K threads)   — 并行执行 Sink::Write()
+//   旧：每个 Pipeline 一条 ProcessThread 轮询 ingest_channel
+//   新：每条“连接”一个 AsyncChannel，下游插件持有；PluginPool 在共享
+//       CollectPool / ProcessPool / SinkPool 上按 FIFO 调度插件 turn。
 //
 // 数据流：
-//   TimerWheel → CollectPool → src.Collect()     ─┐→ AsyncChannel(ChannelItem)
-//   TimerWheel → channel.InjectFlush()            ─┘        │
-//                                                           ▼
-//                                                    ProcessThread
-//                                                    match event:
-//                                                      DataBatch  → Process → Sink
-//                                                      Sentinel   → Flush   → Sink
+//   Source --Collect--> [Processor 1 input] --Process--> ... --> [Sink input]
+//                          ▲ 数据到达通知 Schedule()
+//                          │
+//                 PluginPool（共享线程池，单插件串行）
 //
-// 生命周期：
-//   构造 → SetSource/AddProcessor/SetAggregator/AddSink → SetSinkPool
-//   → Start() → [运行] → Stop() → 析构
+// 生命周期（Pipeline 只负责编排，不执行插件业务）：
+//   - Start：下游到上游启动（Sink → Aggregator → Processor → Source）。
+//   - Stop ：上游到下游停止；先撤销定时器/暂停 Source，再排空在途 turn，
+//             flush Aggregator/Sink，最后停止插件。
+//   - 动态 Sink：Add/Remove 在拓扑锁下修改列表；Remove 先暂停该 Sink、
+//                等待在途 Write 结束，再 Flush/Stop。
 //
-// 设计原则：
-//   1. 调度与执行分离 — TimerWheel 只调度，ProcessThread 只执行
-//   2. 单一职责线程 — 每个线程只做一件事，职责清晰
-//   3. 零锁处理路径 — Processor 和 Aggregator 由独占线程串行访问
-//   4. I/O 隔离 — 所有 I/O 在池化线程中执行，与数据处理解耦
+// 线程约束：
+//   - Enqueue / InjectFlush 可从任意线程调用；
+//   - Stop 与 Enqueue 并发时，Stop 之后到达的数据被拒绝；
+//   - 插件业务方法只由 PluginPool 的 worker 执行，同一实例串行。
 // ============================================================================
 
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
+#include "core/common/data_batch.h"
 #include "core/common/logging.h"
-#include "core/engine/self_observability.h"
 #include "core/common/status.h"
 #include "core/engine/async_channel.h"
-#include "core/common/data_batch.h"
+#include "core/engine/plugin_pool.h"
+#include "core/engine/timer_wheel.h"
 #include "core/threading/thread_pool.h"
-#include "core/threading/thread_util.h"
-#include "plugin/api/source_plugin.h"
-#include "plugin/api/processor_plugin.h"
 #include "plugin/api/aggregator_plugin.h"
+#include "plugin/api/processor_plugin.h"
 #include "plugin/api/sink_plugin.h"
+#include "plugin/api/source_plugin.h"
 
 namespace illuminator {
 
@@ -68,544 +62,157 @@ inline DropPolicy ResolveDropPolicy(const std::string& policy) {
                                    : DropPolicy::kDropNewest;
 }
 
-// ============================================================================
-// Pipeline — 单条异步数据处理管道
-// ============================================================================
-//
-// Pipeline 是数据处理的最小单元，包含一条完整的处理链路：
-//   Source → Processor[] → Aggregator(可选) → Sink[]
-//
-// 每个 Pipeline 拥有独立的 AsyncChannel 和 ProcessThread。
-// 管道之间完全隔离，一个管道阻塞不影响其他管道。
-// 所有数据源统一通过 TimerWheel 定时调用 Collect() 采集。
-// SinkPool 由运行入口设置，Pipeline 通过 shared_ptr 持有。
 class Pipeline {
 public:
     explicit Pipeline(const std::string& name,
                       size_t channel_capacity = 4096,
                       DropPolicy drop_policy = DropPolicy::kDropNewest,
-                      double bp_high = 0.8, double bp_low = 0.2)
-        : name_(name),
-          ingest_channel_(channel_capacity, drop_policy, bp_high, bp_low) {}
-    ~Pipeline() { Stop(); }
+                      double bp_high = 0.8, double bp_low = 0.2);
+    ~Pipeline();
 
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
 
     const std::string& name() const { return name_; }
 
-    // ---- 管线组装（在 Start() 之前调用） ----
-    void SetSource(std::unique_ptr<SourcePlugin> source) {
-        source_ = std::move(source);
+    // ---- 管线组装（Start 之前调用） ----
+    // unique_ptr 版本保留给直接装配的调用方；PluginManager 使用 shared_ptr
+    // 版本以便在管理面持有实例引用（查询状态/暂停/重配置）。
+    void SetSource(std::unique_ptr<SourcePlugin> source);
+    void SetSourceShared(std::shared_ptr<SourcePlugin> source);
+    SourcePlugin* GetSource();
+    void AddProcessor(std::unique_ptr<ProcessorPlugin> proc);
+    void AddProcessorShared(std::shared_ptr<ProcessorPlugin> proc);
+    void SetAggregator(std::unique_ptr<AggregatorPlugin> agg);
+    void SetAggregatorShared(std::shared_ptr<AggregatorPlugin> agg);
+    void AddSink(std::unique_ptr<SinkPlugin> sink);
+    void AddSinkShared(std::shared_ptr<SinkPlugin> sink);
+
+    // ---- 线程池与定时器注入（Start 之前） ----
+    void SetSinkPool(std::shared_ptr<ThreadPool> pool) {
+        sink_pool_ = std::move(pool);
     }
-    SourcePlugin* GetSource() { return source_.get(); }
-
-    void AddProcessor(std::unique_ptr<ProcessorPlugin> proc) {
-        processors_.push_back(std::move(proc));
+    void SetCollectPool(std::shared_ptr<ThreadPool> pool) {
+        collect_pool_ = std::move(pool);
     }
-
-    void SetAggregator(std::unique_ptr<AggregatorPlugin> agg) {
-        aggregator_ = std::move(agg);
+    void SetProcessPool(std::shared_ptr<ThreadPool> pool) {
+        process_pool_ = std::move(pool);
     }
+    void SetTimerWheel(TimerWheel* timer_wheel) { timer_wheel_ = timer_wheel; }
 
-    void AddSink(std::unique_ptr<SinkPlugin> sink) {
-        if (!sink) return;
-        sinks_.push_back(std::shared_ptr<SinkPlugin>(sink.release()));
-    }
+    // 是否按 Source::IntervalMs() 自动注册周期采集定时器。
+    // 直接使用 Pipeline 的测试默认关闭，由 PluginManager 打开。
+    void SetAutoCollect(bool enabled) { auto_collect_ = enabled; }
 
-    // ====================================================================
-    // AddSinkRuntime — 运行时动态添加 Sink
-    // ====================================================================
-    // 在 Pipeline 已经启动后安全地添加新的 Sink。方法内部会先调用 sink->Start()，
-    // 然后在写锁保护下加入 sinks_ 列表。ProcessThread 在遍历 sinks_ 时持有读锁，
-    // 因此本操作与数据处理并发安全。
-    Status AddSinkRuntime(std::unique_ptr<SinkPlugin> sink) {
-        if (!sink) {
-            return Status::Error(StatusCode::kInvalidArgument,
-                                 "Pipeline AddSinkRuntime received null sink");
-        }
-        if (!running_.load(std::memory_order_acquire)) {
-            return Status::Error(StatusCode::kUnavailable,
-                                 "Pipeline is not running: " + name_);
-        }
-        auto status = sink->Start();
-        if (!status.ok()) return status;
+    // ---- 动态 Sink ----
+    Status AddSinkRuntime(std::unique_ptr<SinkPlugin> sink);
+    Status RemoveSinkRuntime(const std::string& name);
 
-        std::unique_lock<std::shared_mutex> lock(sinks_mutex_);
-        sinks_.push_back(std::shared_ptr<SinkPlugin>(sink.release()));
-        return Status::Ok();
-    }
+    // ---- 插件级暂停/恢复（管理面使用） ----
+    // 暂停会先阻止新 turn 进入该插件，再等待插件池中所有在途 turn 结束，
+    // 最后调用插件自身的 Pause()。恢复过程中定时器/输入无需重新接线。
+    Status PausePlugin(const std::string& name);
+    Status ResumePlugin(const std::string& name);
 
-    // ====================================================================
-    // RemoveSinkRuntime — 运行时动态移除 Sink
-    // ====================================================================
-    // 按 Sink::Name() 查找并移除指定 Sink。持有写锁期间将 sink 从列表中取出，
-    // 释放锁后再调用 Flush() + Stop()，避免在持有写锁时执行可能阻塞的 I/O。
-    Status RemoveSinkRuntime(const std::string& name) {
-        std::unique_lock<std::shared_mutex> lock(sinks_mutex_);
-        auto it = std::find_if(sinks_.begin(), sinks_.end(),
-                               [&name](const std::shared_ptr<SinkPlugin>& s) {
-                                   return s && s->Name() == name;
-                               });
-        if (it == sinks_.end()) {
-            return Status::Error(StatusCode::kNotFound,
-                                 "Sink not found in pipeline: " + name);
-        }
-        auto sink = std::move(*it);
-        sinks_.erase(it);
-        lock.unlock();
-
-        sink->Flush();
-        sink->Stop();
-        return Status::Ok();
-    }
-
-    void SetSinkPool(std::shared_ptr<ThreadPool> pool) { sink_pool_ = std::move(pool); }
-
-    // ====================================================================
-    // Start — 启动管线
-    // ====================================================================
-    Status Start() {
-        if (!source_) {
-            return Status::Error(StatusCode::kInvalidArgument,
-                                 "Pipeline has no source: " + name_);
-        }
-        if (sinks_.empty()) {
-            return Status::Error(StatusCode::kInvalidArgument,
-                                 "Pipeline has no sinks: " + name_);
-        }
-
-        auto status = source_->Start();
-        if (!status.ok()) return status;
-
-        size_t started_processors = 0;
-        for (auto& p : processors_) {
-            status = p->Start();
-            if (!status.ok()) {
-                RollbackStart(started_processors, false, 0);
-                return status;
-            }
-            ++started_processors;
-        }
-        bool aggregator_started = false;
-        if (aggregator_) {
-            status = aggregator_->Start();
-            if (!status.ok()) {
-                RollbackStart(started_processors, false, 0);
-                return status;
-            }
-            aggregator_started = true;
-        }
-        size_t started_sinks = 0;
-        for (auto& s : sinks_) {
-            status = s->Start();
-            if (!status.ok()) {
-                RollbackStart(started_processors, aggregator_started, started_sinks);
-                return status;
-            }
-            ++started_sinks;
-        }
-
-        running_.store(true, std::memory_order_release);
-        last_flush_time_ = std::chrono::steady_clock::now();
-
-        process_thread_ = std::thread([this] {
-            SetThreadName(name_.substr(0, 15));
-            ProcessLoop();
-        });
-
-        IL_INFO("Pipeline '{}' started (v3 event-driven, channel capacity={})",
-                name_, ingest_channel_.capacity());
-        return Status::Ok();
-    }
-
-    // ====================================================================
-    // Stop — 优雅停止管线
-    // ====================================================================
-    Status Stop() {
-        if (!running_.exchange(false)) return Status::Ok();
-
-        source_->Stop();
-
-        if (process_thread_.joinable()) process_thread_.join();
-
-        // ProcessLoop has drained the channel and submitted its final batches.
-        // Wait only for this pipeline's writes; the shared pool remains usable.
-        {
-            std::unique_lock<std::mutex> lock(writes_mutex_);
-            writes_done_.wait(lock, [this] {
-                return pending_writes_.load(std::memory_order_acquire) == 0;
-            });
-        }
-
-        for (auto& p : processors_) p->Stop();
-        if (aggregator_) aggregator_->Stop();
-        {
-            std::shared_lock<std::shared_mutex> lock(sinks_mutex_);
-            for (auto& s : sinks_) {
-                s->Flush();
-                s->Stop();
-            }
-        }
-
-        auto& ch = ingest_channel_.stats();
-        IL_INFO("Pipeline '{}' stopped (enqueued={}, dequeued={}, dropped={}, "
-                "flush_injected={})",
-                name_,
-                ch.enqueued.load(std::memory_order_relaxed),
-                ch.dequeued.load(std::memory_order_relaxed),
-                ch.dropped.load(std::memory_order_relaxed),
-                ch.flush_injected.load(std::memory_order_relaxed));
-        return Status::Ok();
-    }
-
+    // ---- 生命周期 ----
+    Status Start();
+    Status Stop();
     bool IsRunning() const { return running_.load(std::memory_order_acquire); }
 
-    void Enqueue(DataBatchPtr batch) {
-        if (!batch || batch->Empty()) return;
-        if (!running_.load(std::memory_order_acquire)) return;
+    // ---- 数据入口 ----
+    void Enqueue(DataBatchPtr batch);
+    void InjectFlush();
 
-        if (!ingest_channel_.TryEnqueue(std::move(batch))) {
-            IL_WARN("Pipeline '{}': channel full, data dropped", name_);
-        }
-
-        bool bp = ingest_channel_.IsBackpressured() ||
-                  sink_pool_backpressured_.load(std::memory_order_acquire);
-        if (bp != last_backpressure_state_) {
-            last_backpressure_state_ = bp;
-            source_->OnBackpressure(bp);
-            if (bp) {
-                IL_WARN("Pipeline '{}': backpressure ON", name_);
-            } else {
-                IL_INFO("Pipeline '{}': backpressure OFF", name_);
-            }
-        }
-    }
-
-    void InjectFlush() {
-        if (!ingest_channel_.InjectFlush()) {
-            IL_WARN("Pipeline '{}': failed to inject FlushSentinel", name_);
-        }
-    }
-
-    bool HasAggregator() const { return aggregator_ != nullptr; }
+    bool HasAggregator() const { return aggregator_rt_ != nullptr; }
     uint32_t FlushIntervalMs() const {
-        return aggregator_ ? aggregator_->FlushIntervalMs() : 0;
+        if (!aggregator_rt_) return 0;
+        auto* agg = dynamic_cast<AggregatorPlugin*>(
+            aggregator_rt_->plugin.get());
+        return agg ? agg->FlushIntervalMs() : 0;
     }
 
-    // ---- 统计查询 ----
-    uint64_t BatchesProcessed() const { return batches_processed_.load(); }
-    uint64_t RecordsProcessed() const { return records_processed_.load(); }
-    uint64_t ErrorCount() const { return error_count_.load(); }
+    // ---- 统计 ----
+    uint64_t BatchesProcessed() const {
+        return batches_processed_.load(std::memory_order_relaxed);
+    }
+    uint64_t RecordsProcessed() const {
+        return records_processed_.load(std::memory_order_relaxed);
+    }
+    uint64_t ErrorCount() const;
 
-    uint64_t ChannelEnqueued() const {
-        return ingest_channel_.stats().enqueued.load(std::memory_order_relaxed);
-    }
-    uint64_t ChannelDequeued() const {
-        return ingest_channel_.stats().dequeued.load(std::memory_order_relaxed);
-    }
-    uint64_t ChannelDropped() const {
-        return ingest_channel_.stats().dropped.load(std::memory_order_relaxed);
-    }
-    uint64_t ChannelFlushInjected() const {
-        return ingest_channel_.stats().flush_injected.load(std::memory_order_relaxed);
-    }
-    uint64_t ChannelBackpressureEvents() const {
-        return ingest_channel_.stats().backpressure_events.load(std::memory_order_relaxed);
-    }
-    size_t ChannelSize() const { return ingest_channel_.SizeApprox(); }
-    size_t ChannelCapacity() const { return ingest_channel_.capacity(); }
-    bool ChannelBackpressured() const { return ingest_channel_.IsBackpressured(); }
+    uint64_t ChannelEnqueued() const;
+    uint64_t ChannelDequeued() const;
+    uint64_t ChannelDropped() const;
+    uint64_t ChannelFlushInjected() const;
+    uint64_t ChannelBackpressureEvents() const;
+    size_t ChannelSize() const;
+    size_t ChannelCapacity() const;
+    bool ChannelBackpressured() const;
 
-    StatusOr<DataBatchPtr> RunProcessors(DataBatchPtr batch) {
-        for (auto& proc : processors_) {
-            auto result = proc->Process(std::move(batch));
-            if (!result.ok())
-                return result.status();
-            batch = std::move(*result);
-        }
-        return batch;
-    }
+    // 同步执行 Processor 链（供测试/工具使用，不进入调度器）。
+    StatusOr<DataBatchPtr> RunProcessors(DataBatchPtr batch);
 
-    std::vector<std::shared_ptr<SinkPlugin>> GetSinks() const {
-        std::shared_lock<std::shared_mutex> lock(sinks_mutex_);
-        return sinks_;
-    }
+    std::vector<std::shared_ptr<SinkPlugin>> GetSinks() const;
 
-    // ========================================================================
-    // Reconfigure — 运行时动态重配置，贯穿 Pipeline 全链路
-    // ========================================================================
-    // 依次调用 Source → Processors → Aggregator → Sinks 的 Reconfigure()。
-    // 对于返回 kUnimplemented 的插件，跳过而不中断链路（向后兼容）。
-    // 其他非 ok 状态会立即返回错误。
-    Status Reconfigure(const ConfigValue& params) {
-        bool requires_restart = false;
-        if (source_) {
-            auto s = source_->Reconfigure(params);
-            if (!IsReconfigureContinueCode(s.code())) return s;
-            if (s.code() == StatusCode::kRequiresRestart) requires_restart = true;
-        }
-        for (auto& p : processors_) {
-            auto s = p->Reconfigure(params);
-            if (!IsReconfigureContinueCode(s.code())) return s;
-            if (s.code() == StatusCode::kRequiresRestart) requires_restart = true;
-        }
-        if (aggregator_) {
-            auto s = aggregator_->Reconfigure(params);
-            if (!IsReconfigureContinueCode(s.code())) return s;
-            if (s.code() == StatusCode::kRequiresRestart) requires_restart = true;
-        }
-        {
-            std::shared_lock<std::shared_mutex> lock(sinks_mutex_);
-            for (auto& s : sinks_) {
-                auto rc = s->Reconfigure(params);
-                if (!IsReconfigureContinueCode(rc.code())) return rc;
-                if (rc.code() == StatusCode::kRequiresRestart) requires_restart = true;
-            }
-        }
-        if (requires_restart) {
-            return Status(StatusCode::kRequiresRestart,
-                          "some parameters require restart to take effect");
-        }
-        return Status::Ok();
-    }
+    // 兼容旧接口：直接广播 Reconfigure。新代码应由 PluginManager 逐插件
+    // 在独占执行权内更新；Pipeline 不再承担配置广播职责。
+    Status Reconfigure(const ConfigValue& params);
 
 private:
-    void RollbackStart(size_t started_processors,
-                       bool aggregator_started,
-                       size_t started_sinks) {
-        for (size_t i = 0; i < started_sinks; ++i) {
-            sinks_[i]->Stop();
-        }
-        if (aggregator_started) {
-            aggregator_->Stop();
-        }
-        for (size_t i = 0; i < started_processors; ++i) {
-            processors_[i]->Stop();
-        }
-        source_->Stop();
-    }
+    std::shared_ptr<PluginRuntime> MakeRuntime(std::shared_ptr<Plugin> plugin,
+                                               PluginPoolKind kind,
+                                               bool source = false,
+                                               bool aggregator = false);
 
-    void ProcessLoop() {
-        uint32_t loop_count = 0;
+    // 把批次投递到一个插件输入队列，并在成功入队后请求调度。
+    bool Deliver(const std::shared_ptr<PluginRuntime>& target,
+                 DataBatchPtr batch);
+    // 投递到处理器链头部（无处理器时到 Aggregator/Sink）。
+    bool DeliverToFirstStage(DataBatchPtr batch);
+    // 从第 index 个 Processor 输出流向下游。
+    bool DeliverFromProcessor(size_t index, DataBatchPtr batch);
+    // 复制 Sink 列表并投递到所有 Sink；返回是否全部接受。
+    bool DeliverToSinks(DataBatchPtr batch);
 
-        while (running_.load(std::memory_order_acquire)) {
-            MaybeForceFlush();
-
-            auto item = ingest_channel_.Dequeue(std::chrono::milliseconds(100));
-            if (!item) {
-                if (++loop_count % 100 == 0) SyncChannelMetrics();
-                continue;
-            }
-
-            std::visit(Overloaded{
-                [this](DataBatchPtr& batch) {
-                    HandleData(std::move(batch));
-                },
-                [this](FlushSentinel&) {
-                    HandleFlush();
-                    last_flush_time_ = std::chrono::steady_clock::now();
-                },
-            }, *item);
-
-            if (++loop_count % 100 == 0) {
-                SyncChannelMetrics();
-                SyncSinkPoolMetrics();
-                auto usage = ResourceLimiter::Instance().Check();
-                if (usage.memory_exceeded) {
-                    IL_WARN("Pipeline '{}': memory limit exceeded (RSS={} bytes)",
-                            name_, usage.rss_bytes);
-                }
-            }
-        }
-
-        Drain();
-    }
-
-    void HandleData(DataBatchPtr batch) {
-        records_processed_.fetch_add(batch->Size(), std::memory_order_relaxed);
-
-        for (auto& proc : processors_) {
-            auto result = proc->Process(std::move(batch));
-            if (!result.ok()) {
-                error_count_.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-            batch = std::move(result.value());
-            if (!batch || batch->Empty()) return;
-        }
-
-        if (aggregator_) {
-            aggregator_->Add(std::move(batch));
-        } else {
-            SubmitToSinks(std::move(batch));
-        }
-
-        batches_processed_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    void HandleFlush() {
-        if (!aggregator_) return;
-
-        auto result = aggregator_->Flush();
-        if (result.ok()) {
-            for (auto& batch : result.value()) {
-                SubmitToSinks(std::move(batch));
-            }
-        }
-        last_flush_time_ = std::chrono::steady_clock::now();
-    }
-
-    void MaybeForceFlush() {
-        if (!aggregator_) return;
-
-        const uint32_t interval_ms = aggregator_->FlushIntervalMs();
-        if (interval_ms == 0) return;
-
-        const auto now = std::chrono::steady_clock::now();
-        const auto max_delay = std::chrono::milliseconds(interval_ms * 3);
-        if (now - last_flush_time_ >= max_delay) {
-            IL_WARN("Pipeline '{}': forced flush (no sentinel for {}ms)",
-                    name_, interval_ms * 3);
-            HandleFlush();
-        }
-    }
-
-    void Drain() {
-        while (auto item = ingest_channel_.TryDequeue()) {
-            std::visit(Overloaded{
-                [this](DataBatchPtr& batch) {
-                    HandleData(std::move(batch));
-                },
-                [this](FlushSentinel&) {
-                    HandleFlush();
-                },
-            }, *item);
-        }
-        if (aggregator_) HandleFlush();
-    }
-
-    void SubmitToSinks(DataBatchPtr batch) {
-        ConstDataBatchPtr const_batch = batch;
-
-        if (!sink_pool_) {
-            std::shared_lock<std::shared_mutex> lock(sinks_mutex_);
-            for (auto& sink : sinks_) {
-                auto status = sink->Write(const_batch);
-                if (!status.ok()) {
-                    IL_WARN("Sink write error in pipeline '{}': {}",
-                            name_, status.message());
-                    error_count_.fetch_add(1, std::memory_order_relaxed);
-                }
-            }
-            return;
-        }
-
-        static constexpr size_t kMaxPendingTasks = 256;
-        static constexpr size_t kSinkPoolHighWatermark = 128;
-        const size_t pending = sink_pool_->PendingTasks();
-
-        if (pending > kSinkPoolHighWatermark) {
-            InternalMetrics::Instance().SetGauge(
-                "pipeline_" + name_ + "_sink_pool_backpressure", 1.0);
-            sink_pool_backpressured_.store(true, std::memory_order_release);
-        } else {
-            InternalMetrics::Instance().SetGauge(
-                "pipeline_" + name_ + "_sink_pool_backpressure", 0.0);
-            sink_pool_backpressured_.store(false, std::memory_order_release);
-        }
-
-        if (pending > kMaxPendingTasks) {
-            IL_WARN("Pipeline '{}': SinkPool overloaded ({} pending), dropping batch",
-                    name_, pending);
-            InternalMetrics::Instance().Inc("pipeline_" + name_ + "_sink_drops_total");
-            error_count_.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        std::shared_lock<std::shared_mutex> lock(sinks_mutex_);
-        for (auto& sink : sinks_) {
-            pending_writes_.fetch_add(1, std::memory_order_relaxed);
-            sink_pool_->Submit(
-                [sink, const_batch, this]() -> void {
-                    WriteCompletion completion{this};
-                    auto status = sink->Write(const_batch);
-                    if (!status.ok()) {
-                        IL_WARN("Sink write error in pipeline '{}': {}",
-                                name_, status.message());
-                        error_count_.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-            );
-        }
-    }
-
-    void SyncSinkPoolMetrics() {
-        if (!sink_pool_) return;
-        auto& m = InternalMetrics::Instance();
-        const size_t pending = sink_pool_->PendingTasks();
-        m.SetGauge("pipeline_" + name_ + "_sink_pool_pending",
-                   static_cast<double>(pending));
-    }
-
-    void SyncChannelMetrics() {
-        auto& m = InternalMetrics::Instance();
-        const auto& s = ingest_channel_.stats();
-        std::string prefix = "pipeline_" + name_ + "_channel_";
-        m.SetGauge(prefix + "size", static_cast<double>(ingest_channel_.SizeApprox()));
-        m.SetGauge(prefix + "enqueued", static_cast<double>(
-            s.enqueued.load(std::memory_order_relaxed)));
-        m.SetGauge(prefix + "dequeued", static_cast<double>(
-            s.dequeued.load(std::memory_order_relaxed)));
-        m.SetGauge(prefix + "dropped", static_cast<double>(
-            s.dropped.load(std::memory_order_relaxed)));
-        m.SetGauge(prefix + "flush_injected", static_cast<double>(
-            s.flush_injected.load(std::memory_order_relaxed)));
-        m.SetGauge(prefix + "backpressure_events", static_cast<double>(
-            s.backpressure_events.load(std::memory_order_relaxed)));
-        m.SetGauge(prefix + "utilization",
-            ingest_channel_.capacity() > 0
-            ? static_cast<double>(ingest_channel_.SizeApprox()) / ingest_channel_.capacity()
-            : 0.0);
-    }
+    std::shared_ptr<PluginRuntime> FindRuntime(const std::string& name) const;
+    PluginPool* PoolFor(PluginRuntime& runtime);
+    void DrainAllInputs(std::chrono::milliseconds timeout);
+    bool AllInputsEmpty() const;
+    void StopSchedulers();
+    void CloseChannels();
+    AsyncChannel* IngestChannel() const;
+    void RollbackStart(size_t started_sinks, bool aggregator_started,
+                       size_t started_processors, bool source_started);
 
     std::string name_;
-    std::atomic<bool> running_{false};
+    size_t channel_capacity_;
+    DropPolicy drop_policy_;
+    double bp_high_;
+    double bp_low_;
 
-    std::unique_ptr<SourcePlugin> source_;
-    std::vector<std::unique_ptr<ProcessorPlugin>> processors_;
-    std::unique_ptr<AggregatorPlugin> aggregator_;
-    std::vector<std::shared_ptr<SinkPlugin>> sinks_;
-    mutable std::shared_mutex sinks_mutex_;
+    std::shared_ptr<PluginRuntime> source_rt_;
+    std::shared_ptr<PluginRuntime> aggregator_rt_;
+    std::vector<std::shared_ptr<PluginRuntime>> processors_;
+    std::vector<std::shared_ptr<PluginRuntime>> sinks_;
+    std::vector<std::shared_ptr<PluginRuntime>> all_runtimes_;
+    mutable std::shared_mutex topology_mutex_;
 
-    AsyncChannel ingest_channel_;
+    std::shared_ptr<ThreadPool> collect_pool_;
+    std::shared_ptr<ThreadPool> process_pool_;
     std::shared_ptr<ThreadPool> sink_pool_;
+    std::unique_ptr<PluginPool> collect_sched_;
+    std::unique_ptr<PluginPool> process_sched_;
+    std::unique_ptr<PluginPool> sink_sched_;
 
-    // Completion runs even when Write throws (packaged_task stores the exception).
-    struct WriteCompletion {
-        Pipeline* pipeline;
-        ~WriteCompletion() {
-            // The decrement and notification share the waiter's lock: a zero
-            // count must imply the completion no longer needs Pipeline state.
-            std::lock_guard<std::mutex> lock(pipeline->writes_mutex_);
-            if (pipeline->pending_writes_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                pipeline->writes_done_.notify_all();
-            }
-        }
-    };
-    std::atomic<size_t> pending_writes_{0};
-    std::mutex writes_mutex_;
-    std::condition_variable writes_done_;
-    std::thread process_thread_;
+    TimerWheel* timer_wheel_ = nullptr;
+    uint32_t source_timer_id_ = 0;
+    uint32_t flush_timer_id_ = 0;
+    bool auto_collect_ = false;
 
-    std::chrono::steady_clock::time_point last_flush_time_{};
-
-    std::atomic<bool> last_backpressure_state_{false};
-    std::atomic<bool> sink_pool_backpressured_{false};
-
+    std::atomic<bool> running_{false};
     std::atomic<uint64_t> batches_processed_{0};
     std::atomic<uint64_t> records_processed_{0};
-    std::atomic<uint64_t> error_count_{0};
+    std::atomic<uint64_t> local_errors_{0};
 };
 
 }  // namespace illuminator

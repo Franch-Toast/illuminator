@@ -139,7 +139,25 @@ private:
 // ---- EngineConfig: 管道引擎全局配置 ----
 struct EngineConfig {
     uint32_t collect_pool_threads = 0;  // CollectPool 线程数（0 = auto: 2）
+    uint32_t process_pool_threads = 0;  // ProcessPool 线程数（0 = auto: 2）
     uint32_t sink_pool_threads = 0;     // SinkPool 线程数（0 = auto: CPU核数/2）
+
+    // 事件循环线程数。当前薄封装为单事件线程（TimerWheel 与 fd 监听共用），
+    // 保留配置项用于预算校验和后续扩展，非 0/1 值会被视为需要重启宿主。
+    uint32_t event_loop_threads = 1;
+    // 管理线程数（PluginManager 串行推进配置/生命周期操作）。
+    uint32_t management_threads = 1;
+    // 插件实例上限与托管内存预算；0 表示不限制。
+    size_t max_plugin_instances = 256;
+    size_t managed_memory_bytes = 64 * 1024 * 1024;
+
+    // 各数据池的硬容量（0 表示不限制）。插件调度器在池满时进入 Waiting。
+    size_t collect_max_queue_items = 0;
+    size_t process_max_queue_items = 0;
+    size_t sink_max_queue_items = 0;
+    size_t collect_max_in_flight = 0;
+    size_t process_max_in_flight = 0;
+    size_t sink_max_in_flight = 0;
 
     struct ChannelConfig {
         std::string size = "medium";            // small(1024) | medium(4096) | large(16384)
@@ -147,6 +165,38 @@ struct EngineConfig {
         double backpressure_high = 0.8;
         double backpressure_low = 0.2;
     } channel;
+};
+
+// ---- 配置驱动的插件实例声明 ----
+//
+// YAML 中的 plugins: 列表被解析成这些结构。PluginManager 按 type 从
+// PluginRegistry 创建实例，再用 id 在 pipelines: 中引用。
+struct PluginInstanceSpec {
+    std::string id;                 // 实例唯一标识（pipeline 引用此值）
+    std::string type;               // 注册表中的插件名，如 system_cpu
+    ConfigValue config;             // 插件专属配置（扁平点号键）
+    std::string run_mode = "shared";  // shared | dedicated（process 暂不支持）
+    std::string desired_state = "running";  // running | stopped | paused
+    uint32_t config_revision = 1;   // 期望配置版本，用于陈旧更新检测
+};
+
+// ---- 一条 Pipeline 的声明 ----
+// processors/aggregator 可为空；sinks 至少一个。引用值均为 PluginInstanceSpec::id。
+struct PipelineSpec {
+    std::string name;
+    std::string source;
+    std::vector<std::string> processors;
+    std::string aggregator;
+    std::vector<std::string> sinks;
+};
+
+// ---- RuntimeConfig: 配置驱动的运行时描述 ----
+// 只包含构建/启动所需内容；日志等宿主设置仍由 GlobalConfig 承载。
+struct RuntimeConfig {
+    uint32_t api_version = 1;
+    EngineConfig engine;
+    std::vector<PluginInstanceSpec> plugins;
+    std::vector<PipelineSpec> pipelines;
 };
 
 // ---- GlobalConfig: 全局配置结构 ----
@@ -162,6 +212,21 @@ struct GlobalConfig {
     std::vector<std::string> plugin_dirs;
     // 管道引擎配置
     EngineConfig engine;
+
+    // 配置驱动的运行时部分（plugins:/pipelines:/api_version）
+    uint32_t api_version = 1;
+    std::vector<PluginInstanceSpec> plugins;
+    std::vector<PipelineSpec> pipelines;
+
+    // 提取运行时描述，供 PluginManager::ApplyConfig 使用。
+    RuntimeConfig ToRuntimeConfig() const {
+        RuntimeConfig runtime;
+        runtime.api_version = api_version;
+        runtime.engine = engine;
+        runtime.plugins = plugins;
+        runtime.pipelines = pipelines;
+        return runtime;
+    }
 };
 
 }  // namespace illuminator

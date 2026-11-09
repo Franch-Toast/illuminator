@@ -1,6 +1,10 @@
 # 03 插件接口、扩展方式与跨平台
 
-[返回总览](../core-architecture-redesign.md)。以下基于现有类提出扩展，示意接口不是已经实现的 SDK。
+[返回总览](../core-architecture-redesign.md)。以下基于现有类提出扩展。
+
+> 实施状态：`Reconfigure/Pause/Resume/CheckSupport`、插件类型与平台后端
+> 已实现；示意接口与最终代码在细节上可能不同，以
+> [实施状态](../implementation-status.md) 和源码为准。
 
 ## 1. 保留 Plugin 和四种子类
 
@@ -63,6 +67,18 @@ private:
 };
 ```
 
+### 2.1 运行方式
+
+每个插件在配置里声明运行方式，默认使用共享池：
+
+| run_mode | 行为 | 适用 |
+| --- | --- | --- |
+| shared（默认） | 进入所属池的待处理队列，与其他插件共享线程 | 绝大多数插件 |
+| dedicated | 自己的有界队列 + 一个固定线程；不进共享待处理队列 | 必须固定线程、优先级或亲和性的 SDK |
+| process（后续） | 独立进程 | 不可信或可能崩溃的扩展 |
+
+dedicated 的线程数、优先级、亲和性和栈大小记入 EngineConfig 总预算，不能因为配置了 dedicated 就绕过线程上限。dedicated 仍然只有一个业务方法在途，业务接口和 shared 完全相同。
+
 PluginUpdatePlan 是说明更新方式的数据结构，包括在线更新、暂停后更新、重建插件或需要重启宿主，以及受影响实例、资源增量、可能间隙和失败恢复办法。它不是新的运行时组件。
 
 PlanUpdate 若读取插件当前业务状态，也必须通过同一串行调度进入；const 不能替代并发保护。PluginRegistry 的静态说明可以直接读取，PluginManager 的状态查询使用独立发布的快照。
@@ -82,6 +98,8 @@ PauseCollection / ResumeCollection 在迁移期转到 Pause / Resume；最终只
 | Pause() | 暂停采集；BPF 关闭 gate 等 | 停止新调度，等待已执行的方法返回，必要时排空旧数据 |
 | Reconfigure(config) | 应用已校验的新配置 | 不与旧业务方法重叠，按计划完成暂停和等待 |
 | Flush / Stop() | 输出剩余缓冲、释放文件和探针等资源 | 已处理相关队列，所有会访问资源的旧任务/回调结束 |
+
+Init / Start / Stop / Reconfigure 都按 02 §3.4 的独占执行约定进入，不与业务方法并发。
 
 管理器的 StartPlugin 操作包含上述完整启动过程，用户无需先 Start 再手动 Resume。保持 Source 输入关闭是启动过程的内部步骤；当前 eBPF Start 行为需相应调整，不能一边打开 gate 一边假设准备阶段没有采集副作用。
 
@@ -178,14 +196,14 @@ Linux 实现 | QNX 实现 | Windows 实现 | macOS 实现
 可选能力：Linux eBPF / 原生追踪 / 其他平台采集
 ```
 
-EventLoop 首选封装 libuv；TimerWheel 可以基于相同事件线程工作。涉及 libuv 句柄的注册、关闭都在所属线程执行，并等待关闭回调后释放内存。
+EventLoop 使用薄平台封装（见 7.2）；TimerWheel 可以基于相同事件线程工作。fd/句柄的注册和关闭都在所属线程执行，并等待关闭完成后释放内存。
 
-业务采集与写入仍使用受硬容量约束的 CollectPool/SinkPool；若某些 libuv DNS/文件 API 另用库内全局线程池，需统计隐含线程和任务，不能遗漏在进程预算之外。
+业务采集与写入仍使用受硬容量约束的 CollectPool/SinkPool；若平台 API 或第三方库另用内部线程池，需统计隐含线程和任务，不能遗漏在进程预算之外。
 
 | 能力 | Linux | QNX | Windows | macOS |
 | --- | --- | --- | --- | --- |
-| 公共插件管理/线程池/配置 | 首批实现与验证 | 首批实现与验证 | 首批实现与验证 | 首批实现与验证 |
-| EventLoop 候选后端 | libuv epoll | libuv POSIX poll/QNX，需目标验证 | libuv IOCP/完成通知 | libuv kqueue |
+| 公共插件管理/线程池/配置 | 首批实现与验证 | 后续适配 | 后续适配 | 后续适配 |
+| EventLoop 后端 | epoll（已确认，Linux 先行） | poll（后续） | IOCP（后续） | kqueue（后续） |
 | 系统/进程采集 | procfs/系统接口 | 原生接口 | 系统计数与进程接口 | Mach/系统接口 |
 | 内置热插拔/录制 | 同一管理协议与数据语义 | 同左 | 同左 | 同左 |
 | EbpfSourceBase | 按内核/权限可用 | 明确不可用 | 首期不提供 | 不提供 |
@@ -194,11 +212,38 @@ EventLoop 首选封装 libuv；TimerWheel 可以基于相同事件线程工作�
 
 四平台兼容指公共行为一致，不要求采集机制完全相同。原生高级追踪仍是独立开发任务，不能凭接口预留声称已有 ETW 或 QNX SAT 插件。
 
-### QNX 与工具链
+### 7.1 QNX 与工具链
 
-分别确定 QNX 7.1/8.0、CPU 架构、编译器、标准库、libuv 版本和目标测试结果。已有 QNX 源码路径不代表选定工具链已经生产可用；C++20 要求也不能直接套到较旧编译器。
+QNX 目标工具链使用 **C++17**。核心代码统一按 C++17 编写，不使用 coroutine、concepts、designated initializers 等 C++20-only 特性；Linux 构建同样以 C++17 验证，避免平台之间出现语言特性分叉。QNX 7.1/8.0、CPU 架构、编译器和标准库的具体版本仍需目标设备确认；已有 QNX 源码路径不代表工具链已经生产可用。
 
-本方案不强制 coroutine，可使用兼容取消标记；如需降到 C++17，另做接口与构建参数审计。libuv 无法满足已选目标时，可在 EventLoop 接口下提供受限 POSIX poll 实现，但要承担实际构建和目标验证成本。
+### 7.2 EventLoop 选型（已确认：薄平台封装）
+
+**决策：采用薄平台封装。** 主要平台是 Linux，当前开发和验证也全部在 Linux；先完成 Linux 后端，QNX/macOS/Windows 按同一接口后续适配。libuv 保留为对比和 Windows 备选，不作为核心依赖。
+
+**方案 A：薄平台封装。** 定义一个很小的 EventLoop 接口（注册/撤销 fd 监听、添加/取消定时器、跨线程投递、运行/停止），每个平台各自实现：Linux 用 epoll + eventfd + timerfd，QNX 用 poll + 管道唤醒 + 定时堆，macOS 用 kqueue，Windows 用 IOCP。
+
+**方案 B：libuv 统一后端。** EventLoop 内部封装 `uv_loop_t`，用 `uv_poll` 监听 fd、`uv_timer` 定时、`uv_async` 跨线程唤醒。
+
+| 维度 | 薄平台封装 | libuv |
+| --- | --- | --- |
+| 依赖 | 无新增第三方 | 新增 libuv，需要版本、构建和许可证核对 |
+| 线程预算 | 完全可控 | 文件/DNS 异步会使用 libuv 内部线程池，需计入或避免 |
+| QNX | poll 可用，需目标验证 | 有 QNX 移植但不是 Tier 1，需目标验证 |
+| Windows 完成语义 | 可用 IOCP 实现 | `uv_poll` 主要覆盖 socket/pipe；文件操作走内部线程池，不是通用 IOCP |
+| eBPF ring buffer | 直接 `epoll_ctl` 注册 `ring_buffer__epoll_fd()` | 需验证 `uv_poll` 对该 fd 的行为 |
+| 定时器 | 复用现有 TimerWheel/最小堆 | `uv_timer` 成熟，但精度为毫秒 |
+| 关闭与资源寿命 | 自己定义，透明但需覆盖边界 | 有成熟规则，但所有 handle 操作必须在 loop 线程 |
+| 开发/维护 | 四套实现，IOCP 工作量大 | 接入较快，后续依赖上游维护 |
+| 车端/RT | 无隐藏线程，便于预算和审计 | 需额外核对内部线程和调度行为 |
+
+Linux 先做：
+
+1. 定义 EventLoop 接口（Watch/Unwatch、AddTimer/CancelTimer、Post、Run/Stop）；
+2. 用 epoll + eventfd + timerfd 实现，复用现有 TimerWheel 的等待逻辑；
+3. eBPF 用 `ring_buffer__epoll_fd()` 直接注册；
+4. 覆盖定时、取消、跨线程唤醒、撤销/关闭竞态测试。
+
+其他平台后续按同一接口实现：QNX 用 poll，macOS 用 kqueue，Windows 用 IOCP。Windows 如需缩短交付时间，可以在该平台内部使用 libuv，但不改变核心接口。
 
 热路径不依赖未验证的 TLS 初始化或独立 libpthread 假设。线程命名、路径、进程统计和时钟通过平台实现处理。通用公开头不包含 Linux/BPF/Windows 原生头，Bazel 按 platform/toolchain 拆依赖，不能让 core/engine 默认链接 libbpf。
 

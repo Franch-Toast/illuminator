@@ -2,6 +2,11 @@
 
 [返回总览](../core-architecture-redesign.md)。外部控制统一进入 PluginManager，插件数据仍通过 Pipeline 和 AsyncChannel 流动。
 
+> 实施状态：`RuntimeConfig`/严格 YAML、`ApplyConfig`、版本冲突、
+> `Pause/Resume/Reconfigure/RemoveInstance`、动态 Sink 删除与 CLI
+> `run --config` 已实现；HTTP/JSON Patch/远程操作状态不在本期，见
+> [实施状态](../implementation-status.md)。
+
 ## 1. 配置沿用 ConfigValue / GlobalConfig / EngineConfig
 
 YAML、CLI 和 HTTP JSON 都先转换为同一种完整配置，再校验和应用。保留现有名字和结构方向：
@@ -12,10 +17,11 @@ YAML、CLI 和 HTTP JSON 都先转换为同一种完整配置，再校验和应�
 
 插件/Pipeline 的配置项可以用 PluginConfig / PipelineConfig 等直接的数据结构名描述。这些是 GlobalConfig 中的数据，不是新增运行组件。
 
-下面是拟扩展的格式，**不是当前 CLI 已经支持的配置**：
+下面是当前已支持的格式（完整示例见
+[`illuminator.yaml.example`](../../illuminator.yaml.example)）：
 
 ```yaml
-api_version: illuminator/v1
+api_version: 1
 global:
   data_dir: ./data
   plugin_dirs: []
@@ -25,42 +31,37 @@ engine:
   sink_pool_threads: 2
   max_plugin_instances: 256
   managed_memory_bytes: 67108864
+  channel:
+    size: medium
+    drop_policy: drop_newest
 plugins:
-  cpu:
+  - id: cpu
     type: system_cpu
-    config_version: 1
-    desired_state: enabled
+    config_revision: 1         # 可选，用于陈旧更新检测
+    desired_state: running     # running | stopped | paused
+    run_mode: shared
     config:
       interval_ms: 1000
-      selection:
-        per_cpu: true
-      labels:
-        device: vehicle-01
-  record:
+      per_cpu: true
+  - id: record
     type: recording
-    config_version: 1
-    desired_state: enabled
     config:
       output_dir: ./data
-      rotation:
-        max_bytes: 268435456
-        max_files: 4
-      durability: buffered
+      feature_name: cpu
+      auto_start: true
 pipelines:
-  cpu_monitor:
+  - name: cpu_monitor
     source: cpu
-    processors: []
-    aggregator: null
-    sinks:
-      - plugin: record
-        delivery: best_effort
-        channel:
-          max_items: 32
-          max_bytes: 4194304
-          drop_policy: drop_newest
+    sinks: [record]
 ```
 
-保留 source / processors / aggregator / sinks 的 Pipeline 表达。后续需要多个输出或类型分支时再增加命名连接字段，不要求简单流程先改写为通用图语言。
+保留 source / processors / aggregator / sinks 的 Pipeline 表达。`plugins`
+是列表，`id` 唯一；一个实例只能在一个 Pipeline/角色中使用。当前不支持
+`SinkBindingSpec` 的 delivery/channel 覆盖，也不支持命名连接图。
+
+`run_mode` 取 `shared`（默认）或 `dedicated`；`process` 明确拒绝。
+当前 `dedicated` 虽可解析，但 `ApplyConfig` 返回 `kUnimplemented`，实现进度见
+[实施状态](../implementation-status.md)。
 
 PluginManager 检查实例 ID、配置类型、Pipeline 引用、数据类型、共享实例限制和资源额度。线程数等全局配置可能要求重启宿主，不能统一承诺在线生效。
 
@@ -123,7 +124,7 @@ schema 采用 JSON Schema 2020-12 的选定子集，支持嵌套对象、数组�
 
 999Hz 只表示示例字段上界，不是安全负载承诺。实际权限、cgroup 能力、Map 容量、采样率与栈深组合等，仍由插件检查并通过 ResourceLimiter 准入。
 
-使用维护中的 schema validator，并验证四平台可构建；不支持的关键字在注册类型时拒绝，不能静默忽略。未知配置字段默认报错，避免拼写错误被当成更新成功。
+使用维护中的 schema validator，并验证目标平台可构建（当前先验证 Linux）；不支持的关键字在注册类型时拒绝，不能静默忽略。未知配置字段默认报错，避免拼写错误被当成更新成功。
 
 x-update-hint 和表单提示只影响显示，实际步骤由插件 PlanUpdate 和当前能力决定。同一参数在不同内核/设备上可能需要在线修改、暂停或重建。
 

@@ -1,5 +1,6 @@
-build --cxxopt=-std=c++2a
-build --host_cxxopt=-std=c++2a
+# 核心运行时使用 C++17（QNX 目标工具链要求），Linux 构建同样以 C++17 验证。
+build --cxxopt=-std=c++17
+build --host_cxxopt=-std=c++17
 build --copt=-Wall
 build --copt=-Wextra
 build --copt=-Wno-unused-parameter
@@ -31,5 +32,9 @@ build:asan --linkopt=-fsanitize=address
 build:tsan --strip=never
 build:tsan --copt=-fsanitize=thread
 build:tsan --linkopt=-fsanitize=thread
+
+# eBPF 插件（on_cpu_profile）：需要 bpftool + clang + libbpf-dev。
+# 默认构建不生成 BPF skeleton，普通 CI 只运行非特权测试。
+build:ebpf --define=illuminator_ebpf=true
 
 test --test_output=errors

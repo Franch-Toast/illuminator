@@ -64,19 +64,21 @@ namespace illuminator {
         return static_cast<skel_t*>(raw_skel_);                               \
     }                                                                         \
     SkelCallbacks MakeSkelCallbacks() const override {                        \
+        /* C++17 不支持 designated initializers，按 SkelCallbacks 成员声明    \
+         * 顺序进行聚合初始化：open / load / attach / destroy。 */            \
         return {                                                              \
-            .open    = []() -> void* {                                        \
+            []() -> void* {                                                   \
                 return static_cast<void*>(skel_prefix##_bpf__open());         \
             },                                                                \
-            .load    = [](void* s) -> int {                                   \
+            [](void* s) -> int {                                              \
                 return skel_prefix##_bpf__load(                               \
                     static_cast<skel_prefix##_bpf*>(s));                      \
             },                                                                \
-            .attach  = [](void* s) -> int {                                   \
+            [](void* s) -> int {                                              \
                 return skel_prefix##_bpf__attach(                             \
                     static_cast<skel_prefix##_bpf*>(s));                      \
             },                                                                \
-            .destroy = [](void* s) {                                          \
+            [](void* s) {                                                     \
                 skel_prefix##_bpf__destroy(                                   \
                     static_cast<skel_prefix##_bpf*>(s));                      \
             },                                                                \

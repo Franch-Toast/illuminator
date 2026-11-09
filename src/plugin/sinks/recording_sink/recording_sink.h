@@ -47,7 +47,14 @@ public:
         output_dir_ = config["output_dir"].AsString("/tmp/illuminator_recordings");
         max_file_bytes_ = static_cast<uint64_t>(
             config["max_file_mb"].AsInt(100)) * 1024ULL * 1024ULL;
+        // 配置驱动运行时没有宿主显式调用 StartRecording；auto_start 让
+        // Pipeline 的 Start 直接开始录制。
+        auto_start_ = config["auto_start"].AsBool(false);
         return Status::Ok();
+    }
+
+    Status Start() override {
+        return auto_start_ ? StartRecordingWithStatus() : Status::Ok();
     }
 
     Status Write(ConstDataBatchPtr batch) override {
@@ -215,6 +222,7 @@ private:
     uint64_t max_file_bytes_ = 100ULL * 1024 * 1024;
 
     bool recording_ = false;
+    bool auto_start_ = false;
     RecordingSinkSession session_;
     std::unique_ptr<std::ofstream> file_;
 };

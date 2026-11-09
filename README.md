@@ -1,97 +1,161 @@
-# Illuminator Core
+# Illuminator
 
-Illuminator 当前提供 C++20 Pipeline v3 引擎、插件系统、数据模型和配置系统，以及独立的录制 Sink、SQLite 存储和最小 CLI。应用编排与界面层已移除，后续可基于这些核心能力重新设计。
+Illuminator 是一个可嵌入的 C++17 性能采集运行时：插件在固定线程池中按需执行，
+同一插件实例逻辑串行；Pipeline 只负责数据路由，不再拥有专属处理线程。当前以
+Linux 为首发平台，提供 5 个 `/proc` 指标插件和 1 个 eBPF on-CPU 采样插件。
 
 ```text
-TimerWheel → CollectPool → Source::Collect()
-                                ↓
-                          AsyncChannel
-                                ↓
-                         ProcessThread
-                   Processor[] → Aggregator?
-                                ↓
-                            SinkPool
-                                ↓
-                             Sink[]
+EventLoop / TimerWheel
+        │ 定时或可读通知
+        ▼
+  CollectPool ── SourcePlugin::Collect()
+        │
+        ▼ AsyncChannel（条目 + 字节预算）
+  ProcessPool ── Processor::Process / Aggregator::Add+Flush
+        │
+        ▼ AsyncChannel
+   SinkPool ── SinkPlugin::Write / Flush
 ```
+
+同一插件最多一个在途 turn；每个 turn 有 8 batches / 256 KiB / 250 μs 预算，
+超出后让出线程并重新排队。下游优先启动、上游优先停止，停止前等待在途数据并
+Flush，避免丢数据和悬空回调。
 
 ## 构建与验证
 
-需要 Linux、C++20 编译器、Bazel 7.6.1（或 Bazelisk）、Python 3，以及系统开发库 `libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev`。Bazel 自动获取 spdlog、nlohmann/json、yaml-cpp 和 GoogleTest。Clang/bpftool 仅用于后续 eBPF 探针开发。
+要求 Linux、Bazel 7.6.1（或 Bazelisk）、C++17 编译器、Python 3，以及
+`libsqlite3-dev`。eBPF 构建额外需要 `clang`、`bpftool`、`libbpf-dev`、
+`libelf-dev`、`zlib1g-dev`。Bazel 自动获取 spdlog、nlohmann/json、yaml-cpp 和
+GoogleTest。
 
 ```bash
 make check-env
 make build
-make test
-
-# 无需 root，运行 1 秒合成数据 Source → RecordingSink
-make demo
-# 或指定目录（支持空格）
-./bazel-bin/src/cli/illuminator demo --duration 2 --output-dir /tmp/illuminator-demo
+make test                  # 全量单元测试
+make asan                  # AddressSanitizer
+make tsan                  # ThreadSanitizer
 ```
 
-CLI 输出处理批数、记录数、错误数和 `.ilr` 文件路径；退出前停止定时调度，等待采集完成、排空处理通道和异步写入，再关闭录制文件。SIGINT/SIGTERM 使用同一停机路径。
+## 快速运行
+
+```bash
+# 合成数据 Source → RecordingSink，无需 root
+bazel run //src/cli:illuminator -- demo --duration 2
+
+# 配置驱动的 5 条指标 Pipeline
+bazel run //src/cli:illuminator -- \
+  run --config "$PWD/illuminator.yaml.example" --duration 3
+
+# 指定进程 on-CPU 折叠栈（需要 --config=ebpf 与权限）
+bazel run //src/cli:illuminator -- profile \
+  --pid 1234 --duration 5 --sample-hz 49 --output /tmp/on_cpu.folded
+```
+
+`demo` 的计数器是合成数据；`run --config` 才会启动真实采集插件。录制文件为
+NDJSON（`.ilr` v1），默认写到配置中的 `global.data_dir`。
+
+## 内置插件
+
+| 插件 | 角色 | 输出 |
+| --- | --- | --- |
+| `system_cpu` | Source | 每 CPU/总计使用率、load、可选频率 |
+| `system_memory` | Source | MemTotal/Free/Available/Used、Swap、Cache 等 |
+| `system_disk` | Source | 每设备读写量、IOPS、吞吐、util%、in_flight |
+| `system_network` | Source | 每接口 RX/TX 计数与速率 |
+| `process_cpu` | Source | 进程 CPU%、RSS、线程数、state |
+| `on_cpu_profile` | Source | 指定进程 on-CPU 栈（eBPF） |
+| `recording` | Sink | NDJSON 录制 |
+| `stack_symbolizer` | Processor | 地址 → 函数/模块 |
+| `folded_stack` | Sink | FlameGraph 折叠栈文本 |
+
+完整配置键、输出字段和限制见 [插件参考](docs/plugin-reference.md)。
+
+## 配置
+
+```yaml
+api_version: 1
+engine:
+  collect_pool_threads: 2
+  process_pool_threads: 2
+  sink_pool_threads: 2
+
+plugins:
+  - id: cpu
+    type: system_cpu
+    config: {interval_ms: 1000, per_cpu: true}
+  - id: out
+    type: recording
+    config: {feature_name: cpu, output_dir: ./data, auto_start: true}
+
+pipelines:
+  - name: system_cpu
+    source: cpu
+    sinks: [out]
+```
+
+约束：实例 id 唯一；一个实例只能在一个 Pipeline/角色中使用；每个 Pipeline 至少
+一个 Sink；当前只支持 `run_mode: shared`（`dedicated` 返回未实现，`process`
+明确拒绝）。未知配置键会被拒绝，避免拼写错误静默生效。
+
+## eBPF on-CPU
+
+默认构建不生成 BPF skeleton，`on_cpu_profile` 的 `CheckSupport()` 返回
+`kUnavailable`，不会静默输出空数据。启用真实后端：
+
+```bash
+bazel build //src/cli:illuminator --config=ebpf
+sudo scripts/ebpf_smoke.sh
+```
+
+真实采样需要 Linux + BTF + `CAP_BPF`/`CAP_PERFMON`（或 root），并受
+`kernel.perf_event_paranoid` 限制。托管 CI 只做 skeleton 构建和非特权测试。
+详见 [eBPF on-CPU 采样](docs/ebpf-on-cpu-profile.md)。
 
 ## 目录
 
 | 路径 | 职责 |
-|------|------|
-| `src/core/common` | Status、ConfigValue、GlobalConfig、YAML、DataBatch、JSON、日志 |
-| `src/core/engine` | Pipeline、AsyncChannel、TimerWheel、InfrastructureManager、PidManager、自观测 |
-| `src/core/memory` / `threading` | Arena、队列、线程池 |
-| `src/plugin/api` | Source / Processor / Aggregator / Sink 接口与 eBPF Source 基类 |
-| `src/plugin/infra` | PluginRegistry、PluginManager、SoLoader、内建插件注册 |
-| `src/plugin/sinks/recording_sink` | 独立 NDJSON 录制输出 |
-| `src/storage` | StorageBackend、StorageFactory、SQLite 实现与测试 |
-| `src/ebpf_common` | 内核能力探测、BPF 工具和构建规则 |
-| `src/cli` | 最小运行宿主及冒烟测试；合成 Source 仅用于 demo |
+| --- | --- |
+| `src/core/common` | Status、ConfigValue、YAML、DataBatch、ProcFs、日志 |
+| `src/core/engine` | Pipeline、EventLoop、AsyncChannel、PluginPool、基础设施 |
+| `src/core/platform` | 平台后端（Linux epoll） |
+| `src/core/memory` / `threading` | Arena、队列、带硬容量的 ThreadPool |
+| `src/core/testing` | ManualClock、Latch、FakeProcFs、fixtures |
+| `src/plugin/api` | Source/Processor/Aggregator/Sink 接口与插件类型 |
+| `src/plugin/sources` | 5 个指标插件 + `on_cpu_profile` |
+| `src/plugin/processors` / `sinks` | 符号化、折叠栈、录制 |
+| `src/plugin/infra` | PluginRegistry、PluginManager、动态库加载 |
+| `src/ebpf_common` | BPF 工具、能力探测与构建规则 |
+| `src/storage` | SQLite 存储后端 |
+| `src/cli` | `demo` / `run` / `profile` 等命令 |
 
-## CLI
+## CI/CD
 
-```bash
-./bazel-bin/src/cli/illuminator version
-./bazel-bin/src/cli/illuminator plugins
-./bazel-bin/src/cli/illuminator storage
-./bazel-bin/src/cli/illuminator --help
+GitHub Actions 包含：
 
-# 从 global.plugin_dirs 加载 .so，按名称创建 Source 和 Sink
-./bazel-bin/src/cli/illuminator run --source my_source --sink recording \
-  --config illuminator.yaml --duration 5 --output-dir /tmp/recordings
-```
+- `backend-build`：C++17 全量构建；
+- `backend-test`：全量单元测试；
+- `cli-smoke`：`demo` 与配置驱动运行；
+- `ebpf-build`：安装 `bpftool`/clang，`--config=ebpf` 生成 skeleton，不 attach；
+- `sanitizer-asan` / `sanitizer-tsan`：PR 深度检查；
+- `ci-gate`：汇总阻断；
+- `docker-build`：手动触发镜像构建；tag 推送走 `release.yml`。
 
-`demo` 的计数器是合成数据，不代表系统 CPU 指标。`run` 当前以空 `ConfigValue` 初始化 Source；更复杂的插件配置、Processor/Aggregator 组装由嵌入方通过 SDK 完成。CLI 不提供应用控制服务。
-
-## 配置与持久化
-
-[illuminator.yaml.example](illuminator.yaml.example) 保留全局日志、数据目录、插件目录、线程池和通道参数。CLI 的 `--config` 显式加载文件；未指定时使用 `GlobalConfig` 默认值。旧的服务端与自动启停字段已删除，迁移时应使用新的配置模板。
-
-录制插件是独立 Sink，可直接加入 Pipeline。`.ilr` v1 的 `feature` 元数据字段及 `feature_name` 配置名继续表示流名称，以兼容原有文件格式。SQLite 已迁到 `src/storage`，可直接使用 `SqliteBackend` 或 `StorageFactory`；它尚未通过通用 StorageSink 自动接入 Pipeline。
-
-动态插件当前是带 `extern "C"` 描述符入口的 **C++ SDK**：`create()` 需要返回对应的 C++ 插件对象，宿主和插件应使用兼容的工具链。当前不承诺纯 C ABI、跨编译器兼容或运行时安全热卸载。
-
-## 其他命令
-
-```bash
-make build-opt
-make asan
-make tsan
-make docker
-# 默认执行一次核心 demo，录制目录可挂载持久化
-# docker run --rm -v illuminator-data:/var/lib/illuminator illuminator:<tag>
-```
-
-CI 保留 C++ 全量构建、核心/插件/存储/CLI 测试、ASAN/TSAN 和核心 CLI 镜像构建。CLI 冒烟测试涵盖真实 `.so` 加载、录制解析、配置错误、路径错误和信号退出。
+安全扫描（CodeQL）在 `security.yml` 中每周运行。Docker 运行时镜像默认以非
+root 用户启动，因此 eBPF 需要在编排层显式授予 capabilities。
 
 ## 文档
 
-设计文档统一维护在相邻的 Scriptorium 仓库，本仓库保留构建、运行说明和配置样例。完整方案采用总览与专题结构：
+- [核心架构重设计](docs/core-architecture-redesign.md)
+- [01 现状审阅与开源架构研究](docs/core-architecture/01-research-and-current-state.md)
+- [02 插件调度、线程池与资源边界](docs/core-architecture/02-runtime-and-scheduling.md)
+- [03 插件接口、扩展方式与跨平台](docs/core-architecture/03-plugin-contract-and-platform.md)
+- [04 PluginManager、动态配置与热插拔](docs/core-architecture/04-control-config-hotplug.md)
+- [05 DataBatch、性能预算与实施验收](docs/core-architecture/05-data-performance-and-migration.md)
+- [插件参考](docs/plugin-reference.md)
+- [eBPF on-CPU 采样](docs/ebpf-on-cpu-profile.md)
+- [测试指南](docs/testing.md)
+- [实施状态与已知限制](docs/implementation-status.md)
 
-- [设计总览与文档导航](../Scriptorium/docs/document/撰修司/illuminator性能监控平台/设计方案/index.md)
-- [Pipeline v3 详细设计](../Scriptorium/docs/document/撰修司/illuminator性能监控平台/设计方案/02-pipeline-v3.md)
-- [插件系统与扩展契约](../Scriptorium/docs/document/撰修司/illuminator性能监控平台/设计方案/03-plugin-system.md)
-- [开发、构建与验证](../Scriptorium/docs/document/撰修司/illuminator性能监控平台/设计方案/09-development-and-validation.md)
-- [核心架构审阅与演进](../Scriptorium/docs/document/撰修司/illuminator性能监控平台/设计方案/10-core-audit-and-evolution.md)
-
-上述为工作区内的跨仓库链接，要求两个仓库保持 `illuminator/`、`Scriptorium/` 相邻布局。数据模型、配置、调度、eBPF 和存储等专题可从设计总览进入。
+v3 历史设计文档维护在相邻的 Scriptorium 仓库；本仓库以当前实现和 v4 设计为准。
 
 MIT License，见 [LICENSE](LICENSE)。

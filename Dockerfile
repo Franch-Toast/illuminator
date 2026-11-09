@@ -13,15 +13,21 @@ ENV BAZEL_VERSION=7.6.1
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg \
     build-essential g++-11 gcc-11 \
-    clang \
+    clang llvm \
     libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev \
+    linux-tools-common linux-tools-generic \
     python3 \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Use GCC 11 as default (full C++20 support)
+# Use GCC 11 as default (C++17 baseline; QNX toolchain also targets C++17)
 RUN update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-11 100 \
     && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-11 100
+
+# Ubuntu 将 bpftool 放在版本化目录中，链接到 PATH 供 --config=ebpf 使用
+RUN BPFTOOL="$(find /usr/lib/linux-tools -name bpftool -type f | head -n1)" \
+    && test -n "$BPFTOOL" \
+    && ln -sf "$BPFTOOL" /usr/local/bin/bpftool
 
 # Install Bazelisk (respects .bazelversion)
 RUN curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64" \

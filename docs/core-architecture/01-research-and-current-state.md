@@ -2,9 +2,12 @@
 
 [返回总览](../core-architecture-redesign.md)。研究日期：2026-11-09。以下区分本地源码事实、开源机制与本项目设计推导。
 
+> 实施状态：本篇记录的现状已在 M0–M6 中改造完成；当前代码状态见
+> [实施状态](../implementation-status.md)。下表保留为设计依据与迁移前基线。
+
 ## 1. 当前核心的实际状态
 
-当前 README 定义的是独立 C++20 核心、最小 CLI、插件和录制/SQLite 模块；服务端与前端已移除。不能把历史记忆中的 FeatureManager、WebSocketManager 或 CPU 探针实现当成本次仍存在的模块。
+改造前 README 定义的是独立 C++20 核心、最小 CLI、插件和录制/SQLite 模块；服务端与前端已移除。改造后核心已统一为 C++17，并新增共享池调度、配置驱动和 6 个采集插件。不能把历史记忆中的 FeatureManager、WebSocketManager 或 CPU 探针实现当成本次仍存在的模块。
 
 旧方案位于相邻 Scriptorium 仓库，其中 [核心审阅](../../../Scriptorium/docs/document/撰修司/illuminator性能监控平台/设计方案/10-core-audit-and-evolution.md) 已列出多项生命周期问题。本次重新核对当前源码；按本轮用户要求，新提案直接保存在本仓库 `docs`。
 
@@ -91,11 +94,11 @@
 
 Alloy 的“每组件一个 goroutine”仍是可伸缩的逻辑执行模型，不等于本项目当前的“每业务一个 std::thread”。
 
-## 7. libuv / libbpf：具体的平台与 eBPF 接入依据
+## 7. libuv / libbpf：候选参考与 eBPF 接入依据
 
 [libuv design](https://github.com/libuv/libuv/blob/v1.50.0/docs/src/design.rst) 描述 event loop、handle 与 request：网络使用平台事件机制，文件/DNS 等会使用线程池；loop/handle 操作通常只允许在 loop 所属线程执行。[threadpool](https://github.com/libuv/libuv/blob/v1.50.0/docs/src/threadpool.rst) 是全局共享池，不等于业务级公平和硬容量控制。
 
-该版本 [CMakeLists](https://github.com/libuv/libuv/blob/v1.50.0/CMakeLists.txt#L424) 有 QNX target，使用 `posix-poll.c`、`qnx.c` 等文件；但 [支持列表](https://github.com/libuv/libuv/blob/v1.50.0/SUPPORTED_PLATFORMS.md) 没有把 QNX 列为 Tier 1。结论是“有适配基础，值得复用并验证”，不能直接宣布 QNX 7.1/8.0 生产兼容。
+该版本 [CMakeLists](https://github.com/libuv/libuv/blob/v1.50.0/CMakeLists.txt#L424) 有 QNX target，使用 `posix-poll.c`、`qnx.c` 等文件；但 [支持列表](https://github.com/libuv/libuv/blob/v1.50.0/SUPPORTED_PLATFORMS.md) 没有把 QNX 列为 Tier 1。结论是“有适配基础，但本项目核心采用薄平台封装，不把 libuv 作为核心依赖”；libuv 保留为 Windows 等平台的备选，也不能据此宣布 QNX 7.1/8.0 生产兼容。
 
 [libbpf ringbuf.c](https://github.com/libbpf/libbpf/blob/v1.5.0/src/ringbuf.c#L287) 提供 `ring_buffer__consume_n`、`ring_buffer__poll`、`ring_buffer__epoll_fd`。Linux 适配器可把聚合 epoll fd 接入平台 watch，在 CollectPool 中串行执行 Source 的非阻塞限量采集；实际目标 libbpf 版本若缺少限量接口，应实现明确兼容路径或限定版本，不能在核心直接假定存在。
 
@@ -111,7 +114,7 @@ epoll fd 的 readiness 不代表 libbpf 对象可以任意并发访问，也不�
 | 配置很僵硬 | Alloy 不可变 Arguments、Vector diff | ConfigValue + 配置 schema + PlanUpdate / Reconfigure |
 | 更新/删除不安全 | OTel shutdown、Vector 差异恢复 | PluginManager 统一管理资源、等待旧任务并记录结果 |
 | UI 无法精确控制 | Alloy 组件描述/状态思想 | PluginRegistry 提供说明，PluginManager 提供实际状态和操作查询 |
-| 跨平台耦合 | libuv handle/request | InfrastructureManager 封装平台访问，EbpfSourceBase 是 Linux 扩展 |
+| 跨平台耦合 | libuv handle/request（参考） | InfrastructureManager 封装薄平台 EventLoop，EbpfSourceBase 是 Linux 扩展 |
 | “高性能”缺证据 | 显式缓冲、并行限制与可观测性 | 硬容量、丢失计数、公平性与实测验收 |
 
 最终方案是这些机制在 C++ 车端 agent 约束下的组合，不声称某个上游项目完整实现了本方案。后续实现新依赖时仍需独立完成版本、许可证、漏洞与目标工具链核对。

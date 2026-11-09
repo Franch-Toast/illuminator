@@ -10,6 +10,16 @@ cc_test(
 )
 
 cc_test(
+    name = "event_loop_test",
+    srcs = ["event_loop_test.cc"],
+    deps = [
+        "//src/core:event_loop",
+        "//src/core:platform_event_loop",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "async_channel_test",
     srcs = ["async_channel_test.cc"],
     deps = [
@@ -50,6 +60,9 @@ cc_test(
 cc_test(
     name = "pid_manager_test",
     srcs = ["pid_manager_test.cc"],
+    # PidManager 是历史遗留组件，直接调用 libbpf 更新 PID map；
+    # 核心 engine target 不再链接 libbpf，因此该测试单独声明依赖。
+    linkopts = ["-lbpf"],
     deps = [
         "//src/core:engine",
         "@googletest//:gtest_main",

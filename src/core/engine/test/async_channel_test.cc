@@ -5,8 +5,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <future>
 #include <memory>
+#include <thread>
 #include <variant>
 
 namespace illuminator {
@@ -185,8 +188,8 @@ TEST(AsyncChannelTest, DequeueReturnsNulloptOnTimeoutWhenEmpty) {
     EXPECT_GE(std::chrono::steady_clock::now() - dead, 60ms);  // 应经历近似完整的超时窗口
 }
 
-// 队列满时 InjectFlush 通过丢弃一个槽位仍可优先注入 FlushSentinel。
-TEST(AsyncChannelTest, InjectFlushUsesPrioritySlotWhenFull) {
+// 数据队列已满时，控制消息使用独立额度，不会驱逐任何数据。
+TEST(AsyncChannelTest, InjectFlushDoesNotEvictDataWhenFull) {
     AsyncChannel ch(8, DropPolicy::kDropNewest, 0.99, 0.01);
 
     for (size_t i = 0; i < ch.capacity(); ++i) {
@@ -194,21 +197,100 @@ TEST(AsyncChannelTest, InjectFlushUsesPrioritySlotWhenFull) {
     }
 
     ASSERT_TRUE(ch.InjectFlush());
+    // 通道中应为 8 条数据 + 1 条控制消息（容量只统计数据）。
+    EXPECT_EQ(ch.SizeApprox(), ch.capacity() + 1);
+
+    size_t data_seen = 0;
     bool saw_flush = false;
-    bool saw_data = false;
-    for (size_t n = 0; n < ch.capacity(); ++n) {
+    for (size_t n = 0; n < ch.capacity() + 1; ++n) {
         auto it = ch.TryDequeue();
         ASSERT_TRUE(it.has_value());
         if (std::holds_alternative<FlushSentinel>(*it)) {
             EXPECT_FALSE(saw_flush);
             saw_flush = true;
         } else {
-            saw_data = true;
+            ++data_seen;
         }
     }
 
     EXPECT_TRUE(saw_flush);
-    EXPECT_TRUE(saw_data);  // 仍然应保留了大量数据帧（FIFO 语义）
+    EXPECT_EQ(data_seen, ch.capacity());
+    EXPECT_EQ(ch.stats().dropped.load(std::memory_order_relaxed), 0u);
+}
+
+// 字节预算：按 RetainedBytes/显式字节记账，超出预算时拒绝新数据。
+TEST(AsyncChannelTest, ByteBudgetRejectsOversizedEnqueue) {
+    AsyncChannel ch(100, DropPolicy::kDropNewest, 0.99, 0.01,
+                    /*max_bytes=*/1000);
+
+    auto a = std::make_shared<DataBatch>();
+    auto b = std::make_shared<DataBatch>();
+    auto c = std::make_shared<DataBatch>();
+    ASSERT_TRUE(ch.TryEnqueue(a, 400));
+    ASSERT_TRUE(ch.TryEnqueue(b, 400));
+    EXPECT_EQ(ch.SizeBytesApprox(), 800u);
+
+    // 800 + 400 > 1000，且单批 400 <= 1000，应被拒绝。
+    EXPECT_FALSE(ch.TryEnqueue(c, 400));
+    EXPECT_EQ(ch.SizeBytesApprox(), 800u);
+
+    // 出队释放字节额度后，同一批数据可以成功入队。
+    ASSERT_TRUE(ch.TryDequeue().has_value());
+    EXPECT_EQ(ch.SizeBytesApprox(), 400u);
+    EXPECT_TRUE(ch.TryEnqueue(c, 400));
+    EXPECT_EQ(ch.SizeBytesApprox(), 800u);
+}
+
+// 单个批次超过总预算时直接拒绝，不会先清空已有数据。
+TEST(AsyncChannelTest, OversizedSingleBatchDoesNotEvictExistingData) {
+    AsyncChannel ch(10, DropPolicy::kDropOldest, 0.99, 0.01,
+                    /*max_bytes=*/1000);
+
+    ASSERT_TRUE(ch.TryEnqueue(std::make_shared<DataBatch>(), 300));
+    ASSERT_FALSE(ch.TryEnqueue(std::make_shared<DataBatch>(), 2000));
+    EXPECT_EQ(ch.SizeApprox(), 1u);
+    EXPECT_EQ(ch.stats().dropped.load(std::memory_order_relaxed), 1u);
+}
+
+// 入队成功触发一次事件通知（用于驱动插件调度，不轮询）。
+TEST(AsyncChannelTest, DataAvailableCallbackFiresOnEnqueueAndFlush) {
+    AsyncChannel ch(16);
+    std::atomic<int> notifications{0};
+    ch.SetOnDataAvailable([&] { notifications.fetch_add(1); });
+
+    ASSERT_TRUE(ch.TryEnqueue(std::make_shared<DataBatch>()));
+    ASSERT_TRUE(ch.InjectFlush());
+    EXPECT_EQ(notifications.load(), 2);
+}
+
+// Close 唤醒正在等待的 Dequeue，并拒绝后续入队。
+TEST(AsyncChannelTest, CloseWakesWaiterAndRejectsNewItems) {
+    AsyncChannel ch(16);
+    std::atomic<bool> started{false};
+    std::promise<void> done;
+    auto future = done.get_future();
+
+    std::thread waiter([&] {
+        started.store(true);
+        auto item = ch.Dequeue(std::chrono::seconds(5));
+        EXPECT_FALSE(item.has_value());
+        done.set_value();
+    });
+
+    // 等待 Dequeue 真正进入阻塞（wait_count 递增），避免依赖 sleep 时序。
+    while (ch.stats().wait_count.load(std::memory_order_relaxed) == 0) {
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(started.load());
+
+    ch.Close();
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    waiter.join();
+
+    EXPECT_TRUE(ch.IsClosed());
+    EXPECT_FALSE(ch.TryEnqueue(std::make_shared<DataBatch>()));
+    EXPECT_FALSE(ch.InjectFlush());
 }
 
 }  // namespace

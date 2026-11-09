@@ -12,6 +12,17 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "plugin_manager_test",
+    srcs = ["plugin_manager_test.cc"],
+    deps = [
+        "//src/core:common",
+        "//src/plugin:api",
+        "//src/plugin:infra",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_binary(
     name = "test_source_plugin.so",
     testonly = True,

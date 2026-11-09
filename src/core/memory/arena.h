@@ -150,6 +150,18 @@ public:
     size_t TotalAllocated() const { return total_allocated_; }
     size_t BlockCount() const { return blocks_.size(); }
 
+    // 当前 Arena 实际持有的内存容量（所有块的 capacity 之和）。
+    // 与 TotalAllocated() 不同：后者是有效载荷字节数，本方法用于
+    // AsyncChannel / ResourceLimiter 的字节预算记账 —— 即使 batch 很小，
+    // 默认 64 KiB 首块也真实占用内存，不能只按载荷长度估算。
+    size_t Capacity() const {
+        size_t total = 0;
+        for (const auto& blk : blocks_) {
+            total += blk.capacity;
+        }
+        return total;
+    }
+
 private:
     // 内存块描述
     struct Block {

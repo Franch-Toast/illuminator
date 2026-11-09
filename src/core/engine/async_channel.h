@@ -1,118 +1,92 @@
 // ============================================================================
-// Illuminator AsyncChannel — 支持事件多态的管道异步通道
+// Illuminator AsyncChannel — 有界、可等待、数据/控制分离的异步通道
 // ============================================================================
 //
-// AsyncChannel 是生产者和消费者之间的"有界无锁管道"，封装了 LockFreeQueue，
-// 传输 variant<DataBatchPtr, FlushSentinel>，使 ProcessThread 成为纯事件处理器。
+// AsyncChannel 是生产者（Source/Processor/回调）与消费者（插件调度器）之间
+// 的传输通道，承载 std::variant<DataBatchPtr, FlushSentinel> 两类消息。
 //
-// 核心设计理念：
-// ===============
-// 1. 事件多态（Event Polymorphism）
-//    Channel 中传输两种消息，通过 std::variant 统一封装：
-//      - DataBatchPtr: 正常数据批次（Source 采集或 Processor 处理后）
-//      - FlushSentinel: Aggregator 刷盘触发信号（由 TimerWheel 回调注入）
-//    消费者通过 std::visit 分发到不同的处理分支，无需 if-else 类型判断。
-//
-// 2. 生产者-消费者解耦
-//    - 生产者（CollectPool 线程、eBPF 回调）只管入队，不关心消费者何时处理
-//    - 消费者（ProcessThread）只管出队，不关心数据何时到达
-//    - 双方通过无锁队列通信，无锁竞争，性能极高
-//
-// 3. 反压（Backpressure）机制
-//    当消费者处理速度跟不上生产者时，队列逐渐填满。AsyncChannel 通过水位线
-//    （high/low watermark）和丢包策略（DropPolicy）来控制流量：
-//      - 超过 high watermark（默认 80%）→ 触发反压，通知 Source 减速
-//      - 低于 low watermark（默认 20%）→ 解除反压，Source 恢复正常速率
-//      这种"滞后"（hysteresis）设计避免了在阈值附近反复震荡。
-//
-// 4. 三级自适应退避（Adaptive Backoff）
-//    Dequeue 时消费者不在空队列上空转，而是逐步降低 CPU 开销：
-//      Phase 1 — Spin（16 次忙等）：适合数据密集场景，延迟最低（纳秒级响应）
-//      Phase 2 — Yield（8 次让步）：让出 CPU 给其他线程，仍有数据则快速返回
-//      Phase 3 — Sleep（1ms 间隔）：数据稀疏时的节能模式，CPU 占用趋近于零
-//    这种设计在"高吞吐"和"低 CPU"之间取得了平衡。
-//
-// 通道传输的两种消息：
-// =====================
-// - DataBatchPtr: 正常数据批次（指标记录、堆栈采样等）
-//   由 Source::Collect() 或 eBPF 回调生产，ProcessThread 消费
-// - FlushSentinel: 空结构体，占 1 字节，仅作为信号
-//   由 TimerWheel 定时回调调用 InjectFlush() 注入
-//   ProcessThread 收到后触发 Aggregator::Flush() 刷出聚合数据
-//
-// 设计要点：
+// 核心设计：
 // ==========
-//   1. 数据入队 TryEnqueue: 无锁 CAS，纳秒级
-//   2. Sentinel 注入 InjectFlush: 优先级高于普通数据（队列满时驱逐旧数据）
-//   3. 消费端 Dequeue: spin → yield → sleep 三级自适应退避
-//   4. 水位线反压: 超过 high watermark 时触发 backpressured
-//   5. 全量统计: enqueued / dequeued / dropped / flush_injected / backpressure_events
-//   6. 丢包策略: kDropNewest（拒绝新数据）或 kDropOldest（驱逐旧数据）
+// 1. 事件多态
+//    - DataBatchPtr：正常数据批次
+//    - FlushSentinel：刷盘/刷新信号（控制消息）
+//
+// 2. 数据与控制分离
+//    数据条目受 capacity / max_bytes 双重预算约束；控制消息使用独立的
+//    积压上限，不占用数据额度，也不会为了腾空间而驱逐数据。这样即使数据
+//    队列已满，FlushSentinel 仍然可以可靠送达。
+//
+// 3. 字节预算
+//    仅按条目数限制无法反映 DataBatch 内 Arena 的真实内存（默认首块
+//    64 KiB）。TryEnqueue 可显式传入字节成本，缺省使用 RetainedBytes()；
+//    通道按“已入队未出队”的数据字节记账，供 ResourceLimiter/AsyncChannel
+//    做内存准入。
+//
+// 4. 事件通知而非轮询
+//    入队成功后调用 SetOnDataAvailable 注册的回调，插件调度器据此把实例
+//    放入待处理队列；Dequeue 使用 condition_variable 等待，不再 spin/yield/
+//    sleep 轮询。Close() 唤醒所有等待者。
+//
+// 5. 背压
+//    数据条目数超过高水位触发 IsBackpressured，回落到低水位后解除；使用
+//    滞后（hysteresis）避免阈值附近抖动。
+//
+// 6. 关闭语义
+//    Close() 后拒绝新数据和控制消息，但允许消费者把剩余条目取完；
+//    等待中的 Dequeue 在队列空或关闭时返回 nullopt。
+//
+// 线程安全：所有公共方法可由任意线程调用。on_data_available 回调在入队
+// 线程上执行，必须快速返回且不得递归操作同一通道。
 // ============================================================================
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <optional>
-#include <thread>
+#include <utility>
 #include <variant>
 
 #include "core/common/data_batch.h"
-#include "core/memory/lock_free_queue.h"
 
 namespace illuminator {
 
 // ============================================================================
 // Overloaded — std::visit 的辅助工具（C++17 标准技巧）
 // ============================================================================
-// std::visit 需要传入一个"可调用对象"，该对象必须对 variant 的每一种类型
-// 都有对应的 operator() 重载。Overloaded 通过多重继承将多个 lambda 的
-// operator() 合并到一个对象中，实现"模式匹配"式的代码。
-//
 // 用法：
 //   std::visit(Overloaded{
-//       [](DataBatchPtr& batch) { /* 处理数据 */ },
-//       [](FlushSentinel&)     { /* 处理刷盘信号 */ },
-//   }, variant_item);
-//
-// 原理：Overloaded<Lambda1, Lambda2> 同时继承 Lambda1 和 Lambda2，
-//   通过 using Ts::operator()... 将两个 lambda 的 operator() 都引入作用域，
-//   std::visit 会根据 variant 的实际类型调用对应的 operator()。
+//       [](const DataBatchPtr& batch) { /* 处理数据 */ },
+//       [](FlushSentinel)            { /* 处理刷盘信号 */ },
+//   }, item);
 template <class... Ts> struct Overloaded : Ts... { using Ts::operator()...; };
-// C++17 类模板参数推导指引（CTAD）：让编译器自动推导模板参数
 template <class... Ts> Overloaded(Ts...) -> Overloaded<Ts...>;
 
 // ============================================================================
 // FlushSentinel — 刷盘信号（空载荷标记）
 // ============================================================================
-// 一个空结构体，仅作为"信号"存在，不携带任何数据。占 1 字节（C++ 规定空类型
-// 至少占 1 字节以保证不同对象有不同地址）。在 variant 中通过类型标签区分，
-// 不需要额外的 bool 或 enum 字段。
-//
-// 由 TimerWheel 的定时回调通过 InjectFlush() 注入到 AsyncChannel 中，
-// ProcessThread 收到后触发 Aggregator::Flush() 将累积的数据刷出。
+// 空结构体，仅作为“刷新”信号存在。由定时器或上层通过 InjectFlush()
+// 注入，消费者收到后触发 Aggregator::Flush() 等刷新动作。
 struct FlushSentinel {};
 
 // ============================================================================
 // ChannelItem — 通道中传输的消息类型
 // ============================================================================
-// std::variant 是 C++17 引入的类型安全的联合体（union）。
-// 与 C 语言的 union 不同，variant 会记住当前存储的是哪个类型，
-// 通过 std::visit 可以安全地访问当前值。
-//
-// sizeof(ChannelItem) = sizeof(variant<shared_ptr, FlushSentinel>)
-//                     = 16B（shared_ptr）+ 1B（FlushSentinel）+ 7B（padding）+ 8B（discriminant）
-//                     ≈ 24 字节（具体取决于编译器实现）
 using ChannelItem = std::variant<DataBatchPtr, FlushSentinel>;
 
 // ============================================================================
-// DropPolicy — 队列满时的丢包策略
+// DropPolicy — 数据队列满时的丢弃策略
 // ============================================================================
-// kDropNewest: 拒绝新数据（丢弃即将入队的数据）
-//   适合"数据新鲜度"优先的场景 — 宁可丢新数据，也要保留历史数据
-// kDropOldest: 驱逐旧数据（丢弃队列中最旧的数据，腾出空间给新数据）
-//   适合"最新数据优先"的场景 — 宁可丢旧数据，也要保证最新数据被处理
+// kDropNewest: 拒绝新数据（保留已排队数据）
+// kDropOldest: 丢弃最旧的数据条目（保留最新数据）
+// 控制消息不受该策略影响。
 enum class DropPolicy : uint8_t {
     kDropNewest,
     kDropOldest,
@@ -123,222 +97,263 @@ enum class DropPolicy : uint8_t {
 // ============================================================================
 class AsyncChannel {
 public:
-    // ---- 统计信息（全部使用 atomic，保证多线程安全读取） ----
+    // ---- 统计信息 ----
     struct Stats {
-        std::atomic<uint64_t> enqueued{0};            // 成功入队次数
-        std::atomic<uint64_t> dropped{0};             // 丢弃次数（队列满 + 丢包策略）
-        std::atomic<uint64_t> dequeued{0};            // 成功出队次数
+        std::atomic<uint64_t> enqueued{0};            // 成功入队的数据批次数
+        std::atomic<uint64_t> dropped{0};             // 被丢弃的数据批次数
+        std::atomic<uint64_t> dequeued{0};            // 成功出队的消息数（含控制）
         std::atomic<uint64_t> flush_injected{0};      // FlushSentinel 注入次数
-        std::atomic<uint64_t> backpressure_events{0}; // 反压触发次数（进入反压时 +1）
+        std::atomic<uint64_t> backpressure_events{0}; // 进入反压的次数
+        std::atomic<uint64_t> bytes_enqueued{0};      // 累计入队数据字节
+        std::atomic<uint64_t> bytes_dequeued{0};      // 累计出队数据字节
+        std::atomic<uint64_t> control_dropped{0};     // 控制消息积压溢出次数
+        std::atomic<uint64_t> wait_count{0};          // 调用 Dequeue 时队列为空的次数
     };
 
+    // 控制消息独立积压上限。Flush 信号通常低频；设置有限上限避免异常
+    // 生产者无限注入控制消息。达到上限后新的注入被拒绝并计数。
+    static constexpr size_t kMaxControlBacklog = 256;
+
     // ---- 构造 ----
-    // capacity: 队列容量（默认 4096，会被 RoundUpPow2 对齐到 2 的幂）
-    // policy:   丢包策略
-    // high_wm:  高水位线比例（默认 0.8 = 80%），超过此比例触发反压
-    // low_wm:   低水位线比例（默认 0.2 = 20%），低于此比例解除反压
+    // capacity:  数据条目容量（至少为 1）
+    // policy:    数据队列满时的丢弃策略
+    // high_wm:   高水位比例（触发反压）
+    // low_wm:    低水位比例（解除反压）
+    // max_bytes: 数据字节预算；0 表示不限
     explicit AsyncChannel(size_t capacity = 4096,
                           DropPolicy policy = DropPolicy::kDropNewest,
-                          double high_wm = 0.8, double low_wm = 0.2)
-        : queue_(capacity), drop_policy_(policy),
-          high_wm_(high_wm), low_wm_(low_wm) {}
+                          double high_wm = 0.8, double low_wm = 0.2,
+                          size_t max_bytes = 0)
+        : capacity_(capacity == 0 ? 1 : capacity),
+          max_bytes_(max_bytes),
+          drop_policy_(policy),
+          high_wm_(high_wm),
+          low_wm_(low_wm) {}
+
+    ~AsyncChannel() { Close(); }
+
+    AsyncChannel(const AsyncChannel&) = delete;
+    AsyncChannel& operator=(const AsyncChannel&) = delete;
 
     // ====================================================================
-    // TryEnqueue — 数据入队（生产端）
+    // TryEnqueue — 数据入队（生产端，非阻塞）
     // ====================================================================
-    // 将 DataBatchPtr 推入无锁队列。如果队列满，根据丢包策略决定：
-    //   - kDropNewest: 直接丢弃新数据，返回 false
-    //   - kDropOldest: 先弹出最旧数据腾出空间，再推入新数据
-    //
-    // 成功入队后更新 enqueued 计数并检查反压状态。
-    // 失败时更新 dropped 计数。
-    //
-    // 返回: true = 成功入队，false = 数据被丢弃
-    bool TryEnqueue(DataBatchPtr batch) {
-        ChannelItem item(std::move(batch));
-        if (queue_.TryPush(std::move(item))) {
-            stats_.enqueued.fetch_add(1, std::memory_order_relaxed);
-            UpdateBackpressure();  // 队列变满 → 可能触发反压
-            return true;
-        }
+    // bytes == 0 时使用 batch->RetainedBytes() 作为预算成本。
+    // 返回 true 表示数据已进入通道；false 表示被拒绝/丢弃/通道已关闭。
+    bool TryEnqueue(DataBatchPtr batch, size_t bytes = 0) {
+        if (!batch) return false;
 
-        // 队列满 + kDropOldest 策略：弹出最旧数据，为新数据腾空间
-        if (drop_policy_ == DropPolicy::kDropOldest) {
-            ChannelItem discarded;
-            if (queue_.TryPop(discarded)) {
+        const size_t cost = bytes != 0 ? bytes : batch->RetainedBytes();
+        std::function<void()> notify;
+        bool accepted = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) {
                 stats_.dropped.fetch_add(1, std::memory_order_relaxed);
+                UpdateBackpressureLocked();
+                return false;
             }
-            if (queue_.TryPush(std::move(item))) {
-                stats_.enqueued.fetch_add(1, std::memory_order_relaxed);
-                UpdateBackpressure();
-                return true;
-            }
-        }
 
-        // 队列满 + kDropNewest 策略（或 kDropOldest 但腾空间失败）
-        stats_.dropped.fetch_add(1, std::memory_order_relaxed);
-        UpdateBackpressure();
-        return false;
+            // 单个批次超过整个预算：无论怎么腾空都无法容纳，直接拒绝，
+            // 避免先丢弃所有旧数据再失败。
+            if (max_bytes_ != 0 && cost > max_bytes_) {
+                stats_.dropped.fetch_add(1, std::memory_order_relaxed);
+                UpdateBackpressureLocked();
+                return false;
+            }
+
+            if (!HasRoomLocked(cost)) {
+                if (drop_policy_ == DropPolicy::kDropOldest) {
+                    EvictOldestDataLocked(cost);
+                }
+                if (!HasRoomLocked(cost)) {
+                    stats_.dropped.fetch_add(1, std::memory_order_relaxed);
+                    UpdateBackpressureLocked();
+                    return false;
+                }
+            }
+
+            items_.push_back(Item{ChannelItem(std::move(batch)), cost, true});
+            ++data_items_;
+            data_bytes_ += cost;
+            stats_.enqueued.fetch_add(1, std::memory_order_relaxed);
+            stats_.bytes_enqueued.fetch_add(cost, std::memory_order_relaxed);
+            UpdateBackpressureLocked();
+            notify = on_data_available_;
+            accepted = true;
+            cv_.notify_one();
+        }
+        if (notify) notify();
+        return accepted;
     }
 
     // ====================================================================
-    // InjectFlush — 注入 FlushSentinel（TimerWheel 回调专用）
+    // InjectFlush — 注入控制消息（不占数据额度）
     // ====================================================================
-    // 将 FlushSentinel 注入队列。与 TryEnqueue 不同：
-    //   1. Sentinel 不受丢包策略影响 — 这是控制信号，不是数据
-    //   2. 队列满时，驱逐一个旧数据（可能是 DataBatch 或 另一个 Sentinel）
-    //      为 Sentinel 腾出空间，保证 flush 信号一定能送达
-    //   3. 两次尝试入队：第一次直接推，失败则弹出旧数据再推
-    //
-    // 这种优先级设计的原因：如果 flush 信号被丢弃，Aggregator 中的
-    // 数据可能永远不会被刷出，导致数据积压和内存泄漏。
-    //
-    // 返回: true = 成功注入，false = 极端情况失败（几乎不可能）
-
-    // TODO: 目前这种设计在极端条件下可能导致Sentinel丢失，这对业务逻辑有影响，但是目前没有更好的方案，后续考虑优化
+    // 控制消息使用独立积压预算：数据队列已满时仍然成功，不会驱逐数据。
+    // 返回 false 仅当通道已关闭或控制积压达到 kMaxControlBacklog。
     bool InjectFlush() {
-        ChannelItem item(FlushSentinel{});
-        // 第一次尝试：直接推入
-        if (queue_.TryPush(std::move(item))) {
+        std::function<void()> notify;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) return false;
+            if (control_items_ >= kMaxControlBacklog) {
+                stats_.control_dropped.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            items_.push_back(Item{ChannelItem(FlushSentinel{}), 0, false});
+            ++control_items_;
             stats_.flush_injected.fetch_add(1, std::memory_order_relaxed);
-            return true;
+            notify = on_data_available_;
+            cv_.notify_one();
         }
-        // 队列满：弹出最旧数据腾出空间
-        ChannelItem discarded;
-        if (queue_.TryPop(discarded)) {
-            stats_.dropped.fetch_add(1, std::memory_order_relaxed);
-        }
-        // 第二次尝试：应该能成功了
-        ChannelItem retry(FlushSentinel{});
-        if (queue_.TryPush(std::move(retry))) {
-            stats_.flush_injected.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        return false;  // 极端情况：两次尝试都失败
+        if (notify) notify();
+        return true;
     }
 
     // ====================================================================
-    // Dequeue — 阻塞出队（消费端，三级自适应退避）
+    // Dequeue — 阻塞出队
     // ====================================================================
-    // 从队列中取出一条消息。使用三级自适应退避策略，在延迟和 CPU 开销之间
-    // 取得平衡：
-    //
-    // Phase 1 — Spin（16 次忙等，快速路径）
-    //   连续 16 次尝试 TryPop，不阻塞、不睡眠。
-    //   适合高频数据场景：如果队列中持续有数据，Phase 1 就能命中，
-    //   延迟仅为 ~几十纳秒（TryPop 的 CAS 操作开销）。
-    //   16 次是一个经验值，足够覆盖大多数高频场景的间隔。
-    //
-    // Phase 2 — Yield（8 次让出 CPU）
-    //   16 次忙等失败后，说明数据到达频率较低或队列为空。
-    //   调用 std::this_thread::yield() 让出 CPU 时间片给其他线程。
-    //   如果数据在 yield 期间到达，可以快速返回，延迟 ~微秒级。
-    //   8 次 yield 后仍未拿到数据，说明数据确实稀疏。
-    //
-    // Phase 3 — Sleep（1ms 间隔，超时退出）
-    //   数据稀疏或队列为空，进入睡眠模式。
-    //   每次 sleep 1ms，期间检查 TryPop，直到超时。
-    //   CPU 占用趋近于零，适合低频场景。
-    //
-    // 返回: std::optional<ChannelItem> — 有数据时返回 item，超时时返回 nullopt
+    // 在 condition_variable 上等待，直到有消息、超时或通道关闭。
+    // 返回 nullopt 表示超时/已关闭且无剩余消息。
     std::optional<ChannelItem> Dequeue(std::chrono::milliseconds timeout) {
-        ChannelItem result;
-
-        // Phase 1: spin（快路径，低延迟场景）
-        for (int i = 0; i < 16; ++i) {
-            if (queue_.TryPop(result)) {
-                stats_.dequeued.fetch_add(1, std::memory_order_relaxed);
-                UpdateBackpressure();  // 队列变空 → 可能解除反压
-                return result;
-            }
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (items_.empty() && !closed_) {
+            stats_.wait_count.fetch_add(1, std::memory_order_relaxed);
+            cv_.wait_for(lock, timeout,
+                         [this] { return !items_.empty() || closed_; });
         }
-
-        // Phase 2: yield（让出 CPU 时间片）
-        for (int i = 0; i < 8; ++i) {
-            std::this_thread::yield();
-            if (queue_.TryPop(result)) {
-                stats_.dequeued.fetch_add(1, std::memory_order_relaxed);
-                UpdateBackpressure();
-                return result;
-            }
-        }
-
-        // Phase 3: sleep（低频场景，节省 CPU）
-        auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (std::chrono::steady_clock::now() < deadline) {
-            if (queue_.TryPop(result)) {
-                stats_.dequeued.fetch_add(1, std::memory_order_relaxed);
-                UpdateBackpressure();
-                return result;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-
-        return std::nullopt;  // 超时，没有数据
+        if (items_.empty()) return std::nullopt;
+        return PopFrontLocked();
     }
 
-    // ---- 非阻塞出队（用于优雅停机的 Drain 流程） ----
-    // 与 Dequeue 不同，TryDequeue 不等待、不阻塞，立即返回。
-    // 在 ProcessThread 的 Drain() 阶段使用，快速排空 channel 中的剩余数据。
+    // 非阻塞出队：立即返回，不等待。
     std::optional<ChannelItem> TryDequeue() {
-        ChannelItem result;
-        if (queue_.TryPop(result)) {
-            stats_.dequeued.fetch_add(1, std::memory_order_relaxed);
-            UpdateBackpressure();
-            return result;
-        }
-        return std::nullopt;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (items_.empty()) return std::nullopt;
+        return PopFrontLocked();
     }
 
-    // ---- 反压状态查询 ----
-    // 使用 acquire 语义读取，确保能看到其他线程对 backpressured_ 的最新修改。
-    // Pipeline::Enqueue() 中检查此状态，触发 OnBackpressure() 通知 Source。
+    // 注册“有数据可用”回调。入队成功后在入队线程执行。
+    // 回调只应做轻量通知（例如把插件放入待处理队列），不得阻塞。
+    void SetOnDataAvailable(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        on_data_available_ = std::move(cb);
+    }
+
+    // 关闭通道：拒绝新的数据/控制消息，唤醒所有等待者。
+    // 已排队的消息仍可被消费者取完。
+    void Close() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) return;
+            closed_ = true;
+            cv_.notify_all();
+        }
+    }
+
+    bool IsClosed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
+    }
+
+    // ---- 状态查询 ----
     bool IsBackpressured() const {
         return backpressured_.load(std::memory_order_acquire);
     }
 
-    // ---- 容量查询 ----
-    size_t SizeApprox() const { return queue_.SizeApprox(); }
-    size_t capacity() const { return queue_.capacity(); }
+    size_t SizeApprox() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return items_.size();
+    }
+
+    size_t SizeBytesApprox() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return data_bytes_;
+    }
+
+    size_t capacity() const { return capacity_; }
+    size_t max_bytes() const { return max_bytes_; }
 
     const Stats& stats() const { return stats_; }
 
 private:
-    // ====================================================================
-    // UpdateBackpressure — 更新反压状态（滞后设计）
-    // ====================================================================
-    // 使用"滞后"（hysteresis）设计避免在阈值附近反复震荡：
-    //   当前不在反压状态 → 队列超过 high watermark → 进入反压
-    //   当前在反压状态   → 队列低于 low watermark  → 退出反压
-    //
-    // 为什么需要滞后？
-    //   如果只有单一阈值（如 80%），当队列在 79%-81% 之间波动时，
-    //   反压状态会反复切换，导致 Source 频繁加速/减速，引起系统抖动。
-    //   滞后设计（high=80%, low=20%）使得状态切换需要"决定性"的队列变化。
-    //
-    // compare_exchange_strong 保证只有一个线程能成功改变状态，
-    // 避免多个生产者同时触发反压导致重复计数。
-    void UpdateBackpressure() {
+    // 通道中的统一条目。数据和控制在同一个 FIFO 中，保证 FlushSentinel
+    // 与它之前入队的数据之间的顺序关系；容量/字节预算只统计数据条目。
+    struct Item {
+        ChannelItem value;
+        size_t bytes = 0;
+        bool is_data = false;
+    };
+
+    bool HasRoomLocked(size_t cost) const {
+        if (data_items_ >= capacity_) return false;
+        if (max_bytes_ != 0 && data_bytes_ + cost > max_bytes_) return false;
+        return true;
+    }
+
+    // 丢弃最旧的数据条目，直到能容纳新数据或没有数据可丢。
+    void EvictOldestDataLocked(size_t incoming_cost) {
+        while (!HasRoomLocked(incoming_cost)) {
+            auto it = std::find_if(items_.begin(), items_.end(),
+                                   [](const Item& item) { return item.is_data; });
+            if (it == items_.end()) break;  // 只有控制消息，不能为数据腾空间
+            data_bytes_ -= it->bytes;
+            --data_items_;
+            items_.erase(it);
+            stats_.dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    ChannelItem PopFrontLocked() {
+        Item item = std::move(items_.front());
+        items_.pop_front();
+        if (item.is_data) {
+            --data_items_;
+            data_bytes_ -= item.bytes;
+            stats_.bytes_dequeued.fetch_add(item.bytes,
+                                            std::memory_order_relaxed);
+        } else {
+            --control_items_;
+        }
+        stats_.dequeued.fetch_add(1, std::memory_order_relaxed);
+        UpdateBackpressureLocked();
+        return std::move(item.value);
+    }
+
+    // 基于数据条目数的滞后水位判断；调用方必须持有 mutex_。
+    void UpdateBackpressureLocked() {
+        const double ratio =
+            static_cast<double>(data_items_) / static_cast<double>(capacity_);
         bool was = backpressured_.load(std::memory_order_relaxed);
-        if (!was && queue_.AboveHighWatermark(high_wm_)) {
-            // 从"正常"切换到"反压"：使用 CAS 保证只有一个线程成功
-            if (backpressured_.compare_exchange_strong(was, true,
-                    std::memory_order_release)) {
-                stats_.backpressure_events.fetch_add(1, std::memory_order_relaxed);
+        if (!was && ratio >= high_wm_) {
+            if (backpressured_.compare_exchange_strong(
+                    was, true, std::memory_order_release)) {
+                stats_.backpressure_events.fetch_add(1,
+                                                     std::memory_order_relaxed);
             }
-        } else if (was && queue_.BelowLowWatermark(low_wm_)) {
-            // 从"反压"切换到"正常"：直接 store 即可（消费者是单线程）
+        } else if (was && ratio <= low_wm_) {
             backpressured_.store(false, std::memory_order_release);
         }
     }
 
     // ---- 底层数据结构 ----
-    LockFreeQueue<ChannelItem> queue_;       // 无锁有界环形缓冲区
-    Stats stats_;                             // 统计信息（全 atomic）
-    std::atomic<bool> backpressured_{false};  // 反压状态标志
-    DropPolicy drop_policy_;                  // 丢包策略
-    double high_wm_;                          // 高水位线比例（触发反压）
-    double low_wm_;                           // 低水位线比例（解除反压）
+    mutable std::mutex mutex_;               // 保护 items_、预算与回调
+    std::condition_variable cv_;             // 数据/关闭通知
+    std::deque<Item> items_;                 // 数据 + 控制消息的 FIFO
+    size_t capacity_;                        // 数据条目容量
+    size_t max_bytes_;                       // 数据字节预算（0 = 不限）
+    size_t data_items_ = 0;                  // 当前数据条目数
+    size_t data_bytes_ = 0;                  // 当前数据字节数
+    size_t control_items_ = 0;               // 当前控制消息数
+    DropPolicy drop_policy_;
+    double high_wm_;
+    double low_wm_;
+    bool closed_ = false;
+    std::function<void()> on_data_available_;
+
+    Stats stats_;
+    std::atomic<bool> backpressured_{false};
 };
 
 }  // namespace illuminator

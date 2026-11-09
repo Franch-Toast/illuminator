@@ -1,17 +1,129 @@
-# Core runtime configuration. Pipeline assembly belongs to the caller.
+# Illuminator 配置示例
+#
+# 运行：
+#   bazel run //src/cli:illuminator -- run --config illuminator.yaml.example --duration 3
+#
+# 结构：
+#   api_version: 1
+#   global/engine : 宿主与共享线程池设置
+#   plugins:      插件实例（id 唯一，type 为注册名）
+#   pipelines:    用实例 id 组装 source/processors/aggregator/sinks
+#
+# 约束：
+#   - 一个实例只能在一个 pipeline/角色中使用；
+#   - 当前只支持 run_mode=shared（dedicated/process 会明确报错）；
+#   - 每个 pipeline 至少一个 sink。
+
+api_version: 1
+
 global:
   log_level: info
   log_file: ""
-  log_max_size: 10485760
-  log_max_files: 3
   data_dir: ./data
   plugin_dirs: []
 
 engine:
   collect_pool_threads: 2
-  sink_pool_threads: 4
+  process_pool_threads: 2
+  sink_pool_threads: 2
+  event_loop_threads: 1
+  max_plugin_instances: 64
+  managed_memory_bytes: 67108864
   channel:
     size: medium                     # small(1024) | medium(4096) | large(16384)
-    drop_policy: drop_newest          # drop_newest | drop_oldest
+    drop_policy: drop_newest
     backpressure_high: 0.8
     backpressure_low: 0.2
+
+plugins:
+  # ---- 系统指标采集 ----
+  - id: cpu
+    type: system_cpu
+    config:
+      interval_ms: 1000
+      per_cpu: true
+      include_load: true
+      include_frequency: false
+
+  - id: memory
+    type: system_memory
+    config:
+      interval_ms: 1000
+      include_swap: true
+      include_cached: true
+
+  - id: disk
+    type: system_disk
+    config:
+      interval_ms: 1000
+      include_partitions: false
+      exclude: [loop0, ram0]
+
+  - id: network
+    type: system_network
+    config:
+      interval_ms: 1000
+      include_loopback: false
+
+  - id: processes
+    type: process_cpu
+    config:
+      interval_ms: 1000
+      top_n: 20
+      threshold_percent: 0.1
+
+  # ---- 输出 ----
+  - id: out_cpu
+    type: recording
+    config: {feature_name: cpu, output_dir: ./data, auto_start: true}
+  - id: out_memory
+    type: recording
+    config: {feature_name: memory, output_dir: ./data, auto_start: true}
+  - id: out_disk
+    type: recording
+    config: {feature_name: disk, output_dir: ./data, auto_start: true}
+  - id: out_network
+    type: recording
+    config: {feature_name: network, output_dir: ./data, auto_start: true}
+  - id: out_process
+    type: recording
+    config: {feature_name: process, output_dir: ./data, auto_start: true}
+
+  # ---- eBPF on-CPU（需要 --config=ebpf + root/CAP_BPF/CAP_PERFMON） ----
+  # - id: on_cpu
+  #   type: on_cpu_profile
+  #   config:
+  #     sample_hz: 49
+  #     target_pids: [1234]
+  #     user_stacks: true
+  #     kernel_stacks: true
+  # - id: symbolize
+  #   type: stack_symbolizer
+  #   config: {resolve_user: true, resolve_kernel: true, demangle: true}
+  # - id: folded
+  #   type: folded_stack
+  #   config:
+  #     output: /tmp/on_cpu.folded
+  #     stack_order: root_first
+
+pipelines:
+  - name: system_cpu
+    source: cpu
+    sinks: [out_cpu]
+  - name: system_memory
+    source: memory
+    sinks: [out_memory]
+  - name: system_disk
+    source: disk
+    sinks: [out_disk]
+  - name: system_network
+    source: network
+    sinks: [out_network]
+  - name: process_cpu
+    source: processes
+    sinks: [out_process]
+
+  # - name: on_cpu_profile
+  #   source: on_cpu
+  #   processors: [symbolize]
+  #   sinks: [folded]

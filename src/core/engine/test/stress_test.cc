@@ -38,6 +38,14 @@ namespace {
 // 辅助函数
 // ===========================================================================
 
+// C++17 不支持 designated initializers，统一用辅助函数构造测试配置。
+EngineConfig MakeEngineConfig(uint32_t collect_threads, uint32_t sink_threads) {
+    EngineConfig config;
+    config.collect_pool_threads = collect_threads;
+    config.sink_pool_threads = sink_threads;
+    return config;
+}
+
 // 获取测试持续时间（秒），默认 3 秒，可通过环境变量调整
 int GetStressDurationSec() {
     const char* env = std::getenv("STRESS_DURATION_SEC");
@@ -95,9 +103,15 @@ private:
 };
 
 // FastCountingSink — 快速计数 Sink，仅递增计数器，无 I/O
+//
+// 允许指定名字：动态 Sink 压力测试需要通过名字精确移除运行期添加的
+// Sink，静态 Sink 必须使用不同的名字，否则 RemoveSinkRuntime 可能把
+// 静态 Sink 一并移除，导致测试结果依赖线程调度时序。
 class FastCountingSink : public SinkPlugin {
 public:
-    const char* Name() const override { return "fast_counter"; }
+    explicit FastCountingSink(const char* name = "fast_counter") : name_(name) {}
+
+    const char* Name() const override { return name_.c_str(); }
     const char* Version() const override { return "0.1.0"; }
 
     Status Write(ConstDataBatchPtr batch) override {
@@ -112,6 +126,7 @@ public:
     uint64_t RecordCount() const { return record_count_.load(); }
 
 private:
+    std::string name_;
     std::atomic<uint64_t> batch_count_{0};
     std::atomic<uint64_t> record_count_{0};
 };
@@ -148,7 +163,7 @@ protected:
     void SetUp() override {
         auto& infra = InfrastructureManager::Instance();
         if (!infra.IsStarted()) {
-            infra.Start({.collect_pool_threads = 2, .sink_pool_threads = 4});
+            infra.Start(MakeEngineConfig(2, 4));
         }
     }
 
@@ -161,6 +176,22 @@ protected:
         if (infra.IsStarted()) {
             infra.Stop();
         }
+    }
+
+    // 停止所有采集定时器，并在 CollectPool 上排一个屏障任务。
+    //
+    // 定时器回调捕获的是 Pipeline 裸指针；如果只依赖 TearDown 取消，测试体
+    // 结束销毁 Pipeline 后，已入队的采集任务仍可能访问悬空指针（ASAN 的
+    // heap-use-after-free 即由此触发）。Cancel 之后仍要等待已入队任务完成，
+    // 才能安全销毁 Pipeline。
+    void StopCollectors() {
+        auto& infra = InfrastructureManager::Instance();
+        for (auto id : timer_ids_) {
+            infra.GetTimerWheel().Cancel(id);
+        }
+        timer_ids_.clear();
+        auto barrier = infra.GetCollectPool()->Submit([] { return 0; });
+        barrier.wait();
     }
 
     uint64_t DriveCollect(Pipeline* pipe, uint32_t interval_ms = 1) {
@@ -207,6 +238,7 @@ TEST_F(StressTest, SinglePipelineHighThroughputNoLoss) {
     auto end = std::chrono::steady_clock::now();
 
     pipe->Stop();
+    StopCollectors();
 
     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         end - start).count();
@@ -274,10 +306,12 @@ TEST_F(StressTest, MultiplePipelinesParallelThroughput) {
 
     std::this_thread::sleep_for(duration);
 
+    for (auto& ctx : ctxs) ctx.pipe->Stop();
+    StopCollectors();
+
     uint64_t total_pushed = 0;
     uint64_t total_received = 0;
     for (auto& ctx : ctxs) {
-        ctx.pipe->Stop();
         total_pushed += ctx.source->CollectedCount();
         total_received += ctx.sink->BatchCount();
     }
@@ -311,8 +345,8 @@ TEST_F(StressTest, DynamicSinkAddRemoveDuringRun) {
     auto pipe = std::make_unique<Pipeline>("stress_dynamic_sink", 8192);
     pipe->SetSource(std::make_unique<HighThroughputSource>());
 
-    // 初始静态 Sink
-    auto static_sink = std::make_unique<FastCountingSink>();
+    // 初始静态 Sink：使用独立名字，避免被动删除 fast_counter 时误删
+    auto static_sink = std::make_unique<FastCountingSink>("static_counter");
     auto* static_ptr = static_sink.get();
     pipe->AddSink(std::move(static_sink));
     pipe->SetSinkPool(InfrastructureManager::Instance().GetSinkPool());
@@ -353,6 +387,7 @@ TEST_F(StressTest, DynamicSinkAddRemoveDuringRun) {
     dynamic_thread.join();
 
     pipe->Stop();
+    StopCollectors();
 
     // 验证：系统不崩溃，静态 Sink 收到数据
     EXPECT_GT(static_ptr->BatchCount(), 0u);
@@ -404,6 +439,7 @@ TEST_F(StressTest, FrequentReconfigureNoCrash) {
     reconfig_thread.join();
 
     pipe->Stop();
+    StopCollectors();
 
     // 验证：不崩溃，Reconfigure 被调用多次
     EXPECT_GT(reconfig_count.load(), 0);
@@ -446,6 +482,7 @@ TEST_F(StressTest, MemoryStabilityRssGrowth) {
     uint64_t rss_during = GetRssBytes();
 
     pipe->Stop();
+    StopCollectors();
 
     uint64_t rss_after = GetRssBytes();
 

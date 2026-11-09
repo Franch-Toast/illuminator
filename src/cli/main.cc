@@ -47,18 +47,25 @@ struct Options {
     std::string source;
     std::string sink = "recording";
     std::string output_dir;
+    std::string pid;
+    std::string output;
+    int sample_hz = 49;
     int duration = 1;
 };
 
 void Usage() {
     std::cout << "Illuminator core runtime\n"
-              << "Usage: illuminator <demo|run|plugins|storage|version> [options]\n"
+              << "Usage: illuminator <demo|run|profile|plugins|storage|version> [options]\n"
               << "  demo                 Run a synthetic Source -> RecordingSink pipeline\n"
               << "  run --source <name>  Run a registered source (including .so plugins)\n"
+              << "  run --config <path>  Run plugins/pipelines declared in YAML\n"
+              << "  profile --pid <list> Collect on-CPU folded stacks for processes\n"
               << "  --sink <name>        Registered output (default: recording)\n"
               << "  --config <path>      Core YAML configuration\n"
               << "  --duration <sec>     Run for 1..86400 seconds (default: 1)\n"
-              << "  --output-dir <path>  Recording directory (default: global.data_dir)\n";
+              << "  --output-dir <path>  Recording directory (default: global.data_dir)\n"
+              << "  --output <path>      profile: folded stack output (default /tmp/on_cpu.folded)\n"
+              << "  --sample-hz <n>      profile: samples per second (1..999, default 49)\n";
 }
 
 // Keep all producers alive until scheduling and outstanding collection are stopped.
@@ -77,6 +84,41 @@ struct RuntimeShutdown {
     }
     ~RuntimeShutdown() { Stop(); }
 };
+
+// 配置驱动运行：实例创建、Pipeline 装配与生命周期全部交给 PluginManager。
+int RunManaged(const Options& options, const GlobalConfig& config) {
+    auto& manager = PluginManager::Instance();
+    Status status = manager.ApplyConfig(config.ToRuntimeConfig());
+    if (!status.ok()) {
+        IL_ERROR("ApplyConfig: {}", status.ToString());
+        return 1;
+    }
+    status = manager.Start();
+    if (!status.ok()) {
+        IL_ERROR("Start: {}", status.ToString());
+        manager.Stop();
+        return 1;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(options.duration);
+    while (!interrupted && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    manager.Stop();
+
+    for (const auto& spec : config.plugins) {
+        auto snapshot = manager.GetSnapshot(spec.id);
+        if (!snapshot.ok()) continue;
+        std::cout << "plugin=" << snapshot.value().id
+                  << " type=" << snapshot.value().type
+                  << " role=" << snapshot.value().role
+                  << " state=" << snapshot.value().applied_state
+                  << " revision=" << snapshot.value().applied_revision
+                  << '\n';
+    }
+    return status.ok() ? 0 : 1;
+}
 
 int Run(const Options& options, const GlobalConfig& config) {
     auto& registry = PluginRegistry::Instance();
@@ -123,7 +165,7 @@ int Run(const Options& options, const GlobalConfig& config) {
 
     auto busy = std::make_shared<std::atomic<bool>>(false);
     auto collect_errors = std::make_shared<std::atomic<uint64_t>>(0);
-    auto* collect_pool = infrastructure.GetCollectPool();
+    auto collect_pool = infrastructure.GetCollectPool();
     infrastructure.GetTimerWheel().AddRepeating(
         std::chrono::milliseconds(pipeline.GetSource()->IntervalMs()),
         [&pipeline, collect_pool, busy, collect_errors] {
@@ -172,8 +214,11 @@ int main(int argc, char** argv) {
     options.command = argv[1];
     if (options.command == "--help" || options.command == "help") { Usage(); return 0; }
     if (options.command != "demo" && options.command != "run" &&
-        options.command != "plugins" && options.command != "storage" &&
-        options.command != "version") { Usage(); return 2; }
+        options.command != "profile" && options.command != "plugins" &&
+        options.command != "storage" && options.command != "version") {
+        Usage();
+        return 2;
+    }
     for (int i = 2; i < argc; ++i) {
         std::string option = argv[i];
         if (option == "--help") { Usage(); return 0; }
@@ -183,6 +228,15 @@ int main(int argc, char** argv) {
         else if (option == "--source") options.source = value;
         else if (option == "--sink") options.sink = value;
         else if (option == "--output-dir") options.output_dir = value;
+        else if (option == "--pid") options.pid = value;
+        else if (option == "--output") options.output = value;
+        else if (option == "--sample-hz") {
+            auto result = std::from_chars(value.data(), value.data() + value.size(), options.sample_hz);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+                options.sample_hz < 1 || options.sample_hz > 999) {
+                std::cerr << "Invalid sample-hz: " << value << '\n'; return 2;
+            }
+        }
         else if (option == "--duration") {
             auto result = std::from_chars(value.data(), value.data() + value.size(), options.duration);
             if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
@@ -194,9 +248,8 @@ int main(int argc, char** argv) {
     if (options.command == "version") {
         std::cout << kBuildVersion << '\n'; return 0;
     }
-    if (options.command == "run" && options.source.empty()) {
-        std::cerr << "run requires --source <name>\n"; return 2;
-    }
+    // run 既可以走 --source 单插件路径，也可以走 --config 中的 plugins/pipelines；
+    // 具体校验在读取配置后完成。
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
     try {
@@ -217,6 +270,72 @@ int main(int argc, char** argv) {
         if (options.command == "storage") {
             for (const auto& name : StorageFactory::Instance().Available()) std::cout << name << '\n';
             return 0;
+        }
+        if (options.command == "profile") {
+            if (options.pid.empty()) {
+                std::cerr << "profile requires --pid <pid[,pid...]>\n";
+                return 2;
+            }
+            // 程序化构建 on_cpu_profile → stack_symbolizer → folded_stack，
+            // 便于没有 YAML 时直接验证 eBPF 采样链路。
+            GlobalConfig profile = config;
+            profile.api_version = 1;
+            profile.plugins.clear();
+            profile.pipelines.clear();
+
+            PluginInstanceSpec source;
+            source.id = "profile";
+            source.type = "on_cpu_profile";
+            source.config.Set("sample_hz", int64_t{options.sample_hz});
+            source.config.Set("interval_ms", 1000);
+            size_t pid_count = 0;
+            size_t start = 0;
+            while (start <= options.pid.size()) {
+                size_t comma = options.pid.find(',', start);
+                if (comma == std::string::npos) comma = options.pid.size();
+                const std::string token = options.pid.substr(start, comma - start);
+                if (!token.empty()) {
+                    source.config.Set("target_pids." + std::to_string(pid_count),
+                                      token);
+                    ++pid_count;
+                }
+                if (comma == options.pid.size()) break;
+                start = comma + 1;
+            }
+            if (pid_count == 0) {
+                std::cerr << "profile requires a non-empty --pid\n";
+                return 2;
+            }
+            source.config.Set("target_pids._size", pid_count);
+            profile.plugins.push_back(source);
+
+            PluginInstanceSpec symbolizer;
+            symbolizer.id = "symbolize";
+            symbolizer.type = "stack_symbolizer";
+            profile.plugins.push_back(symbolizer);
+
+            PluginInstanceSpec sink;
+            sink.id = "folded";
+            sink.type = "folded_stack";
+            sink.config.Set("output",
+                            options.output.empty() ? "/tmp/on_cpu.folded"
+                                                   : options.output);
+            profile.plugins.push_back(sink);
+
+            PipelineSpec pipeline;
+            pipeline.name = "on_cpu";
+            pipeline.source = "profile";
+            pipeline.processors = {"symbolize"};
+            pipeline.sinks = {"folded"};
+            profile.pipelines.push_back(pipeline);
+            return RunManaged(options, profile);
+        }
+        if (options.command == "run" && !config.plugins.empty()) {
+            return RunManaged(options, config);
+        }
+        if (options.command == "run" && options.source.empty()) {
+            std::cerr << "run requires --source <name> or a config with plugins\n";
+            return 2;
         }
         return Run(options, config);
     } catch (const std::exception& error) {
