@@ -8,7 +8,7 @@
 //    常用的错误码包括：
 //    - kOk: 操作成功，无错误
 //    - kInvalidArgument: 调用方传入了无效参数
-//    - kNotFound: 请求的资源（插件、文件、配置项）不存在
+//    - kNotFound: 请求的资源（模块、文件、配置项）不存在
 //    - kInternal: 内部错误（系统调用失败、内存分配失败等）
 //    - kUnimplemented: 功能尚未实现（作为占位符）
 //    - kUnavailable: 服务或资源暂时不可用
@@ -26,8 +26,9 @@
 //    - 支持移动语义，避免不必要的拷贝
 //
 // 设计理念：
-//   - 禁止使用 C++ 异常，所有错误通过返回值传递，适合性能敏感的观测系统
-//   - Status 轻量级（64 位枚举 + 一个 string），栈上传递无额外开销
+//   - 业务错误通过返回值传递；宿主边界捕获第三方 C++
+//   异常并转换，适合性能敏感的观测系统
+//   - Status 保存错误码、字符串与可选错误链，常规成功返回不构造错误消息
 // ============================================================================
 
 #pragma once
@@ -45,25 +46,25 @@ namespace illuminator {
 // ---- 错误码枚举 ----
 // 使用 enum class 保证类型安全，避免与其他整数类型混淆
 enum class StatusCode {
-    kOk = 0,                  // 成功
-    kCancelled,               // 操作被取消
-    kInvalidArgument,         // 无效参数
-    kNotFound,                // 资源未找到
-    kAlreadyExists,           // 资源已存在
-    kPermissionDenied,        // 权限不足
-    kResourceExhausted,       // 资源耗尽 (内存、文件描述符等)
-    kInternal,                // 内部错误
-    kUnimplemented,           // 功能未实现
-    kUnavailable,             // 服务不可用
-    kDataLoss,                // 数据丢失/损坏
-    kRequiresRestart,         // 参数已保存，但需要重启组件才能生效
-    kWouldBlock,              // 当前容量不足，稍后可重试（非失败）
-    kConflict,                // 版本/状态冲突（如过期配置版本）
+    kOk = 0,             // 成功
+    kCancelled,          // 操作被取消
+    kInvalidArgument,    // 无效参数
+    kNotFound,           // 资源未找到
+    kAlreadyExists,      // 资源已存在
+    kPermissionDenied,   // 权限不足
+    kResourceExhausted,  // 资源耗尽 (内存、文件描述符等)
+    kInternal,           // 内部错误
+    kUnimplemented,      // 功能未实现
+    kUnavailable,        // 服务不可用
+    kDataLoss,           // 数据丢失/损坏
+    kRequiresRestart,    // 当前实例不能应用变更，需要重建/重启后重新配置
+    kWouldBlock,         // 当前容量不足，稍后可重试（非失败）
+    kConflict,           // 版本/状态冲突（如过期配置版本）
 };
 
 // ---- Status: 错误状态封装 ----
 class Status {
-public:
+   public:
     // 默认构造函数：构造一个表示成功的状态
     Status() : code_(StatusCode::kOk) {}
 
@@ -96,16 +97,18 @@ public:
     }
 
     [[nodiscard]] std::string ToString() const {
-        if (ok()) return "OK";
-        std::string result =
-            "Error(" + std::to_string(static_cast<int>(code_)) + "): " + message_;
+        if (ok())
+            return "OK";
+        std::string result = "Error(" +
+                             std::to_string(static_cast<int>(code_)) +
+                             "): " + message_;
         if (cause_) {
             result += "\n  caused by: " + cause_->ToString();
         }
         return result;
     }
 
-private:
+   private:
     StatusCode code_;
     std::string message_;
     std::shared_ptr<Status> cause_;
@@ -116,7 +119,7 @@ private:
 // 内部使用 std::variant<T, Status> 实现，零额外内存分配。
 template <typename T>
 class StatusOr {
-public:
+   public:
     // 从成功值构造（支持移动语义）
     StatusOr(T value) : data_(std::move(value)) {}
     // 从错误状态构造
@@ -142,23 +145,26 @@ public:
     }
 
     // 获取错误状态（仅在失败时调用有意义）
-    [[nodiscard]] const Status& status() const { return std::get<Status>(data_); }
+    [[nodiscard]] const Status& status() const {
+        return std::get<Status>(data_);
+    }
 
     // operator* 简化访问：使 StatusOr 可像指针一样解引用
     [[nodiscard]] const T& operator*() const& { return value(); }
     [[nodiscard]] T& operator*() & { return value(); }
+    [[nodiscard]] const T* operator->() const { return &value(); }
+    [[nodiscard]] T* operator->() { return &value(); }
 
-private:
+   private:
     // variant 内部存储要么是成功的 T，要么是失败的 Status
     std::variant<T, Status> data_;
 };
 
 // 判断 Reconfigure 链路上某个组件的返回码是否应被视为“可继续”
-//（kUnimplemented 表示该插件不参与重配置；kRequiresRestart 表示已保存，
+// （kUnimplemented 表示该插件不参与重配置；kRequiresRestart 表示已保存，
 //  但需要重启才能生效，均不应中断链路）。
 inline bool IsReconfigureContinueCode(StatusCode code) {
-    return code == StatusCode::kOk ||
-           code == StatusCode::kUnimplemented ||
+    return code == StatusCode::kOk || code == StatusCode::kUnimplemented ||
            code == StatusCode::kRequiresRestart;
 }
 

@@ -1,4 +1,5 @@
-// DataBatch 单元测试：批次类型、记录/堆栈采样、Arena 字符串内部化、元数据与字段值类型。
+// DataBatch 单元测试：批次类型、记录/堆栈采样、Arena
+// 字符串内部化、元数据与字段值类型。
 
 #include "core/common/data_batch.h"
 
@@ -79,7 +80,8 @@ TEST(DataBatchTest, InternStringCopiesIntoArena) {
     EXPECT_EQ(interned, "original-payload");
 }
 
-// InternString：返回的 string_view 在原 std::string 析构后仍有效（生命周期绑定 Arena）。
+// InternString：返回的 string_view 在原 std::string 析构后仍有效（生命周期绑定
+// Arena）。
 TEST(DataBatchTest, InternStringViewOutlivesSourceStringLifetime) {
     DataBatch batch;
     std::optional<std::string_view> held;
@@ -306,7 +308,8 @@ TEST(DataBatchTest, ClearResetsInternCache) {
     EXPECT_EQ(sv3.data(), sv4.data());
 }
 
-// NowTimestamp 与 TimestampToNanos：时间上单调且不崩溃；纳秒量级应随短暂休眠增长。
+// NowTimestamp 与
+// TimestampToNanos：时间上单调且不崩溃；纳秒量级应随短暂休眠增长。
 TEST(DataBatchTest, NowTimestampAndTimestampToNanosIncreaseOverSleepWindow) {
     const Timestamp a = NowTimestamp();
     std::this_thread::sleep_for(std::chrono::milliseconds(5));

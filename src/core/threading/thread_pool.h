@@ -8,12 +8,12 @@
 //   1. 准入（admission）：提交前在池锁内同时检查条目数、字节数、在途任务数，
 //      检查与入队是同一个原子步骤，不会出现“先检查后入队”的竞态。
 //   2. 显式结果：TrySubmit 返回 kAccepted / kFull / kClosing / kUnavailable，
-//      调用方（插件调度器）可以据此进入 Waiting 而不是盲目排队。
+//      调用方（Pipeline 调度器）可以据此进入 Waiting 而不是盲目排队。
 //   3. 确定性关闭：Close 拒绝新任务但继续执行已接受的；DrainAndStop 等待
 //      已接受任务完成；CancelPending 明确取消尚未开始的任务并通过完成回调
 //      通知调用方（future 会以 broken_promise 结束）。
 //
-// 容量等待（TrySubmitOrWait）用于插件池：池满时登记一次性 waiter，容量释放
+// 容量等待（TrySubmitOrWait）用于Pipeline：池满时登记一次性 waiter，容量释放
 // 后在池锁外按 FIFO 顺序回调 on_wake；调用方在回调中重新尝试提交。登记与
 // 容量检查在同一把锁内完成，避免“刚检查完就满/刚满就被释放”的丢唤醒。
 //
@@ -55,7 +55,7 @@
 namespace illuminator {
 
 class ThreadPool {
-public:
+   public:
     // ---- 提交结果 ----
     enum class SubmitResult {
         kAccepted,     // 已接受并进入队列
@@ -84,7 +84,7 @@ public:
 
     // ---- 池配置 ----
     // 所有 *_max 为 0 表示不限制对应维度。生产环境建议设置有限值；
-    // 默认值保持宽松以兼容旧调用点，新的 PluginPool 会显式配置。
+    // 默认值保持宽松以兼容旧调用点，新的 Pipeline 会显式配置。
     struct Options {
         size_t threads = 1;
         std::string name_prefix = "pool-worker";
@@ -108,9 +108,9 @@ public:
         bool closing = false;        // 是否已停止接受新任务
     };
 
-    explicit ThreadPool(size_t num_threads =
-                            std::thread::hardware_concurrency(),
-                        const std::string& name_prefix = "pool-worker") {
+    explicit ThreadPool(
+        size_t num_threads = std::thread::hardware_concurrency(),
+        const std::string& name_prefix = "pool-worker") {
         Options options;
         options.threads = num_threads;
         options.name_prefix = name_prefix;
@@ -141,7 +141,8 @@ public:
     // 带完成回调的提交。回调在任务完成（或取消）后执行一次。
     SubmitResult TrySubmit(std::function<void()> task, TaskCost cost,
                            CompletionCallback on_done) {
-        if (!task) return SubmitResult::kUnavailable;
+        if (!task)
+            return SubmitResult::kUnavailable;
 
         std::vector<std::function<void()>> wakes;
         SubmitResult result;
@@ -177,7 +178,8 @@ public:
                                  std::function<bool()> recheck,
                                  std::function<void()> on_wake,
                                  WaiterId* out_waiter_id = nullptr) {
-        if (!task) return SubmitResult::kUnavailable;
+        if (!task)
+            return SubmitResult::kUnavailable;
 
         SubmitResult result;
         {
@@ -205,7 +207,8 @@ public:
     // 返回的 waiter 会在下一次容量释放时回调一次；调用方应在登记后重新检查
     // 容量并尝试提交，以消除“检查后、登记前恰好释放”的窗口。
     WaiterId WaitForCapacity(std::function<void()> on_wake) {
-        if (!on_wake) return 0;
+        if (!on_wake)
+            return 0;
         std::lock_guard<std::mutex> lock(mutex_);
         WaiterId id = 0;
         RegisterWaiterLocked(std::move(on_wake), &id);
@@ -214,7 +217,8 @@ public:
 
     // 撤销一个尚未触发的容量等待。已触发的 waiter 无法撤销。
     void CancelWaiter(WaiterId id) {
-        if (id == 0) return;
+        if (id == 0)
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = std::find_if(waiters_.begin(), waiters_.end(),
                                [id](const Waiter& w) { return w.id == id; });
@@ -237,9 +241,7 @@ public:
             std::bind(std::forward<F>(f), std::forward<Args>(args)...));
 
         auto result = TrySubmit(
-            [promise, bound]() {
-                InvokeAndSet<ReturnType>(*bound, promise);
-            });
+            [promise, bound]() { InvokeAndSet<ReturnType>(*bound, promise); });
 
         if (result != SubmitResult::kAccepted) {
             promise->set_exception(std::make_exception_ptr(
@@ -259,7 +261,8 @@ public:
         std::vector<std::function<void()>> wakes;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closing_) return;
+            if (closing_)
+                return;
             closing_ = true;
             wakes = TakeWaitersLocked();
         }
@@ -276,7 +279,8 @@ public:
         }
         cv_.notify_all();
         for (auto& w : workers_) {
-            if (w.joinable()) w.join();
+            if (w.joinable())
+                w.join();
         }
     }
 
@@ -299,7 +303,8 @@ public:
         }
         cv_.notify_all();
         for (auto& task : cancelled) {
-            if (task.on_done) task.on_done(false);
+            if (task.on_done)
+                task.on_done(false);
         }
         RunCallbacks(wakes);
     }
@@ -341,15 +346,19 @@ public:
 
     static const char* ResultName(SubmitResult result) {
         switch (result) {
-            case SubmitResult::kAccepted: return "accepted";
-            case SubmitResult::kFull: return "full";
-            case SubmitResult::kClosing: return "closing";
-            case SubmitResult::kUnavailable: return "unavailable";
+            case SubmitResult::kAccepted:
+                return "accepted";
+            case SubmitResult::kFull:
+                return "full";
+            case SubmitResult::kClosing:
+                return "closing";
+            case SubmitResult::kUnavailable:
+                return "unavailable";
         }
         return "unknown";
     }
 
-private:
+   private:
     struct Task {
         std::function<void()> fn;
         CompletionCallback on_done;
@@ -363,14 +372,14 @@ private:
 
     // ---- 初始化 worker ----
     void StartWorkers(Options options) {
-        if (options.threads == 0) options.threads = 1;
+        if (options.threads == 0)
+            options.threads = 1;
         max_queue_items_ = options.max_queue_items;
         max_queue_bytes_ = options.max_queue_bytes;
         max_in_flight_ = options.max_in_flight;
 
         for (size_t i = 0; i < options.threads; ++i) {
-            workers_.emplace_back([this, prefix = options.name_prefix,
-                                   i]() {
+            workers_.emplace_back([this, prefix = options.name_prefix, i]() {
                 SetThreadName(prefix + "-" + std::to_string(i));
                 WorkerLoop();
             });
@@ -379,7 +388,8 @@ private:
 
     // 必须在持有 mutex_ 时调用。检查顺序：关闭 → 空任务 → 条目/字节/在途。
     SubmitResult CheckAdmissionLocked(const TaskCost& cost) const {
-        if (closing_) return SubmitResult::kClosing;
+        if (closing_)
+            return SubmitResult::kClosing;
         // 条目上限只约束“排队中”的任务；正在执行的任务由 max_in_flight
         // 单独约束。否则单线程池在有一个任务执行时，队列永远空不出一格。
         if (max_queue_items_ != 0 &&
@@ -409,10 +419,12 @@ private:
                               WaiterId* out_waiter_id) {
         Waiter waiter;
         waiter.id = next_waiter_id_++;
-        if (next_waiter_id_ == 0) next_waiter_id_ = 1;  // 回绕保护
+        if (next_waiter_id_ == 0)
+            next_waiter_id_ = 1;  // 回绕保护
         waiter.on_wake = std::move(on_wake);
         waiters_.push_back(std::move(waiter));
-        if (out_waiter_id) *out_waiter_id = waiters_.back().id;
+        if (out_waiter_id)
+            *out_waiter_id = waiters_.back().id;
     }
 
     // 取出所有 waiter（FIFO 顺序）。容量释放时全部给一次重试机会，
@@ -421,7 +433,8 @@ private:
         std::vector<std::function<void()>> callbacks;
         callbacks.reserve(waiters_.size());
         for (auto& waiter : waiters_) {
-            if (waiter.on_wake) callbacks.push_back(std::move(waiter.on_wake));
+            if (waiter.on_wake)
+                callbacks.push_back(std::move(waiter.on_wake));
         }
         waiters_.clear();
         return callbacks;
@@ -429,7 +442,8 @@ private:
 
     static void RunCallbacks(std::vector<std::function<void()>>& callbacks) {
         for (auto& cb : callbacks) {
-            if (!cb) continue;
+            if (!cb)
+                continue;
             try {
                 cb();
             } catch (...) {
@@ -448,7 +462,8 @@ private:
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
 
-                if (stop_ && tasks_.empty()) return;
+                if (stop_ && tasks_.empty())
+                    return;
 
                 task = std::move(tasks_.front());
                 tasks_.pop_front();
@@ -487,7 +502,8 @@ private:
 
     // ---- 模板辅助：把返回值/异常写入 promise ----
     template <typename R, typename Fn>
-    static void InvokeAndSet(Fn&& fn, const std::shared_ptr<std::promise<R>>& p) {
+    static void InvokeAndSet(Fn&& fn,
+                             const std::shared_ptr<std::promise<R>>& p) {
         try {
             if constexpr (std::is_void<R>::value) {
                 fn();
@@ -500,28 +516,28 @@ private:
         }
     }
 
-    std::vector<std::thread> workers_;     // 工作线程
-    std::deque<Task> tasks_;               // FIFO 任务队列
-    mutable std::mutex mutex_;             // 保护队列、额度、waiter 与状态
-    std::condition_variable cv_;           // 任务通知 + 停止通知
-    std::vector<Waiter> waiters_;          // 容量等待者（一次性，FIFO）
+    std::vector<std::thread> workers_;  // 工作线程
+    std::deque<Task> tasks_;            // FIFO 任务队列
+    mutable std::mutex mutex_;          // 保护队列、额度、waiter 与状态
+    std::condition_variable cv_;        // 任务通知 + 停止通知
+    std::vector<Waiter> waiters_;       // 容量等待者（一次性，FIFO）
 
-    size_t max_queue_items_ = 0;           // 0 = 不限
-    size_t max_queue_bytes_ = 0;           // 0 = 不限
-    size_t max_in_flight_ = 0;             // 0 = 不限
+    size_t max_queue_items_ = 0;  // 0 = 不限
+    size_t max_queue_bytes_ = 0;  // 0 = 不限
+    size_t max_in_flight_ = 0;    // 0 = 不限
 
-    size_t pending_items_ = 0;             // 已接受未完成条目
-    size_t pending_bytes_ = 0;             // 已接受未完成字节
-    size_t in_flight_ = 0;                 // 正在执行任务数
-    size_t in_flight_bytes_ = 0;           // 正在执行任务字节
+    size_t pending_items_ = 0;    // 已接受未完成条目
+    size_t pending_bytes_ = 0;    // 已接受未完成字节
+    size_t in_flight_ = 0;        // 正在执行任务数
+    size_t in_flight_bytes_ = 0;  // 正在执行任务字节
 
     uint64_t accepted_ = 0;
     uint64_t rejected_ = 0;
     uint64_t cancelled_ = 0;
     WaiterId next_waiter_id_ = 1;
 
-    bool closing_ = false;                 // 停止接受新任务
-    bool stop_ = false;                    // worker 在队列空时退出
+    bool closing_ = false;  // 停止接受新任务
+    bool stop_ = false;     // worker 在队列空时退出
 };
 
 }  // namespace illuminator

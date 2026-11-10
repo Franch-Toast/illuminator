@@ -75,14 +75,14 @@ struct Label {
 // ---- FieldValue: 灵活字段值 ----
 // 使用 variant 支持多种值类型，通过 std::visit 统一处理
 // std::monostate 表示"空值"或"未设置"
-using FieldValue = std::variant<std::monostate, bool, int64_t, uint64_t,
-                                double, std::string_view>;
+using FieldValue = std::variant<std::monostate, bool, int64_t, uint64_t, double,
+                                std::string_view>;
 
 // ---- Record: 单条数据记录 ----
 // 流水线中的基本数据单元，适用于指标监控场景
 struct Record {
-    Timestamp timestamp;                                // 记录产生时间
-    std::vector<Label> labels;                          // 标识标签集
+    Timestamp timestamp;                                      // 记录产生时间
+    std::vector<Label> labels;                                // 标识标签集
     std::unordered_map<std::string_view, FieldValue> fields;  // 指标字段
 
     // 设置字段值
@@ -100,11 +100,11 @@ struct Record {
 // ---- StackFrame: 堆栈帧 ----
 // 表示调用栈中的一个函数调用帧
 struct StackFrame {
-    uint64_t address = 0;              // 指令地址（用于符号化解析）
-    std::string_view function_name;    // 符号化后的函数名
-    std::string_view file_name;        // 源文件名
-    uint32_t line_number = 0;          // 源代码行号
-    std::string_view module_name;      // 模块名称（如 libc.so、myapp）
+    uint64_t address = 0;            // 指令地址（用于符号化解析）
+    std::string_view function_name;  // 符号化后的函数名
+    std::string_view file_name;      // 源文件名
+    uint32_t line_number = 0;        // 源代码行号
+    std::string_view module_name;    // 模块名称（如 libc.so、myapp）
 };
 
 // ---- 采样类型枚举 ----
@@ -116,19 +116,19 @@ enum class SampleType : uint8_t {
 // ---- StackSample: 堆栈采样记录 ----
 // 用于性能剖析（Profiling）场景，记录一次采样时的完整调用栈
 struct StackSample {
-    Timestamp timestamp;                     // 采样时间
-    uint32_t pid = 0;                        // 进程 ID
-    uint32_t tid = 0;                        // 线程 ID
-    std::string_view comm;                   // 进程名（command name）
-    std::vector<StackFrame> kernel_stack;    // 内核态调用栈（从下到上）
-    std::vector<StackFrame> user_stack;      // 用户态调用栈（从下到上）
-    uint64_t count = 1;                      // 该采样发生的次数（合并后）
+    Timestamp timestamp;                   // 采样时间
+    uint32_t pid = 0;                      // 进程 ID
+    uint32_t tid = 0;                      // 线程 ID
+    std::string_view comm;                 // 进程名（command name）
+    std::vector<StackFrame> kernel_stack;  // 内核态调用栈（从下到上）
+    std::vector<StackFrame> user_stack;    // 用户态调用栈（从下到上）
+    uint64_t count = 1;                    // 该采样发生的次数（合并后）
 
-    uint32_t cpu = 0;                        // 在哪个 CPU 核上采样
+    uint32_t cpu = 0;                             // 在哪个 CPU 核上采样
     SampleType sample_type = SampleType::kOnCpu;  // On-CPU 或 Off-CPU
-    uint64_t duration_ns = 0;                // 持续时间（仅 Off-CPU 采样有意义）
-    int32_t kernel_stack_id = -1;            // eBPF 侧内核栈 ID
-    int32_t user_stack_id = -1;              // eBPF 侧用户栈 ID
+    uint64_t duration_ns = 0;      // 持续时间（仅 Off-CPU 采样有意义）
+    int32_t kernel_stack_id = -1;  // eBPF 侧内核栈 ID
+    int32_t user_stack_id = -1;    // eBPF 侧用户栈 ID
 };
 
 // ============================================================================
@@ -140,14 +140,14 @@ struct StackSample {
 //   - records():      指标记录列表
 //   - stack_samples(): 堆栈采样列表
 class DataBatch {
-public:
+   public:
     // 数据批次类型枚举
     enum class Type {
-        kMetrics,   // 时间序列指标
-        kProfile,   // 性能剖析样本
-        kTrace,     // 追踪/事件
-        kLog,       // 日志
-        kGeneric,   // 通用/未分类
+        kMetrics,  // 时间序列指标
+        kProfile,  // 性能剖析样本
+        kTrace,    // 追踪/事件
+        kLog,      // 日志
+        kGeneric,  // 通用/未分类
     };
 
     // 构造时创建一个新的 Arena 内存池
@@ -176,7 +176,9 @@ public:
 
     // ---- StackSample 堆栈采样访问 ----
     std::vector<StackSample>& stack_samples() { return stack_samples_; }
-    const std::vector<StackSample>& stack_samples() const { return stack_samples_; }
+    const std::vector<StackSample>& stack_samples() const {
+        return stack_samples_;
+    }
 
     // 添加一条新堆栈采样，自动设置时间戳
     StackSample& AddStackSample() {
@@ -190,9 +192,11 @@ public:
     // 对于重复出现的字符串（如字段名 "type"/"mode"），直接复用已有副本，
     // 避免在高 PID 数场景下 Arena 膨胀。
     std::string_view InternString(std::string_view s) {
-        if (s.empty()) return {};
+        if (s.empty())
+            return {};
         auto it = intern_cache_.find(s);
-        if (it != intern_cache_.end()) return it->second;
+        if (it != intern_cache_.end())
+            return it->second;
         std::string_view interned = arena_->CopyString(s);
         intern_cache_.emplace(interned, interned);
         return interned;
@@ -216,9 +220,15 @@ public:
         metadata_[key] = value;
     }
 
-    std::string GetMeta(const std::string& key, const std::string& def = "") const {
+    std::string GetMeta(const std::string& key,
+                        const std::string& def = "") const {
         auto it = metadata_.find(key);
         return it != metadata_.end() ? it->second : def;
+    }
+
+    // 序列化只读访问完整元信息，保留模块/会话等关联字段；外部不可直接修改映射。
+    const std::unordered_map<std::string, std::string>& metadata() const {
+        return metadata_;
     }
 
     // ---- 批次身份、序号与配置版本 ----
@@ -238,15 +248,21 @@ public:
         source_config_revision_ = config_revision;
     }
     const std::string& source_plugin_id() const { return source_plugin_id_; }
-    uint32_t source_instance_version() const { return source_instance_version_; }
+    uint32_t source_instance_version() const {
+        return source_instance_version_;
+    }
     uint32_t source_config_revision() const { return source_config_revision_; }
 
     void SetProducerInfo(std::string plugin_id, uint32_t config_revision) {
         producer_plugin_id_ = std::move(plugin_id);
         producer_config_revision_ = config_revision;
     }
-    const std::string& producer_plugin_id() const { return producer_plugin_id_; }
-    uint32_t producer_config_revision() const { return producer_config_revision_; }
+    const std::string& producer_plugin_id() const {
+        return producer_plugin_id_;
+    }
+    uint32_t producer_config_revision() const {
+        return producer_config_revision_;
+    }
 
     void SetPipelineVersion(uint32_t version) { pipeline_version_ = version; }
     uint32_t pipeline_version() const { return pipeline_version_; }
@@ -287,12 +303,12 @@ public:
     // 与 RetainedBytes() 同义，保留更直观的命名供基础设施层使用。
     size_t ApproxBytes() const { return RetainedBytes(); }
 
-private:
-    Type type_;                                             // 批次类型
-    std::shared_ptr<Arena> arena_;                          // 共享 Arena 内存池
-    std::vector<Record> records_;                           // 指标记录集合
-    std::vector<StackSample> stack_samples_;                // 堆栈采样集合
-    std::unordered_map<std::string, std::string> metadata_; // 批次元数据
+   private:
+    Type type_;                               // 批次类型
+    std::shared_ptr<Arena> arena_;            // 共享 Arena 内存池
+    std::vector<Record> records_;             // 指标记录集合
+    std::vector<StackSample> stack_samples_;  // 堆栈采样集合
+    std::unordered_map<std::string, std::string> metadata_;  // 批次元数据
 
     // 批次身份与版本（见上方 SetStreamId/SetSourceInfo 等方法的说明）
     uint64_t stream_id_ = 0;
@@ -318,8 +334,9 @@ private:
             return a == b;
         }
     };
-    std::unordered_map<std::string_view, std::string_view,
-                       StringViewHash, StringViewEqual> intern_cache_;
+    std::unordered_map<std::string_view, std::string_view, StringViewHash,
+                       StringViewEqual>
+        intern_cache_;
 };
 
 // DataBatch 的 shared_ptr 别名，方便在代码中传递

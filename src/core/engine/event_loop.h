@@ -2,14 +2,15 @@
 // Illuminator EventLoop — 薄平台事件循环抽象
 // ============================================================================
 //
-// EventLoop 只负责“等待与通知”，不执行插件业务：
+// EventLoop 只负责“等待与通知”，不执行模块业务：
 //   - Watch/Unwatch：监听文件描述符可读/可写（如 eBPF ring buffer fd、管道）
 //   - AddTimer/AddRepeating/CancelTimer：一次性与周期性定时
 //   - Post：把回调投递到事件线程执行（用于跨线程唤醒）
 //
 // 设计原则：
-//   1. 回调只做通知/投递（例如把插件放入待处理队列），不得阻塞、不得执行
-//      采集/写入等业务操作；业务统一在 CollectPool/ProcessPool/SinkPool。
+//   1. 回调只做通知/投递（例如把业务事件放入 Pipeline
+//   队列），不得阻塞、不得执行
+//      采集/写入等业务操作；业务统一在 ProcessPool/SinkPool。
 //   2. 句柄由调用方持有：Watch 返回 WatchId，Unwatch 返回后保证不再有该
 //      句柄的回调访问调用方资源；Timer 同理。
 //   3. 句柄 0 表示无效，首个句柄从 1 开始（避免与哨兵值冲突）。
@@ -37,6 +38,7 @@ enum class EventBits : uint32_t {
     kWritable = 1u << 1,
     kError = 1u << 2,
     kHangup = 1u << 3,
+    kOneShot = 1u << 4,  // 分发一次后等待 Rearm，防止可读 fd 重复淹没业务队列
 };
 
 inline EventBits operator|(EventBits a, EventBits b) {
@@ -53,7 +55,7 @@ inline bool HasEvent(EventBits value, EventBits bit) {
 
 // ---- 事件循环接口 ----
 class EventLoop {
-public:
+   public:
     using Handle = uint64_t;
     using Callback = std::function<void()>;
     using EventCallback = std::function<void(EventBits)>;
@@ -78,6 +80,8 @@ public:
     // kWouldBlock，避免自等待死锁）。
     virtual Status Unwatch(Handle handle) = 0;
 
+    virtual Status Rearm(Handle handle) = 0;
+
     // 一次性定时器：delay 后执行一次。
     virtual StatusOr<Handle> AddTimer(std::chrono::nanoseconds delay,
                                       Callback callback) = 0;
@@ -86,7 +90,7 @@ public:
     virtual StatusOr<Handle> AddRepeating(std::chrono::nanoseconds interval,
                                           Callback callback) = 0;
 
-    // 取消定时器（已开始/已结束的回调无法撤销）。
+    // 取消并等待外部调用时已进入的回调退出；回调内可取消自身。
     virtual Status CancelTimer(Handle handle) = 0;
 
     // 把回调投递到事件线程执行。可从任意线程调用。

@@ -24,7 +24,7 @@
 //
 // StorageFactory — 存储后端工厂
 // =================================
-// 类似 PluginRegistry，提供"按名称创建存储后端实例"的能力
+// 类似 ModuleRegistry，提供"按名称创建存储后端实例"的能力
 // - Register(name, creator): 注册工厂函数
 // - Create(name): 创建实例
 // - Available(): 列出可用后端
@@ -47,12 +47,12 @@ namespace illuminator {
 
 // 存储的 profile 元数据
 struct ProfileMeta {
-    std::string pipeline_name;                              // 来源管道名
-    std::string profile_type;   // 类型："cpu","memory","io","sched","net"
-    uint64_t start_time_ns = 0;                             // 开始时间
-    uint64_t end_time_ns = 0;                               // 结束时间
-    uint64_t sample_count = 0;                              // 采样数量
-    std::unordered_map<std::string, std::string> labels;    // 附加标签
+    std::string pipeline_name;   // 来源管道名
+    std::string profile_type;    // 类型："cpu","memory","io","sched","net"
+    uint64_t start_time_ns = 0;  // 开始时间
+    uint64_t end_time_ns = 0;    // 结束时间
+    uint64_t sample_count = 0;   // 采样数量
+    std::unordered_map<std::string, std::string> labels;  // 附加标签
 };
 
 // 时间范围查询条件（纳秒时间戳）
@@ -63,20 +63,20 @@ struct TimeRange {
 
 // 历史数据查询请求
 struct QueryRequest {
-    std::string pipeline_name;   // 管道名称（过滤条件）
-    std::string metric_name;     // 指标名称（预留）
-    TimeRange time_range;        // 时间范围
-    uint32_t limit = 1000;       // 最大返回条数
-    std::string order_by;        // 排序字段
-    bool descending = true;      // 是否降序
+    std::string pipeline_name;  // 管道名称（过滤条件）
+    std::string metric_name;    // 指标名称（预留）
+    TimeRange time_range;       // 时间范围
+    uint32_t limit = 1000;      // 最大返回条数
+    std::string order_by;       // 排序字段
+    bool descending = true;     // 是否降序
 };
 
 // 查询结果
 struct QueryResult {
-    std::vector<Record> records;          // 指标记录
-    std::vector<StackSample> stack_samples; // 堆栈采样
-    uint64_t total_count = 0;             // 总命中数
-    bool has_more = false;                // 是否有更多数据
+    std::vector<Record> records;             // 指标记录
+    std::vector<StackSample> stack_samples;  // 堆栈采样
+    uint64_t total_count = 0;                // 总命中数
+    bool has_more = false;                   // 是否有更多数据
 
     // 反序列化时的字符串存储池，Record 中 string_view 指向这里
     std::vector<std::unique_ptr<std::string>> string_pool;
@@ -89,7 +89,7 @@ struct QueryResult {
 
 // ---- StorageBackend 抽象接口 ----
 class StorageBackend {
-public:
+   public:
     virtual ~StorageBackend() = default;
 
     virtual const char* Name() const = 0;
@@ -103,8 +103,9 @@ public:
                                 const std::vector<Record>& records) = 0;
 
     // 写入性能剖析的堆栈采样
-    virtual Status WriteStackSamples(const std::string& pipeline_name,
-                                     const std::vector<StackSample>& samples) = 0;
+    virtual Status WriteStackSamples(
+        const std::string& pipeline_name,
+        const std::vector<StackSample>& samples) = 0;
 
     // 写入原始 profile 数据（如 pprof protobuf 二进制）
     virtual Status WriteProfile(const ProfileMeta& meta,
@@ -115,13 +116,12 @@ public:
 
     // 列出已存储的 profile 列表
     virtual StatusOr<std::vector<ProfileMeta>> ListProfiles(
-        const std::string& pipeline_name,
-        const TimeRange& range) = 0;
+        const std::string& pipeline_name, const TimeRange& range) = 0;
 
     // 生命周期
-    virtual Status Flush() = 0;       // 刷出缓冲数据
-    virtual Status Compact() = 0;     // 压缩/优化存储
-    virtual Status Close() = 0;       // 关闭连接
+    virtual Status Flush() = 0;    // 刷出缓冲数据
+    virtual Status Compact() = 0;  // 压缩/优化存储
+    virtual Status Close() = 0;    // 关闭连接
 
     // 数据保留：清理 max_age_ns 之前的数据（默认 no-op）
     virtual Status Prune(uint64_t /*max_age_ns*/) { return Status::Ok(); }
@@ -139,10 +139,10 @@ public:
 // ============================================================================
 // StorageFactory — 存储后端工厂
 // ============================================================================
-// 类似 PluginRegistry，管理存储后端的注册和创建。
+// 类似 ModuleRegistry，管理存储后端的注册和创建。
 // 内置的 SQLite 后端通过静态初始化器自动注册。
 class StorageFactory {
-public:
+   public:
     static StorageFactory& Instance() {
         static StorageFactory inst;
         return inst;
@@ -159,18 +159,20 @@ public:
     // 按名称创建存储后端实例（未注册时返回 nullptr）
     std::unique_ptr<StorageBackend> Create(const std::string& name) {
         auto it = creators_.find(name);
-        if (it == creators_.end()) return nullptr;
+        if (it == creators_.end())
+            return nullptr;
         return it->second();
     }
 
     // 列出所有已注册后端名称
     std::vector<std::string> Available() const {
         std::vector<std::string> names;
-        for (auto& [k, _] : creators_) names.push_back(k);
+        for (auto& [k, _] : creators_)
+            names.push_back(k);
         return names;
     }
 
-private:
+   private:
     std::unordered_map<std::string, Creator> creators_;
 };
 

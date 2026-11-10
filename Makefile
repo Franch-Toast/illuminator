@@ -12,7 +12,7 @@ build: ## 构建核心库与 CLI
 build-opt: ## 构建优化版核心 CLI
 	$(BAZEL) build //src/cli:illuminator --config=opt
 
-test: ## 运行核心、插件、存储及 CLI 测试
+test: ## 运行核心、模块、存储及 CLI 测试
 	$(BAZEL) test //src/... --test_output=errors
 
 test-v: ## 运行测试（详细输出）
@@ -51,16 +51,16 @@ fmt-check: ## 检查 C++ 代码格式（不修改文件）
 	@find src/ \( -name '*.h' -o -name '*.cc' \) -print0 | \
 		xargs -0 clang-format --dry-run --Werror
 
-lint: ## 运行 clang-tidy（core 与插件 API）
+lint: ## 运行 clang-tidy（核心与业务模块）
 	@command -v clang-tidy >/dev/null || { echo 'clang-tidy is required'; exit 1; }
-	@find src/core src/plugin/api -name '*.cc' -print0 | \
+	@find src/core src/modules src/collectors src/processing src/outputs -name '*.cc' -print0 | \
 		xargs -0 clang-tidy --quiet -- -std=c++17 -Isrc
 
 build-ebpf: ## 构建 eBPF skeleton（需要 clang/bpftool/libbpf）
-	$(BAZEL) build //src/plugin/sources:on_cpu_profile --config=ebpf
+	$(BAZEL) build //src/collectors:on_cpu_profile --config=ebpf
 
 test-ebpf: ## 运行 eBPF 相关测试（不 attach 内核）
-	$(BAZEL) test //src/plugin/... --config=ebpf --test_output=errors
+	$(BAZEL) test //src/collectors/... //src/modules/... //src/processing/... //src/outputs/... --config=ebpf --test_output=errors
 
 ebpf-smoke: ## 特权 eBPF 冒烟（sudo，运行真实 attach）
 	sudo scripts/ebpf_smoke.sh

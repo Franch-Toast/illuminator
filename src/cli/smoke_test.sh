@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-binary, example, plugin = [str(Path(p).resolve()) for p in sys.argv[1:]]
+binary, example, plugin, legacy_plugin = [str(Path(p).resolve()) for p in sys.argv[1:]]
 def run(*args, ok=True):
     result = subprocess.run([binary, *args], capture_output=True, text=True, timeout=15)
     assert (result.returncode == 0) == ok, result.stdout + result.stderr
@@ -26,13 +26,20 @@ def verify_recording(output, field):
     assert lines[0]['format'] == 'ilr' and lines[0]['version'] == 1
     assert len(lines) - 1 == int(counts[1]), output
     assert all(field in str(line) for line in lines[1:]), lines
+    # 录制必须携带模块/会话和配置版本，避免内存里有身份、离线文件却无法关联。
+    for line in lines[1:]:
+        assert int(line['data']['metadata']['session_id']) > 0
+        assert line['data']['metadata']['module_id']
+        assert line['data']['source_config_revision'] > 0
+    sequences = [line['data']['sequence'] for line in lines[1:]]
+    assert sequences == list(range(1, len(sequences) + 1)), sequences
 
 with tempfile.TemporaryDirectory(dir=os.environ.get('TEST_TMPDIR')) as directory:
     root = Path(directory)
     output_dir = str(root / 'recordings with spaces ; literal')
     verify_recording(run('demo', '--config', example, '--output-dir', output_dir), 'value')
     assert 'sqlite' in run('storage')
-    assert 'recording' in run('plugins')
+    assert 'system_cpu' in run('modules')
     assert run('version').strip()
     run('run', '--source', 'missing', ok=False)
     run('run', ok=False)
@@ -46,7 +53,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TEST_TMPDIR')) as directory
     blocked = root / 'not-a-directory'
     blocked.write_text('blocked')
     run('demo', '--output-dir', str(blocked), ok=False)
-    # Validate SIGTERM while the timer, collection pool and sink pool are active.
+    # Validate SIGTERM while the timer, process pool and sink pool are active.
     process = subprocess.Popen([binary, 'demo', '--duration', '30', '--output-dir', str(root / 'signal')],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
@@ -70,8 +77,13 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TEST_TMPDIR')) as directory
     shutil.copyfile(plugin, plugin_dir / 'source.so')
     config = root / 'core.yaml'
     config.write_text(f'global:\n  data_dir: {json.dumps(str(root / "so-recordings"))}\n'
-                      f'  plugin_dirs: [{json.dumps(str(plugin_dir))}]\n'
-                      'engine:\n  collect_pool_threads: 1\n  sink_pool_threads: 1\n'
+                      f'  module_dirs: [{json.dumps(str(plugin_dir))}]\n'
+                      'engine:\n  process_pool_threads: 1\n  sink_pool_threads: 1\n'
                       '  channel:\n    size: small\n')
     verify_recording(run('run', '--source', 'test_so_source', '--config', str(config)), 'so_value')
+    legacy_dir = root / 'legacy-plugins'
+    legacy_dir.mkdir()
+    shutil.copyfile(legacy_plugin, legacy_dir / 'legacy.so')
+    config.write_text(f'global:\n  module_dirs: [{json.dumps(str(legacy_dir))}]\n')
+    assert 'API 1/2 plugins are unsupported' in run('modules', '--config', str(config), ok=False)
 PY

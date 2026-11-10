@@ -53,42 +53,52 @@
 namespace illuminator {
 namespace {
 
-constexpr uint64_t kInternalEventFd = 0;          // epoll data 标记：eventfd
-constexpr uint64_t kInternalTimerFd = ~0ull;      // epoll data 标记：timerfd
+thread_local const void* current_loop = nullptr;
+
+constexpr uint64_t kInternalEventFd = 0;      // epoll data 标记：eventfd
+constexpr uint64_t kInternalTimerFd = ~0ull;  // epoll data 标记：timerfd
 
 uint32_t ToEpollEvents(EventBits bits) {
     uint32_t mask = 0;
-    if (HasEvent(bits, EventBits::kReadable)) mask |= EPOLLIN;
-    if (HasEvent(bits, EventBits::kWritable)) mask |= EPOLLOUT;
+    if (HasEvent(bits, EventBits::kReadable))
+        mask |= EPOLLIN;
+    if (HasEvent(bits, EventBits::kWritable))
+        mask |= EPOLLOUT;
     // 对端关闭/错误总是需要通知，避免调用方永远等不到事件。
     mask |= EPOLLRDHUP;
+    if (HasEvent(bits, EventBits::kOneShot))
+        mask |= EPOLLONESHOT;
     return mask;
 }
 
 EventBits FromEpollEvents(uint32_t mask) {
     EventBits bits = EventBits::kNone;
-    if (mask & EPOLLIN) bits |= EventBits::kReadable;
-    if (mask & EPOLLOUT) bits |= EventBits::kWritable;
-    if (mask & EPOLLERR) bits |= EventBits::kError;
-    if (mask & (EPOLLHUP | EPOLLRDHUP)) bits |= EventBits::kHangup;
+    if (mask & EPOLLIN)
+        bits |= EventBits::kReadable;
+    if (mask & EPOLLOUT)
+        bits |= EventBits::kWritable;
+    if (mask & EPOLLERR)
+        bits |= EventBits::kError;
+    if (mask & (EPOLLHUP | EPOLLRDHUP))
+        bits |= EventBits::kHangup;
     return bits;
 }
 
 class EventLoopLinux final : public EventLoop {
-public:
+   public:
     EventLoopLinux() {
         epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
         event_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-        timer_fd_ = timerfd_create(CLOCK_MONOTONIC,
-                                   TFD_NONBLOCK | TFD_CLOEXEC);
+        timer_fd_ = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
         if (epoll_fd_ < 0 || event_fd_ < 0 || timer_fd_ < 0) {
-            IL_ERROR("EventLoop: create fds failed (epoll={}, event={}, timer={})",
-                     epoll_fd_, event_fd_, timer_fd_);
+            IL_ERROR(
+                "EventLoop: create fds failed (epoll={}, event={}, timer={})",
+                epoll_fd_, event_fd_, timer_fd_);
             CloseFds();
             return;
         }
 
-        struct epoll_event ev {};
+        struct epoll_event ev{};
         ev.events = EPOLLIN;
         ev.data.u64 = kInternalEventFd;
         epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, event_fd_, &ev);
@@ -109,10 +119,18 @@ public:
     }
 
     Status Start() override {
+        if (current_loop == this)
+            return Status::Error(StatusCode::kAlreadyExists,
+                                 "EventLoop already on its event thread");
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
         if (epoll_fd_ < 0) {
             return Status::Error(StatusCode::kUnavailable,
                                  "EventLoop fds not initialized");
         }
+        if (thread_.joinable())
+            return Status::Error(
+                StatusCode::kAlreadyExists,
+                "join the previous event thread before restart");
         bool expected = false;
         if (!running_.compare_exchange_strong(expected, true,
                                               std::memory_order_acq_rel)) {
@@ -124,19 +142,29 @@ public:
     }
 
     Status Stop() override {
-        if (!running_.exchange(false, std::memory_order_acq_rel)) {
-            return Status::Ok();
-        }
-        if (std::this_thread::get_id() == loop_thread_id_) {
+        if (current_loop == this) {
+            running_.store(false, std::memory_order_release);
             // 在事件线程上调用 Stop：不能 join 自己。通知循环退出即可，
             // 析构/join 必须由其他线程完成。
             Wakeup();
             return Status::Error(StatusCode::kWouldBlock,
                                  "EventLoop::Stop called from loop thread");
         }
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        running_.store(false, std::memory_order_release);
         Wakeup();
-        if (thread_.joinable()) thread_.join();
-        loop_thread_id_ = std::thread::id{};
+        if (thread_.joinable())
+            thread_.join();
+
+        TimerHeap dropped_timers;
+        {
+            std::lock_guard<std::mutex> lock(timers_mutex_);
+            timers_.swap(dropped_timers);
+            cancelled_timers_.clear();
+            active_timers_.clear();
+            RearmTimerLocked();
+        }
+
         // 丢弃未执行的投递，保证 Stop 返回后不再回调。
         std::deque<Callback> dropped;
         {
@@ -162,12 +190,13 @@ public:
         {
             std::lock_guard<std::mutex> lock(watches_mutex_);
             state->handle = next_watch_id_++;
-            if (next_watch_id_ == 0) next_watch_id_ = 1;
+            if (next_watch_id_ == 0)
+                next_watch_id_ = 1;
             state->fd = fd;
             state->events = events;
             state->callback = std::move(callback);
 
-            struct epoll_event ev {};
+            struct epoll_event ev{};
             ev.events = ToEpollEvents(events);
             ev.data.u64 = state->handle;
             if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
@@ -202,8 +231,7 @@ public:
             std::lock_guard<std::mutex> lock(state->mutex);
             state->active = false;
             in_callback = state->in_callback;
-            if (in_callback &&
-                std::this_thread::get_id() == loop_thread_id_) {
+            if (in_callback && current_loop == this) {
                 return Status::Error(StatusCode::kWouldBlock,
                                      "EventLoop::Unwatch called from its own "
                                      "callback");
@@ -216,27 +244,46 @@ public:
         return Status::Ok();
     }
 
+    Status Rearm(Handle handle) override {
+        std::lock_guard<std::mutex> lock(watches_mutex_);
+        auto it = watches_.find(handle);
+        if (it == watches_.end())
+            return Status::Error(StatusCode::kNotFound,
+                                 "watch no longer active");
+        struct epoll_event ev{};
+        ev.events = ToEpollEvents(it->second->events);
+        ev.data.u64 = handle;
+        if (epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, it->second->fd, &ev) != 0)
+            return Status::Error(StatusCode::kInternal, "epoll rearm failed");
+        return Status::Ok();
+    }
+
     StatusOr<Handle> AddTimer(std::chrono::nanoseconds delay,
                               Callback callback) override {
-        return AddTimerEntry(delay, std::chrono::nanoseconds(0),
-                             false, std::move(callback));
+        return AddTimerEntry(delay, std::chrono::nanoseconds(0), false,
+                             std::move(callback));
     }
 
     StatusOr<Handle> AddRepeating(std::chrono::nanoseconds interval,
                                   Callback callback) override {
         if (interval.count() <= 0) {
-            return Status::Error(StatusCode::kInvalidArgument,
-                                 "EventLoop::AddRepeating needs positive interval");
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "EventLoop::AddRepeating needs positive interval");
         }
         return AddTimerEntry(interval, interval, true, std::move(callback));
     }
 
     Status CancelTimer(Handle handle) override {
+        std::lock_guard<std::recursive_mutex> callback_lock(
+            timer_callback_mutex_);
         std::lock_guard<std::mutex> lock(timers_mutex_);
         if (handle == 0) {
             return Status::Error(StatusCode::kInvalidArgument,
                                  "EventLoop::CancelTimer invalid handle");
         }
+        if (!active_timers_.count(handle))
+            return Status::Ok();
         cancelled_timers_.insert(handle);
         RearmTimerLocked();
         return Status::Ok();
@@ -253,13 +300,16 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(post_mutex_);
+            if (!running_.load(std::memory_order_acquire))
+                return Status::Error(StatusCode::kUnavailable,
+                                     "EventLoop not running");
             posted_.push_back(std::move(callback));
         }
         Wakeup();
         return Status::Ok();
     }
 
-private:
+   private:
     struct WatchState {
         Handle handle = 0;
         int fd = -1;
@@ -282,7 +332,9 @@ private:
 
     struct TimerCompare {
         bool operator()(const TimerEntry& a, const TimerEntry& b) const {
-            return a.next_fire > b.next_fire;  // 最小堆
+            return a.next_fire == b.next_fire
+                       ? a.id > b.id
+                       : a.next_fire > b.next_fire;  // 最小堆
         }
     };
 
@@ -303,27 +355,31 @@ private:
         std::lock_guard<std::mutex> lock(timers_mutex_);
         TimerEntry entry;
         entry.id = next_timer_id_++;
-        if (next_timer_id_ == 0) next_timer_id_ = 1;
+        if (next_timer_id_ == 0)
+            next_timer_id_ = 1;
         const Handle assigned_id = entry.id;
         entry.next_fire = std::chrono::steady_clock::now() + delay;
         entry.interval = interval;
         entry.repeating = repeating;
         entry.callback = std::move(callback);
         timers_.push(std::move(entry));
+        active_timers_.insert(assigned_id);
         RearmTimerLocked();
         return StatusOr<Handle>(assigned_id);
     }
 
     void Run() {
         SetThreadName("event-loop");
-        loop_thread_id_ = std::this_thread::get_id();
+        current_loop = this;
         struct epoll_event events[32];
 
         while (running_.load(std::memory_order_acquire)) {
             int nfds = epoll_wait(epoll_fd_, events, 32, -1);
             if (nfds < 0) {
-                if (errno == EINTR) continue;
-                IL_ERROR("EventLoop: epoll_wait failed: {}", std::strerror(errno));
+                if (errno == EINTR)
+                    continue;
+                IL_ERROR("EventLoop: epoll_wait failed: {}",
+                         std::strerror(errno));
                 break;
             }
 
@@ -339,7 +395,8 @@ private:
                 }
             }
 
-            if (!running_.load(std::memory_order_acquire)) break;
+            if (!running_.load(std::memory_order_acquire))
+                break;
 
             // 处理本轮新增/到期的定时器；Post 的 eventfd 会在下一轮唤醒。
             ProcessTimers();
@@ -360,14 +417,16 @@ private:
         {
             std::lock_guard<std::mutex> lock(watches_mutex_);
             auto it = watches_.find(handle);
-            if (it == watches_.end()) return;  // 已 Unwatch，忽略陈旧事件
+            if (it == watches_.end())
+                return;  // 已 Unwatch，忽略陈旧事件
             state = it->second;
         }
 
         EventCallback callback;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
-            if (!state->active) return;
+            if (!state->active)
+                return;
             state->in_callback = true;
             callback = state->callback;
         }
@@ -398,14 +457,22 @@ private:
         }
 
         for (auto& entry : fired) {
-            if (!running_.load(std::memory_order_acquire)) break;
+            std::lock_guard<std::recursive_mutex> callback_lock(
+                timer_callback_mutex_);
+            if (!running_.load(std::memory_order_acquire))
+                break;
 
             bool cancelled = false;
             {
                 std::lock_guard<std::mutex> lock(timers_mutex_);
                 cancelled = cancelled_timers_.count(entry.id) != 0;
             }
-            if (cancelled) continue;
+            if (cancelled) {
+                std::lock_guard<std::mutex> lock(timers_mutex_);
+                cancelled_timers_.erase(entry.id);
+                active_timers_.erase(entry.id);
+                continue;
+            }
 
             try {
                 entry.callback();
@@ -414,17 +481,18 @@ private:
                 IL_ERROR("EventLoop: timer callback threw");
             }
 
-            if (!entry.repeating ||
-                !running_.load(std::memory_order_acquire)) {
+            if (!entry.repeating || !running_.load(std::memory_order_acquire)) {
                 // 一次性定时器已完成，清掉可能残留的取消标记。
                 std::lock_guard<std::mutex> lock(timers_mutex_);
                 cancelled_timers_.erase(entry.id);
+                active_timers_.erase(entry.id);
                 continue;
             }
 
             std::lock_guard<std::mutex> lock(timers_mutex_);
             if (cancelled_timers_.count(entry.id) != 0) {
                 cancelled_timers_.erase(entry.id);
+                active_timers_.erase(entry.id);
                 continue;
             }
             entry.next_fire += entry.interval;
@@ -441,7 +509,8 @@ private:
     }
 
     void PurgeCancelledLocked() {
-        if (cancelled_timers_.empty()) return;
+        if (cancelled_timers_.empty())
+            return;
         std::vector<TimerEntry> kept;
         while (!timers_.empty()) {
             TimerEntry entry = timers_.top();
@@ -453,14 +522,16 @@ private:
                 // 正在执行的回调对应条目已被弹出，其取消标记必须保留到
                 // 回调结束后判断是否重新入堆，否则取消会失效。
                 cancelled_timers_.erase(entry.id);
+                active_timers_.erase(entry.id);
             }
         }
-        for (auto& entry : kept) timers_.push(std::move(entry));
+        for (auto& entry : kept)
+            timers_.push(std::move(entry));
     }
 
     void RearmTimerLocked() {
         PurgeCancelledLocked();
-        struct itimerspec its {};
+        struct itimerspec its{};
         if (!timers_.empty()) {
             auto now = std::chrono::steady_clock::now();
             auto remaining = timers_.top().next_fire - now;
@@ -498,7 +569,8 @@ private:
             callbacks.swap(posted_);
         }
         for (auto& cb : callbacks) {
-            if (!cb) continue;
+            if (!cb)
+                continue;
             try {
                 cb();
             } catch (...) {
@@ -508,7 +580,8 @@ private:
     }
 
     void Wakeup() {
-        if (event_fd_ < 0) return;
+        if (event_fd_ < 0)
+            return;
         uint64_t value = 1;
         ssize_t ignored = write(event_fd_, &value, sizeof(value));
         (void)ignored;
@@ -534,16 +607,18 @@ private:
     int timer_fd_ = -1;
 
     std::atomic<bool> running_{false};
+    std::mutex lifecycle_mutex_;
     std::thread thread_;
-    std::thread::id loop_thread_id_{};
 
     std::mutex watches_mutex_;
     std::unordered_map<Handle, std::shared_ptr<WatchState>> watches_;
     Handle next_watch_id_ = 1;
 
+    std::recursive_mutex timer_callback_mutex_;
     std::mutex timers_mutex_;
     TimerHeap timers_;
     std::unordered_set<Handle> cancelled_timers_;
+    std::unordered_set<Handle> active_timers_;
     Handle next_timer_id_ = 1;
 
     std::mutex post_mutex_;

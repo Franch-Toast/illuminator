@@ -50,7 +50,7 @@ jobs:
           bazel test //src/... --test_output=errors
 
       - name: Build eBPF skeleton (no attach)
-        run: bazel build //src/plugin/sources:on_cpu_profile --config=ebpf
+        run: bazel build //src/collectors:on_cpu_profile --config=ebpf
 
   # ===========================================================
   # Docker 镜像构建 & 推送

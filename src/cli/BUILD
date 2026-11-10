@@ -9,9 +9,9 @@ cc_binary(
         "//src/core:engine",
         "//src/core:version",
         "//src/core:yaml_config",
-        "//src/plugin:builtin",
-        "//src/plugin:infra",
-        "//src/plugin/sinks:recording_sink",
+        "//src/modules:builtin",
+        "//src/modules:infra",
+        "//src/outputs:recording_sink",
         "//src/storage:sqlite_backend",
     ],
 )
@@ -22,11 +22,13 @@ sh_test(
     args = [
         "$(location :illuminator)",
         "$(location //:illuminator.yaml.example)",
-        "$(location //src/plugin/test:test_source_plugin.so)",
+        "$(location //src/modules/test:test_module.so)",
+        "$(location //src/modules/test:test_api1_plugin.so)",
     ],
     data = [
         ":illuminator",
         "//:illuminator.yaml.example",
-        "//src/plugin/test:test_source_plugin.so",
+        "//src/modules/test:test_module.so",
+        "//src/modules/test:test_api1_plugin.so",
     ],
 )

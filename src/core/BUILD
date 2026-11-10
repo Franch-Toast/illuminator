@@ -120,31 +120,37 @@ cc_library(
 )
 
 cc_library(
+    name = "workflow",
+    hdrs = ["engine/workflow.h", "engine/output.h"],
+    include_prefix = "core",
+    strip_include_prefix = "",
+    visibility = ["//visibility:public"],
+    deps = [":common", ":data"],
+)
+
+cc_library(
     name = "engine",
     srcs = [
         "engine/pipeline.cc",
-        "engine/plugin_pool.cc",
     ],
     hdrs = [
         "engine/async_channel.h",
         "engine/infrastructure_manager.h",
         "engine/pid_manager.h",
         "engine/pipeline.h",
-        "engine/plugin_pool.h",
         "engine/self_observability.h",
-        "engine/timer_wheel.h",
     ],
     include_prefix = "core",
     strip_include_prefix = "",
     visibility = ["//visibility:public"],
     deps = [
+        ":workflow",
         ":common",
         ":data",
         ":event_loop",
         ":memory",
         ":platform_event_loop",
         ":threading",
-        "//src/plugin:api",
     ],
 )
 

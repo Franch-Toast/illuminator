@@ -45,6 +45,5 @@ cc_library(
     deps = [
         ":common_bpf_types",
         "//src/core:common",
-        "//src/plugin:api",
     ],
 )

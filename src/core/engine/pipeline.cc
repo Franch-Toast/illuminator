@@ -1,645 +1,1061 @@
 // ============================================================================
-// Pipeline 实现 — 插件串行调度编排
+// Pipeline 调度实现：主 lane 绑定唯一业务工作流，输出 lane 各绑定一个 Output。
+// 所有 lane 共享有界 FIFO/线程池准入逻辑；不再维护通用业务节点图。
+// 状态由 shared_ptr 延长至 worker 返回；生命周期方法必须从管理线程调用，
+// 不得从所属回调中同步 Stop/Pause 自己（会等待当前回调结束）。
 // ============================================================================
-
 #include "core/engine/pipeline.h"
-
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
 #include <utility>
 
 namespace illuminator {
 namespace {
-
-// 未显式注入线程池时的进程级共享回退池。
-// 它不是“每 Pipeline 一条线程”，而是所有未配置池的 Pipeline 共用，
-// 仅用于测试/简单工具；生产路径由 InfrastructureManager 注入。
-std::shared_ptr<ThreadPool> GetFallbackPool() {
-    static std::shared_ptr<ThreadPool> pool =
-        std::make_shared<ThreadPool>(2, "pipeline-fallback");
-    return pool;
+constexpr size_t kByteLimit = 4 * 1024 * 1024;
+constexpr size_t kControlLimit = 256;
+Status Error(StatusCode code, const std::string& text) {
+    return Status::Error(code, text);
 }
-
+std::shared_ptr<ThreadPool> Fallback(bool sink) {
+    static auto process = std::make_shared<ThreadPool>(2, "pipeline");
+    static auto output = std::make_shared<ThreadPool>(2, "output");
+    return sink ? output : process;
+}
+Status Call(const std::function<Status()>& fn) {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        return Error(StatusCode::kInternal, e.what());
+    } catch (...) {
+        return Error(StatusCode::kInternal,
+                     "workflow threw an unknown exception");
+    }
+}
+// 仅在实现内复用资源生命周期；业务工作流和输出拥有不同的公开协议。
+struct Endpoint {
+    std::shared_ptr<Workflow> workflow;
+    std::shared_ptr<Output> output;
+    Status Start() {
+        return output ? output->Start() : Invoke(workflow->start);
+    }
+    Status Pause() {
+        return output ? output->Pause() : Invoke(workflow->pause);
+    }
+    Status Resume() {
+        return output ? output->Resume() : Invoke(workflow->resume);
+    }
+    Status Stop() { return output ? output->Stop() : Invoke(workflow->stop); }
+    Status CheckSupport() {
+        return output ? output->CheckSupport()
+                      : Invoke(workflow->check_support);
+    }
+    Status Reconfigure(const ConfigValue& c) {
+        if (!workflow || !workflow->reconfigure)
+            return Error(StatusCode::kRequiresRestart,
+                         "configuration requires module rebuild");
+        return workflow->reconfigure(c);
+    }
+    std::vector<WorkflowTrigger> Triggers() const {
+        return workflow && workflow->triggers ? workflow->triggers()
+                                              : std::vector<WorkflowTrigger>{};
+    }
+    static Status Invoke(const std::function<Status()>& f) {
+        return f ? f() : Status::Ok();
+    }
+};
+struct Description {
+    std::vector<DataBatch::Type> input_types, output_types;
+};
+bool Accepts(const Description& d, DataBatch::Type type) {
+    return d.input_types.empty() ||
+           std::find(d.input_types.begin(), d.input_types.end(), type) !=
+               d.input_types.end();
+}
+std::atomic<uint64_t> next_session{1};
+uint64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
 }  // namespace
 
-Pipeline::Pipeline(const std::string& name, size_t channel_capacity,
-                   DropPolicy drop_policy, double bp_high, double bp_low)
-    : name_(name),
-      channel_capacity_(channel_capacity),
-      drop_policy_(drop_policy),
-      bp_high_(bp_high),
-      bp_low_(bp_low) {}
-
-Pipeline::~Pipeline() { Stop(); }
-
-std::shared_ptr<PluginRuntime> Pipeline::MakeRuntime(
-    std::shared_ptr<Plugin> plugin, PluginPoolKind kind, bool source,
-    bool aggregator) {
-    auto runtime = std::make_shared<PluginRuntime>(
-        std::move(plugin), kind, channel_capacity_, 4 * 1024 * 1024);
-    runtime->is_source = source;
-    runtime->is_aggregator = aggregator;
-    return runtime;
-}
-
-void Pipeline::SetSource(std::unique_ptr<SourcePlugin> source) {
-    if (!source) return;
-    SetSourceShared(std::shared_ptr<SourcePlugin>(source.release()));
-}
-
-void Pipeline::SetSourceShared(std::shared_ptr<SourcePlugin> source) {
-    if (!source) return;
-    std::shared_ptr<Plugin> plugin = std::move(source);
-    source_rt_ = MakeRuntime(plugin, PluginPoolKind::kCollect,
-                             /*source=*/true, /*aggregator=*/false);
-    source_rt_->emit = [this](DataBatchPtr batch) {
-        return DeliverToFirstStage(std::move(batch));
+struct Pipeline::State : std::enable_shared_from_this<Pipeline::State> {
+    struct Binding {
+        std::string id;
+        std::shared_ptr<Endpoint> resource;
+        Description description;
+        bool started = false;
+        uint32_t revision = 1;
+        uint32_t instance_version = 1;
     };
-    std::unique_lock<std::shared_mutex> lock(topology_mutex_);
-    all_runtimes_.push_back(source_rt_);
-}
-
-SourcePlugin* Pipeline::GetSource() {
-    return source_rt_ ? dynamic_cast<SourcePlugin*>(source_rt_->plugin.get())
-                      : nullptr;
-}
-
-void Pipeline::AddProcessor(std::unique_ptr<ProcessorPlugin> proc) {
-    if (!proc) return;
-    AddProcessorShared(std::shared_ptr<ProcessorPlugin>(proc.release()));
-}
-
-void Pipeline::AddProcessorShared(std::shared_ptr<ProcessorPlugin> proc) {
-    if (!proc) return;
-    std::shared_ptr<Plugin> plugin = std::move(proc);
-    auto runtime =
-        MakeRuntime(plugin, PluginPoolKind::kProcess, false, false);
-    const size_t index = processors_.size();
-    // 输出到下一个 Processor；最后一个输出到 Aggregator 或 Sink。
-    runtime->emit = [this, index](DataBatchPtr batch) {
-        return DeliverFromProcessor(index, std::move(batch));
+    // 一个事件及其业务进度。current 最多保存一个未完成事件，后来的事件
+    // 留在 queue 中；输出 lane 仅保存 published，不提供可变 batch。
+    struct Work {
+        Work() = default;
+        Work(WorkflowEvent input) : event(std::move(input)) {}
+        WorkflowEvent event;
+        WorkflowProgress progress;
+        ConstDataBatchPtr published;
+        size_t cost() const {
+            return (published ? published->RetainedBytes() : 0) +
+                   (event.Data() ? event.Data()->RetainedBytes() : 0) +
+                   (progress.batch && progress.batch != event.batch
+                        ? progress.batch->RetainedBytes()
+                        : 0);
+        }
+        bool control() const {
+            return event.kind == WorkflowEventKind::kFlush ||
+                   event.kind == WorkflowEventKind::kEndInput;
+        }
     };
-    processors_.push_back(runtime);
-    std::unique_lock<std::shared_mutex> lock(topology_mutex_);
-    all_runtimes_.push_back(runtime);
-}
-
-void Pipeline::SetAggregator(std::unique_ptr<AggregatorPlugin> agg) {
-    if (!agg) return;
-    SetAggregatorShared(std::shared_ptr<AggregatorPlugin>(agg.release()));
-}
-
-void Pipeline::SetAggregatorShared(std::shared_ptr<AggregatorPlugin> agg) {
-    if (!agg) return;
-    std::shared_ptr<Plugin> plugin = std::move(agg);
-    aggregator_rt_ = MakeRuntime(plugin, PluginPoolKind::kProcess, false, true);
-    aggregator_rt_->emit = [this](DataBatchPtr batch) {
-        return DeliverToSinks(std::move(batch));
+    // 一个顺序执行域。scheduled/waiting 互斥，空闲 lane 不占工作线程。
+    struct Lane {
+        std::deque<Work> queue, current;
+        size_t bytes = 0, data_items = 0, control_items = 0;
+        bool scheduled = false, waiting = false, closed = false;
+        bool pressure = false;
+        ThreadPool::WaiterId waiter = 0;
+        std::shared_ptr<ThreadPool> pool;
+        // 主 lane 只绑定一个完整工作流；输出 lane 只绑定一个输出资源。
+        Binding binding;
+        bool bound = false;
     };
-    std::unique_lock<std::shared_mutex> lock(topology_mutex_);
-    all_runtimes_.push_back(aggregator_rt_);
-}
+    struct Registration {
+        EventLoop::Handle handle;
+        bool timer;
+    };
+    std::string name;
+    size_t capacity;
+    DropPolicy policy;
+    double high, low;
+    // mutex 只保护队列/调度和快照；调用业务回调前释放，避免慢调用阻塞查询。
+    mutable std::mutex mutex;
+    // 生命周期串行锁可以跨排空等待，但 worker 不获取它，防止相互等待。
+    std::mutex lifecycle_mutex;
+    std::condition_variable cv;
+    std::shared_ptr<Lane> main = std::make_shared<Lane>();
+    std::vector<std::shared_ptr<Lane>> sinks;
+    EventLoop* loop = nullptr;
+    std::vector<Registration> registrations;
+    std::set<uint64_t> pending_readable;
+    std::map<uint64_t, EventLoop::Handle> readable_handles;
+    std::map<uint64_t, Work> deferred_readable;
+    PipelineSnapshot stats;
+    std::atomic<bool> accepting{false}, started{false}, failed{false},
+        stopping{false}, paused{false};
+    bool end_sent = false;
+    // 触发器撤销后旧回调可能已被事件线程取出，generation 阻止其再次入队。
+    uint64_t generation = 0;
+    uint64_t next_sequence = 1;
+    TurnBudget budget;
+    // 停止后仅保存弱引用；运行期 lane 强持有执行器，确保超时不会悬空。
+    std::weak_ptr<ThreadPool> configured_process, configured_sink;
 
-void Pipeline::AddSink(std::unique_ptr<SinkPlugin> sink) {
-    if (!sink) return;
-    AddSinkShared(std::shared_ptr<SinkPlugin>(sink.release()));
-}
+    void UpdatePressureLocked(const std::shared_ptr<Lane>& lane) {
+        const double ratio =
+            std::max(static_cast<double>(lane->data_items) / capacity,
+                     static_cast<double>(lane->bytes) / kByteLimit);
+        if (ratio >= high)
+            lane->pressure = true;
+        else if (ratio <= low)
+            lane->pressure = false;
+    }
 
-void Pipeline::AddSinkShared(std::shared_ptr<SinkPlugin> sink) {
-    if (!sink) return;
-    std::shared_ptr<Plugin> plugin = std::move(sink);
-    auto runtime = MakeRuntime(plugin, PluginPoolKind::kSink, false, false);
-    runtime->emit = nullptr;
-    std::unique_lock<std::shared_mutex> lock(topology_mutex_);
-    sinks_.push_back(runtime);
-    all_runtimes_.push_back(runtime);
-}
-
-std::shared_ptr<PluginRuntime> Pipeline::FindRuntime(
-    const std::string& name) const {
-    std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-    for (const auto& runtime : all_runtimes_) {
-        if (runtime && runtime->plugin && runtime->plugin->Name() == name) {
-            return runtime;
+    bool IdleLocked() const {
+        auto idle = [](const auto& lane) {
+            return !lane->scheduled && !lane->waiting && lane->queue.empty() &&
+                   lane->current.empty();
+        };
+        if (!idle(main))
+            return false;
+        for (auto& sink : sinks)
+            if (!idle(sink))
+                return false;
+        return true;
+    }
+    void FailLocked(const std::string& node, const Status& status) {
+        failed = true;
+        accepting = false;
+        ++stats.errors;
+        stats.lifecycle = "failed";
+        stats.last_error = node + ": " + status.ToString();
+        // 主流程失败后不重放已执行业务；其他已接纳输出仍尽力排空。
+        main->queue.clear();
+        main->current.clear();
+        main->bytes = 0;
+        main->data_items = main->control_items = 0;
+        main->pressure = false;
+        pending_readable.clear();
+        deferred_readable.clear();
+        cv.notify_all();
+    }
+    // 调用方必须持 mutex。池容量判断和 waiter 注册在一个原子操作内完成，
+    // 避免“发现满 → 容量释放 → 才注册通知”导致永久丢失唤醒。
+    void ScheduleLocked(const std::shared_ptr<Lane>& lane) {
+        if (lane->scheduled || lane->waiting ||
+            (lane->queue.empty() && lane->current.empty()))
+            return;
+        auto self = shared_from_this();
+        lane->scheduled = true;
+        auto result = lane->pool->TrySubmitOrWait(
+            [self, lane] { self->Run(lane); }, {1, 0}, {},
+            [self, lane] {
+                std::lock_guard<std::mutex> lock(self->mutex);
+                lane->waiting = false;
+                lane->waiter = 0;
+                self->ScheduleLocked(lane);
+                self->cv.notify_all();
+            },
+            &lane->waiter);
+        if (result == ThreadPool::SubmitResult::kFull) {
+            lane->scheduled = false;
+            lane->waiting = true;
+        } else if (result != ThreadPool::SubmitResult::kAccepted) {
+            lane->scheduled = false;
+            lane->queue.clear();
+            lane->current.clear();
+            lane->bytes = 0;
+            lane->data_items = lane->control_items = 0;
+            lane->pressure = false;
+            FailLocked("executor",
+                       Error(StatusCode::kUnavailable, "thread pool closed"));
         }
     }
-    return nullptr;
-}
-
-Status Pipeline::PausePlugin(const std::string& name) {
-    auto runtime = FindRuntime(name);
-    if (!runtime) {
-        return Status::Error(StatusCode::kNotFound,
-                             "pipeline has no plugin named " + name);
+    // 按项数和字节数双重准入；数据丢弃不移除控制标记。内部停止有保留通道。
+    Status PushLocked(const std::shared_ptr<Lane>& lane, Work work,
+                      bool internal = false) {
+        if (lane->closed)
+            return Error(StatusCode::kUnavailable, "connection closed");
+        const size_t cost = work.cost();
+        const bool control = work.control();
+        if (control) {
+            if (lane->control_items >= kControlLimit && !internal)
+                return Error(StatusCode::kResourceExhausted,
+                             "control backlog full");
+        } else {
+            auto full = [&] {
+                return lane->data_items >= capacity ||
+                       cost > kByteLimit - lane->bytes;
+            };
+            if (cost > kByteLimit) {
+                DropLocked(lane, work);
+                return Error(StatusCode::kResourceExhausted,
+                             "batch exceeds byte budget");
+            }
+            while (full() && policy == DropPolicy::kDropOldest) {
+                auto it =
+                    std::find_if(lane->queue.begin(), lane->queue.end(),
+                                 [](const Work& w) { return !w.control(); });
+                if (it == lane->queue.end())
+                    break;
+                lane->bytes -= it->cost();
+                --lane->data_items;
+                DropLocked(lane, *it);
+                lane->queue.erase(it);
+            }
+            if (full()) {
+                DropLocked(lane, work);
+                return Error(StatusCode::kResourceExhausted, "connection full");
+            }
+        }
+        lane->bytes += cost;
+        if (control)
+            ++lane->control_items;
+        else
+            ++lane->data_items;
+        lane->queue.push_back(std::move(work));
+        UpdatePressureLocked(lane);
+        ScheduleLocked(lane);
+        return Status::Ok();
     }
-    runtime->paused.store(true, std::memory_order_release);
-    if (auto* pool = PoolFor(*runtime)) {
-        // 管理操作允许等待整个池空闲：它只发生在配置变更/暂停路径。
-        if (!pool->WaitIdle(std::chrono::milliseconds(5000))) {
-            return Status::Error(StatusCode::kUnavailable,
-                                 "timed out waiting for plugin turn: " + name);
+    void DropLocked(const std::shared_ptr<Lane>& lane, const Work& work) {
+        if (lane != main) {
+            ++stats.output_dropped;
+            return;
+        }
+        ++stats.dropped;
+        if (work.event.kind == WorkflowEventKind::kTimer)
+            ++stats.missed_triggers;
+        if (work.event.kind == WorkflowEventKind::kReadable) {
+            const auto key = work.event.trigger_id;
+            pending_readable.erase(key);
+            auto handle = readable_handles.find(key);
+            if (accepting && handle != readable_handles.end())
+                loop->Rearm(handle->second);
         }
     }
-    return runtime->plugin->Pause();
-}
-
-Status Pipeline::ResumePlugin(const std::string& name) {
-    auto runtime = FindRuntime(name);
-    if (!runtime) {
-        return Status::Error(StatusCode::kNotFound,
-                             "pipeline has no plugin named " + name);
+    // 发布给每个输出独立 FIFO；这里只读共享批次，不等待文件写入完成。
+    void PublishLocked(const WorkflowEvent& event) {
+        for (auto& sink : sinks) {
+            Work output;
+            output.event = event.kind == WorkflowEventKind::kData
+                               ? WorkflowEvent::Signal(WorkflowEventKind::kData)
+                               : event;
+            output.published = event.Data();
+            auto status = PushLocked(sink, std::move(output));
+            if (!status.ok() && event.kind != WorkflowEventKind::kData)
+                FailLocked(sink->binding.id, status);
+        }
+        if (event.kind == WorkflowEventKind::kData && event.Data()) {
+            ++stats.batches;
+            stats.records += event.Data()->Size();
+        }
     }
-    Status status = runtime->plugin->Resume();
-    runtime->paused.store(false, std::memory_order_release);
-    // Source 恢复后立即补一次采集，避免等待下一个定时器周期。
-    if (status.ok() && runtime->is_source) {
-        if (auto* pool = PoolFor(*runtime)) pool->Schedule(runtime);
+    // 一个 turn 可以处理多个事件或多个业务续跑段；不逐组件提交线程池。
+    // 只有回调返回后才检查时间预算，无法抢占正在阻塞的系统调用。
+    void Run(const std::shared_ptr<Lane>& lane) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + budget.max_time;
+        size_t count = 0, bytes = 0;
+        for (;;) {
+            Work work;
+            Binding endpoint;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (lane->current.empty() && !lane->queue.empty()) {
+                    work = std::move(lane->queue.front());
+                    lane->queue.pop_front();
+                    lane->bytes -= work.cost();
+                    if (work.control())
+                        --lane->control_items;
+                    else
+                        --lane->data_items;
+                    UpdatePressureLocked(lane);
+                    stats.last_queue_delay_us =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() -
+                            work.event.timestamp)
+                            .count();
+                    lane->current.push_back(std::move(work));
+                }
+                if (lane->current.empty())
+                    break;
+                work = std::move(lane->current.front());
+                lane->current.pop_front();
+                endpoint = lane->binding;
+                if (lane == main)
+                    stats.current_phase = work.progress.phase.empty()
+                                              ? endpoint.id
+                                              : work.progress.phase;
+            }
+            bytes += work.cost();
+            ++count;
+            WorkflowOutput output;
+            work.progress.yielded = false;
+            auto status = Call([&]() -> Status {
+                if (lane != main) {
+                    if (work.event.kind == WorkflowEventKind::kData) {
+                        if (work.published && !Accepts(endpoint.description,
+                                                       work.published->type()))
+                            return Error(StatusCode::kInvalidArgument,
+                                         "incompatible output data type");
+                        return endpoint.resource->output->Write(work.published);
+                    }
+                    return endpoint.resource->output->Flush();
+                }
+                return endpoint.resource->workflow->run(work.event,
+                                                        work.progress, output);
+            });
+            if (status.ok())
+                status = output.status();
+            auto emitted = output.Take();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!status.ok()) {
+                    FailLocked(endpoint.id, status);
+                    if (lane != main) {
+                        lane->queue.clear();
+                        lane->current.clear();
+                        lane->bytes = 0;
+                        lane->data_items = lane->control_items = 0;
+                        lane->pressure = false;
+                        lane->closed = true;
+                    }
+                    break;
+                }
+                if (lane == main) {
+                    if (failed && !work.control())
+                        break;
+                    for (auto& batch : emitted) {
+                        const auto& types = endpoint.description.output_types;
+                        if (!types.empty() &&
+                            std::find(types.begin(), types.end(),
+                                      batch->type()) == types.end()) {
+                            FailLocked(
+                                endpoint.id,
+                                Error(StatusCode::kInvalidArgument,
+                                      "incompatible workflow output type"));
+                            break;
+                        }
+                        if (batch->source_plugin_id().empty()) {
+                            batch->SetSourceInfo(endpoint.id,
+                                                 endpoint.instance_version,
+                                                 endpoint.revision);
+                            if ((batch->sequence() == 0 &&
+                                 work.event.kind != WorkflowEventKind::kData) ||
+                                work.event.kind == WorkflowEventKind::kTimer ||
+                                work.event.kind == WorkflowEventKind::kReadable)
+                                batch->SetSequence(next_sequence++);
+                        }
+                        batch->SetProducerInfo(endpoint.id, endpoint.revision);
+                        batch->SetMeta("module_id", endpoint.id);
+                        batch->SetMeta("session_id",
+                                       std::to_string(stats.session_id));
+                        batch->SetPipelineVersion(1);
+                        PublishLocked(WorkflowEvent::Data(std::move(batch)));
+                    }
+                    if (failed && !work.control())
+                        break;
+                    if (work.progress.yielded) {
+                        if (work.cost() > kByteLimit) {
+                            FailLocked(endpoint.id,
+                                       Error(StatusCode::kResourceExhausted,
+                                             "workflow continuation exceeds "
+                                             "byte budget"));
+                            break;
+                        }
+                        // 同一事件的进度始终优先于队列头；让出线程不会重放已完成阶段。
+                        lane->current.push_front(std::move(work));
+                    } else {
+                        if (work.control())
+                            PublishLocked(work.event);
+                        if (work.event.kind == WorkflowEventKind::kTimer ||
+                            work.event.kind == WorkflowEventKind::kReadable)
+                            stats.last_collection_ns = NowNs();
+                        if (work.event.kind == WorkflowEventKind::kReadable) {
+                            const auto key = work.event.trigger_id;
+                            pending_readable.erase(key);
+                            auto handle = readable_handles.find(key);
+                            if (accepting && handle != readable_handles.end())
+                                loop->Rearm(handle->second);
+                        }
+                    }
+                }
+            }
+            if (count >= budget.max_actions || bytes >= budget.max_bytes ||
+                std::chrono::steady_clock::now() >= deadline)
+                break;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        ++stats.turns;
+        lane->scheduled = false;
+        if (lane == main && !failed) {
+            while (!deferred_readable.empty() && main->data_items < capacity) {
+                auto it = deferred_readable.begin();
+                auto work = std::move(it->second);
+                deferred_readable.erase(it);
+                PushLocked(main, std::move(work));
+            }
+        }
+        if (lane == main)
+            stats.current_phase.clear();
+        ScheduleLocked(lane);
+        cv.notify_all();
+    }
+    // fd one-shot 在工作流完成后才重新启用；FIFO 满时保留一个就绪标记。
+    Status Post(WorkflowEvent event, uint64_t version) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!accepting || generation != version)
+            return Error(StatusCode::kUnavailable,
+                         "pipeline not accepting input");
+        const auto key = event.trigger_id;
+        if (event.kind == WorkflowEventKind::kReadable &&
+            !pending_readable.insert(key).second)
+            return Status::Ok();
+        if (event.kind == WorkflowEventKind::kReadable &&
+            main->data_items >= capacity && readable_handles.count(key)) {
+            deferred_readable[key] = Work{std::move(event)};
+            return Status::Ok();
+        }
+        return PushLocked(main, Work{std::move(event)});
+    }
+    bool WaitMain(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_until(lock, deadline, [&] {
+            return !main->scheduled && !main->waiting && main->queue.empty() &&
+                   main->current.empty();
+        });
+    }
+    bool Wait(std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_until(lock, deadline, [&] { return IdleLocked(); });
+    }
+    // 撤销定时器/fd 后清理合并标记；必须先停止准入并推进 generation。
+    Status Unregister() {
+        Status result;
+        for (const auto& r : registrations) {
+            auto status =
+                r.timer ? loop->CancelTimer(r.handle) : loop->Unwatch(r.handle);
+            if (!status.ok() && status.code() != StatusCode::kNotFound)
+                result = status;
+        }
+        registrations.clear();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            readable_handles.clear();
+            pending_readable.clear();
+            deferred_readable.clear();
+        }
+        return result;
+    }
+    Status Register() {
+        if (!loop)
+            return Status::Ok();
+        const auto version = generation;
+        std::weak_ptr<State> weak = shared_from_this();
+        // 同一模块等截止期时先注册采集，再注册窗口刷新；实际顺序以入队为准。
+        for (bool flush : {false, true}) {
+            for (auto trigger : main->binding.resource->Triggers()) {
+                if ((trigger.event == WorkflowEventKind::kFlush) != flush)
+                    continue;
+                auto callback = [weak, trigger, version] {
+                    if (auto self = weak.lock()) {
+                        auto st = self->Post(
+                            WorkflowEvent::Signal(trigger.event, trigger.id),
+                            version);
+                        if (!st.ok() &&
+                            trigger.event == WorkflowEventKind::kFlush &&
+                            st.code() != StatusCode::kUnavailable) {
+                            std::lock_guard<std::mutex> lock(self->mutex);
+                            self->FailLocked("flush trigger", st);
+                        }
+                    }
+                };
+                if (trigger.event == WorkflowEventKind::kReadable) {
+                    EventLoop::Handle handle = 0;
+                    std::lock_guard<std::mutex> lock(mutex);
+                    auto st =
+                        loop->Watch(&handle, trigger.fd,
+                                    EventBits::kReadable | EventBits::kOneShot,
+                                    [callback](EventBits) { callback(); });
+                    if (!st.ok())
+                        return st;
+                    registrations.push_back({handle, false});
+                    readable_handles[trigger.id] = handle;
+                } else {
+                    auto handle =
+                        loop->AddRepeating(trigger.interval, callback);
+                    if (!handle.ok())
+                        return handle.status();
+                    registrations.push_back({*handle, true});
+                }
+            }
+        }
+        return Status::Ok();
+    }
+};
+
+Pipeline::Pipeline(const std::string& name, size_t capacity, DropPolicy policy,
+                   double high, double low)
+    : state_(std::make_shared<State>()) {
+    state_->name = name;
+    state_->capacity = std::max(size_t{1}, capacity);
+    state_->policy = policy;
+    state_->high = high;
+    state_->low = low;
+}
+Pipeline::~Pipeline() {
+    // 显式 Stop 的等待可超时重试；析构不能释放仍被 C++ 调用使用的对象，
+    // 因而必须等到安全退出。不可取消的永久阻塞调用仍会使析构等待。
+    Stop(std::chrono::milliseconds::max());
+    state_->main->pool.reset();
+    for (auto& lane : state_->sinks)
+        lane->pool.reset();
+}
+const std::string& Pipeline::name() const {
+    return state_->name;
+}
+Status Pipeline::BindWorkflow(const std::string& id,
+                              std::shared_ptr<Workflow> workflow,
+                              uint32_t revision) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (!workflow || !workflow->run || id.empty())
+        return Error(StatusCode::kInvalidArgument,
+                     "workflow requires id and run callback");
+    if (s.started || s.main->bound)
+        return Error(StatusCode::kConflict,
+                     "pipeline binds exactly one workflow");
+    auto endpoint = std::make_shared<Endpoint>();
+    endpoint->workflow = std::move(workflow);
+    Description d;
+    d.output_types = endpoint->workflow->output_types;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.main->binding = {id, endpoint, d, false, revision};
+    s.main->bound = true;
+    return Status::Ok();
+}
+Status Pipeline::AddSink(const std::string& id, std::shared_ptr<Output> output,
+                         uint32_t revision) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (!output || id.empty())
+        return Error(StatusCode::kInvalidArgument,
+                     "output requires id and resource");
+    if (s.started)
+        return Error(StatusCode::kConflict, "stop before adding outputs");
+    for (const auto& lane : s.sinks)
+        if (lane->binding.id == id || lane->binding.resource->output == output)
+            return Error(StatusCode::kConflict, "duplicate output");
+    auto endpoint = std::make_shared<Endpoint>();
+    endpoint->output = std::move(output);
+    Description d;
+    d.input_types = endpoint->output->InputTypes();
+    auto lane = std::make_shared<State::Lane>();
+    lane->binding = {id, endpoint, d, false, revision};
+    lane->bound = true;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.sinks.push_back(lane);
+    return Status::Ok();
+}
+void Pipeline::SetProcessPool(std::shared_ptr<ThreadPool> pool) {
+    state_->configured_process = pool;
+    state_->main->pool = std::move(pool);
+}
+void Pipeline::SetSinkPool(std::shared_ptr<ThreadPool> pool) {
+    state_->configured_sink = pool;
+    for (auto& sink : state_->sinks)
+        sink->pool = pool;
+}
+void Pipeline::SetEventLoop(EventLoop* loop) {
+    state_->loop = loop;
+}
+Status Pipeline::Start() {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (s.started)
+        return Error(StatusCode::kAlreadyExists, "pipeline already started");
+    if (!s.main->bound || s.sinks.empty())
+        return Error(StatusCode::kInvalidArgument,
+                     "pipeline requires one workflow and outputs");
+    // 在获取资源之前验证模块最终输出类型；内部步骤由业务自己保证。
+    auto check = [](const State::Binding& a, const State::Binding& b) {
+        for (auto type : a.description.output_types)
+            if (!Accepts(b.description, type))
+                return false;
+        return true;
+    };
+    for (auto& sink : s.sinks)
+        if (!check(s.main->binding, sink->binding))
+            return Error(StatusCode::kInvalidArgument,
+                         "incompatible output data types");
+    if (!s.main->pool) {
+        s.main->pool = s.configured_process.lock();
+        if (!s.main->pool)
+            s.main->pool = Fallback(false);
+    }
+    for (auto& sink : s.sinks)
+        if (!sink->pool) {
+            sink->pool = s.configured_sink.lock();
+            if (!sink->pool)
+                sink->pool = Fallback(true);
+        }
+    std::vector<State::Binding*> order;
+    for (auto& sink : s.sinks)
+        order.push_back(&sink->binding);
+    order.push_back(&s.main->binding);
+    auto rollback = [&]() -> Status {
+        Status cleanup;
+        for (auto i = order.rbegin(); i != order.rend(); ++i) {
+            if (!(*i)->started)
+                continue;
+            auto st = Call([&] { return (*i)->resource->Stop(); });
+            if (st.ok())
+                (*i)->started = false;
+            else
+                cleanup = st;
+        }
+        if (!cleanup.ok()) {
+            // 资源关闭失败不能假装已停止；保留全部所有权供 Stop 再次清理。
+            std::lock_guard<std::mutex> lock(s.mutex);
+            s.started = s.stopping = s.failed = s.end_sent = true;
+            s.accepting = false;
+            s.stats.lifecycle = "stopping";
+            ++s.stats.errors;
+            s.stats.completion = "incomplete";
+            s.stats.last_error = cleanup.ToString();
+        }
+        return cleanup;
+    };
+    for (auto* binding : order) {
+        auto status = Call([&] { return binding->resource->CheckSupport(); });
+        if (status.ok()) {
+            // Start 失败也可能已创建部分资源，需尝试 Stop 并允许清理失败重试。
+            binding->started = true;
+            status = Call([&] { return binding->resource->Start(); });
+        }
+        if (!status.ok()) {
+            rollback();
+            return status;
+        }
+    }
+    Status trigger_status = Call([&] {
+        std::set<std::pair<WorkflowEventKind, uint64_t>> unique;
+        for (const auto& trigger : s.main->binding.resource->Triggers()) {
+            if ((trigger.event != WorkflowEventKind::kTimer &&
+                 trigger.event != WorkflowEventKind::kFlush &&
+                 trigger.event != WorkflowEventKind::kReadable) ||
+                !unique.insert({trigger.event, trigger.id}).second ||
+                (trigger.event == WorkflowEventKind::kReadable
+                     ? trigger.fd < 0
+                     : trigger.interval.count() <= 0))
+                return Error(StatusCode::kInvalidArgument,
+                             "invalid or duplicate workflow trigger");
+        }
+        return Status::Ok();
+    });
+    if (!trigger_status.ok()) {
+        rollback();
+        return trigger_status;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.failed = s.stopping = s.paused = s.end_sent = false;
+        s.accepting = s.started = true;
+        ++s.generation;
+        s.stats = PipelineSnapshot{};
+        s.stats.lifecycle = "running";
+        s.stats.session_id = next_session++;
+        s.stats.started_ns = NowNs();
+        s.stats.completion = "active";
+        s.next_sequence = 1;
+        s.main->closed = false;
+        for (auto& sink : s.sinks)
+            sink->closed = false;
+    }
+    auto status = Call([&] { return s.Register(); });
+    if (!status.ok()) {
+        {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            s.accepting = false;
+            ++s.generation;
+        }
+        s.Unregister();
+        if (!s.Wait(std::chrono::steady_clock::now() + std::chrono::seconds(5)))
+            return Error(StatusCode::kUnavailable,
+                         "start rollback still draining");
+        auto cleanup = rollback();
+        {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (cleanup.ok())
+                s.started = false;
+            s.stats.lifecycle = cleanup.ok() ? "stopped" : "stopping";
+            s.stats.completion = "incomplete";
+            s.stats.stopped_ns = NowNs();
+            ++s.stats.errors;
+            s.stats.last_error = status.ToString();
+        }
     }
     return status;
 }
-
-bool Pipeline::Deliver(const std::shared_ptr<PluginRuntime>& target,
-                       DataBatchPtr batch) {
-    if (!target || !batch) return false;
-    if (!target->input.TryEnqueue(std::move(batch))) {
-        local_errors_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    if (auto* pool = PoolFor(*target)) {
-        pool->Schedule(target);
-    }
-    return true;
+Status Pipeline::Enqueue(DataBatchPtr batch) {
+    return Trigger("", WorkflowEvent::Data(std::move(batch)));
 }
-
-bool Pipeline::DeliverToFirstStage(DataBatchPtr batch) {
-    if (!processors_.empty()) {
-        return Deliver(processors_.front(), std::move(batch));
-    }
-    if (aggregator_rt_) {
-        return Deliver(aggregator_rt_, std::move(batch));
-    }
-    return DeliverToSinks(std::move(batch));
+Status Pipeline::InjectFlush() {
+    return Trigger("", WorkflowEvent::Signal(WorkflowEventKind::kFlush));
 }
-
-bool Pipeline::DeliverFromProcessor(size_t index, DataBatchPtr batch) {
-    if (index + 1 < processors_.size()) {
-        return Deliver(processors_[index + 1], std::move(batch));
-    }
-    if (aggregator_rt_) {
-        return Deliver(aggregator_rt_, std::move(batch));
-    }
-    return DeliverToSinks(std::move(batch));
-}
-
-bool Pipeline::DeliverToSinks(DataBatchPtr batch) {
-    std::vector<std::shared_ptr<PluginRuntime>> sinks;
+Status Pipeline::Trigger(const std::string& id, WorkflowEvent event) {
+    auto& s = *state_;
+    uint64_t version;
     {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        sinks = sinks_;
+        std::lock_guard<std::mutex> lock(s.mutex);
+        version = s.generation;
+        if (!id.empty() && (!s.main->bound || id != s.main->binding.id))
+            return Error(StatusCode::kNotFound, "unknown workflow " + id);
     }
-    bool all_ok = true;
-    for (auto& sink : sinks) {
-        // 每个 Sink 需要自己的 shared_ptr 副本。
-        DataBatchPtr copy = batch;
-        if (!Deliver(sink, std::move(copy))) all_ok = false;
-    }
-    return all_ok;
+    return s.Post(std::move(event), version);
 }
 
-PluginPool* Pipeline::PoolFor(PluginRuntime& runtime) {
-    switch (runtime.kind) {
-        case PluginPoolKind::kCollect: return collect_sched_.get();
-        case PluginPoolKind::kProcess: return process_sched_.get();
-        case PluginPoolKind::kSink: return sink_sched_.get();
-    }
-    return nullptr;
+bool Pipeline::WaitIdle(std::chrono::milliseconds timeout) {
+    return state_->Wait(std::chrono::steady_clock::now() + timeout);
 }
-
-Status Pipeline::Start() {
-    if (running_.load(std::memory_order_acquire)) {
-        return Status::Error(StatusCode::kAlreadyExists,
-                             "Pipeline already running: " + name_);
+bool Pipeline::IsRunning() const {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    return state_->accepting;
+}
+Status Pipeline::Pause() {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (!s.started || s.stopping)
+        return Error(StatusCode::kConflict, "pipeline not running");
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.accepting = false;
+        ++s.generation;
+        s.stats.lifecycle = "pausing";
     }
-    if (!source_rt_) {
-        return Status::Error(StatusCode::kInvalidArgument,
-                             "Pipeline has no source: " + name_);
+    auto status = s.Unregister();
+    if (!status.ok())
+        return status;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!s.WaitMain(deadline))
+        return Error(StatusCode::kUnavailable,
+                     "pause timed out; resources retained");
+    {
+        auto& n = s.main->binding;
+        status = Call([&] { return n.resource->Pause(); });
+        if (!status.ok())
+            return status;
+    }
+    if (!s.Wait(deadline))
+        return Error(StatusCode::kUnavailable,
+                     "output pause timed out; resources retained");
+    for (auto& lane : s.sinks) {
+        status = Call([&] { return lane->binding.resource->Pause(); });
+        if (!status.ok())
+            return status;
     }
     {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        if (sinks_.empty()) {
-            return Status::Error(StatusCode::kInvalidArgument,
-                                 "Pipeline has no sinks: " + name_);
-        }
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.paused = true;
+        s.stats.lifecycle = "paused";
     }
-
-    if (!sink_pool_) sink_pool_ = GetFallbackPool();
-    if (!collect_pool_) collect_pool_ = sink_pool_;
-    if (!process_pool_) process_pool_ = sink_pool_;
-
-    collect_sched_ = std::make_unique<PluginPool>(PluginPoolKind::kCollect,
-                                                  collect_pool_);
-    process_sched_ = std::make_unique<PluginPool>(PluginPoolKind::kProcess,
-                                                  process_pool_);
-    sink_sched_ = std::make_unique<PluginPool>(PluginPoolKind::kSink, sink_pool_);
-
-    // 下游 → 上游启动：Sink → Aggregator → Processor（倒序）→ Source。
-    std::vector<std::shared_ptr<PluginRuntime>> sinks;
-    {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        sinks = sinks_;
-    }
-
-    size_t started_sinks = 0;
-    for (auto& sink : sinks) {
-        auto status = sink->plugin->Start();
-        if (!status.ok()) {
-            RollbackStart(started_sinks, false, 0, false);
-            return Status::Wrap(status, "start sink " + std::string(sink->Name()));
-        }
-        ++started_sinks;
-    }
-
-    bool aggregator_started = false;
-    if (aggregator_rt_) {
-        auto status = aggregator_rt_->plugin->Start();
-        if (!status.ok()) {
-            RollbackStart(started_sinks, false, 0, false);
-            return Status::Wrap(status, "start aggregator");
-        }
-        aggregator_started = true;
-    }
-
-    size_t started_processors = 0;
-    for (size_t i = processors_.size(); i > 0; --i) {
-        auto status = processors_[i - 1]->plugin->Start();
-        if (!status.ok()) {
-            RollbackStart(started_sinks, aggregator_started,
-                          started_processors, false);
-            return Status::Wrap(status, "start processor");
-        }
-        ++started_processors;
-    }
-
-    auto source_status = source_rt_->plugin->Start();
-    if (!source_status.ok()) {
-        RollbackStart(started_sinks, aggregator_started, started_processors,
-                      false);
-        return Status::Wrap(source_status, "start source");
-    }
-
-    running_.store(true, std::memory_order_release);
-
-    // 定时器：Source 周期采集 + Aggregator 周期 flush。
-    if (timer_wheel_) {
-        auto* source = GetSource();
-        if (auto_collect_ && source) {
-            uint32_t interval_ms = source->IntervalMs();
-            if (interval_ms == 0) interval_ms = 1;
-            auto id = timer_wheel_->AddRepeating(
-                std::chrono::milliseconds(interval_ms), [this] {
-                    if (!running_.load(std::memory_order_acquire)) return;
-                    if (collect_sched_ && source_rt_) {
-                        collect_sched_->Schedule(source_rt_);
-                    }
-                });
-            source_timer_id_ = id;
-        }
-        if (aggregator_rt_ && FlushIntervalMs() > 0) {
-            auto id = timer_wheel_->AddRepeating(
-                std::chrono::milliseconds(FlushIntervalMs()),
-                [this] { InjectFlush(); });
-            flush_timer_id_ = id;
-        }
-    }
-
-    IL_INFO("Pipeline '{}' started (shared pools, channel capacity={})",
-            name_, channel_capacity_);
     return Status::Ok();
 }
-
-void Pipeline::RollbackStart(size_t started_sinks, bool aggregator_started,
-                             size_t started_processors, bool source_started) {
-    if (source_started && source_rt_) source_rt_->plugin->Stop();
-    for (size_t i = 0; i < started_processors; ++i) {
-        processors_[i]->plugin->Stop();
+Status Pipeline::Resume() {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (!s.started || s.stopping || s.failed)
+        return Error(StatusCode::kConflict, "pipeline cannot resume");
+    if (!s.paused)
+        return s.accepting
+                   ? Status::Ok()
+                   : Error(StatusCode::kConflict,
+                           "pause is incomplete; retry Pause or Stop first");
+    for (auto& lane : s.sinks) {
+        auto st = Call([&] { return lane->binding.resource->Resume(); });
+        if (!st.ok())
+            return st;
     }
-    if (aggregator_started && aggregator_rt_) aggregator_rt_->plugin->Stop();
-    std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-    for (size_t i = 0; i < started_sinks && i < sinks_.size(); ++i) {
-        sinks_[i]->plugin->Stop();
-    }
-}
-
-Status Pipeline::Stop() {
-    if (!running_.exchange(false, std::memory_order_acq_rel)) {
-        return Status::Ok();
-    }
-
-    if (timer_wheel_) {
-        if (source_timer_id_ != 0) {
-            timer_wheel_->Cancel(source_timer_id_);
-            source_timer_id_ = 0;
-        }
-        if (flush_timer_id_ != 0) {
-            timer_wheel_->Cancel(flush_timer_id_);
-            flush_timer_id_ = 0;
-        }
-    }
-
-    // 先暂停 Source，阻止新的 Collect 结果进入管道。
-    if (auto* source = GetSource()) {
-        source->Pause();
-        source->PauseCollection();
-    }
-
-    // 排空已有输入；Source 的当前 turn 也必须在 WaitIdle 中被等待。
-    DrainAllInputs(std::chrono::seconds(5));
-
-    // 输出 Aggregator 的最后窗口。
-    if (aggregator_rt_) {
-        aggregator_rt_->input.InjectFlush();
-        if (process_sched_) process_sched_->Schedule(aggregator_rt_);
-        DrainAllInputs(std::chrono::seconds(2));
-    }
-
-    // 停止调度器：之后不会再开始新的 turn。
-    StopSchedulers();
-
-    // 上游 → 下游停止插件。
-    if (auto* source = GetSource()) source->Stop();
-    for (auto& proc : processors_) proc->plugin->Stop();
-    if (aggregator_rt_) aggregator_rt_->plugin->Stop();
-
-    std::vector<std::shared_ptr<PluginRuntime>> sinks;
     {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        sinks = sinks_;
+        auto& n = s.main->binding;
+        auto st = Call([&] { return n.resource->Resume(); });
+        if (!st.ok())
+            return st;
     }
-    for (auto& sink : sinks) {
-        if (auto* plugin = dynamic_cast<SinkPlugin*>(sink->plugin.get())) {
-            plugin->Flush();
-        }
-        sink->plugin->Stop();
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.accepting = true;
+        ++s.generation;
     }
-
-    CloseChannels();
-
-    IL_INFO("Pipeline '{}' stopped (enqueued={}, dequeued={}, dropped={}, "
-            "flush_injected={})",
-            name_, ChannelEnqueued(), ChannelDequeued(), ChannelDropped(),
-            ChannelFlushInjected());
+    auto status = Call([&] { return s.Register(); });
+    if (!status.ok()) {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.FailLocked("resume", status);
+        return status;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.paused = false;
+        s.stats.lifecycle = "running";
+    }
     return Status::Ok();
 }
-
-void Pipeline::StopSchedulers() {
-    if (collect_sched_) collect_sched_->Stop();
-    if (process_sched_) process_sched_->Stop();
-    if (sink_sched_) sink_sched_->Stop();
-}
-
-void Pipeline::CloseChannels() {
-    std::vector<std::shared_ptr<PluginRuntime>> all;
-    {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        all = all_runtimes_;
-    }
-    for (auto& runtime : all) runtime->input.Close();
-}
-
-bool Pipeline::AllInputsEmpty() const {
-    std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-    for (const auto& runtime : all_runtimes_) {
-        if (runtime->is_source) continue;
-        if (runtime->input.SizeApprox() > 0) return false;
-    }
-    return true;
-}
-
-void Pipeline::DrainAllInputs(std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    for (;;) {
-        std::vector<std::shared_ptr<PluginRuntime>> snapshot;
+Status Pipeline::Reconfigure(const std::string& id, const ConfigValue& config) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (s.started && !s.paused)
+        return Error(StatusCode::kConflict,
+                     "pause pipeline before reconfiguration");
+    State::Binding* target = nullptr;
+    if (s.main->bound && s.main->binding.id == id)
+        target = &s.main->binding;
+    if (!target)
+        return Error(StatusCode::kNotFound, "unknown instance " + id);
+    // 先用旧配置关闭业务窗口并刷新输出，防止同一窗口混入两套配置。
+    if (s.started) {
         {
-            std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-            snapshot = all_runtimes_;
+            std::lock_guard<std::mutex> lock(s.mutex);
+            auto st = s.PushLocked(
+                s.main, {WorkflowEvent::Signal(WorkflowEventKind::kFlush)},
+                true);
+            if (!st.ok())
+                return st;
         }
-        for (auto& runtime : snapshot) {
-            if (runtime->is_source) continue;
-            if (runtime->input.SizeApprox() > 0) {
-                if (auto* pool = PoolFor(*runtime)) pool->Schedule(runtime);
+        if (!s.Wait(std::chrono::steady_clock::now() + std::chrono::seconds(5)))
+            return Error(StatusCode::kUnavailable,
+                         "reconfiguration flush timed out");
+    }
+    auto status = Call([&] { return target->resource->Reconfigure(config); });
+    if (status.ok()) {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        target->description.output_types =
+            target->resource->workflow->output_types;
+        ++target->revision;
+    }
+    return status;
+}
+Status Pipeline::Stop(std::chrono::milliseconds timeout) {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> control(s.lifecycle_mutex);
+    if (!s.started)
+        return Status::Ok();
+    const auto deadline = timeout == std::chrono::milliseconds::max()
+                              ? std::chrono::steady_clock::time_point::max()
+                              : std::chrono::steady_clock::now() + timeout;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.accepting = false;
+        s.stopping = true;
+        ++s.generation;
+        s.stats.lifecycle = "stopping";
+    }
+    auto status = s.Unregister();
+    if (!status.ok())
+        return status;
+    if (!s.WaitMain(deadline))
+        return Error(StatusCode::kUnavailable,
+                     "stop timed out; in-flight resources retained");
+    // 主流程及其续跑全部返回后才能静默生产资源，不能并发关闭采样句柄。
+    {
+        auto& n = s.main->binding;
+        auto st = n.started ? Call([&] { return n.resource->Pause(); })
+                            : Status::Ok();
+        if (!st.ok())
+            return st;
+    }
+    if (!s.end_sent) {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        auto st = s.PushLocked(
+            s.main, {WorkflowEvent::Signal(WorkflowEventKind::kEndInput)},
+            true);
+        if (!st.ok())
+            return st;
+        s.end_sent = true;
+    }
+    if (!s.Wait(deadline))
+        return Error(StatusCode::kUnavailable,
+                     "output drain timed out; resources retained");
+    Status cleanup;
+    {
+        auto& n = s.main->binding;
+        if (n.started) {
+            auto st = Call([&] { return n.resource->Stop(); });
+            if (!st.ok())
+                cleanup = st;
+            else
+                n.started = false;
+        }
+    }
+    for (auto& sink : s.sinks)
+        if (sink->binding.started) {
+            auto st = Call([&] { return sink->binding.resource->Stop(); });
+            if (!st.ok())
+                cleanup = st;
+            else
+                sink->binding.started = false;
+        }
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!cleanup.ok()) {
+            s.stats.lifecycle = "stopping";
+            ++s.stats.errors;
+            s.stats.last_error = cleanup.message();
+            return cleanup;
+        }
+        s.started = false;
+        s.stats.stopped_ns = NowNs();
+        s.stats.completion =
+            s.stats.errors || s.stats.dropped || s.stats.output_dropped
+                ? "incomplete"
+                : "complete";
+        s.stats.lifecycle = s.failed ? "failed" : "stopped";
+    }
+    // 执行器最后一个强引用在管理/调用线程释放；不能让 worker 持有的最后
+    // 一份 State 触发线程池析构，否则可能 join 当前线程。
+    s.main->pool.reset();
+    for (auto& sink : s.sinks)
+        sink->pool.reset();
+    return cleanup;
+}
+Status Pipeline::RemoveSinkRuntime(const std::string& id, bool* removed) {
+    if (removed)
+        *removed = false;
+    bool resume;
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        resume = state_->accepting;
+    }
+    if (resume) {
+        auto st = Pause();
+        if (!st.ok())
+            return st;
+    }
+    Status result;
+    {
+        std::lock_guard<std::mutex> control(state_->lifecycle_mutex);
+        std::shared_ptr<State::Lane> lane;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            auto it = std::find_if(
+                state_->sinks.begin(), state_->sinks.end(),
+                [&](const auto& p) { return p->binding.id == id; });
+            if (it == state_->sinks.end())
+                return Error(StatusCode::kNotFound, "unknown output " + id);
+            lane = *it;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            if (!state_->IdleLocked())
+                return Error(StatusCode::kConflict, "pipeline still draining");
+        }
+        if (lane->binding.started) {
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                result = state_->PushLocked(
+                    lane, {WorkflowEvent::Signal(WorkflowEventKind::kEndInput)},
+                    true);
             }
+            if (!result.ok())
+                return result;
+            if (!state_->Wait(std::chrono::steady_clock::now() +
+                              std::chrono::seconds(5)))
+                return Error(StatusCode::kUnavailable,
+                             "output removal timed out");
+            result = Call([&] { return lane->binding.resource->Stop(); });
+            if (!result.ok())
+                return result;
+            lane->binding.started = false;
         }
-
-        if (collect_sched_) collect_sched_->WaitIdle(timeout);
-        if (process_sched_) process_sched_->WaitIdle(timeout);
-        if (sink_sched_) sink_sched_->WaitIdle(timeout);
-
-        if (AllInputsEmpty()) return;
-        if (std::chrono::steady_clock::now() >= deadline) {
-            IL_WARN("Pipeline '{}': drain timeout with pending input", name_);
-            return;
-        }
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        lane->closed = true;
+        state_->sinks.erase(
+            std::remove(state_->sinks.begin(), state_->sinks.end(), lane),
+            state_->sinks.end());
+        if (removed)
+            *removed = true;
     }
-}
-
-void Pipeline::Enqueue(DataBatchPtr batch) {
-    if (!batch || batch->Empty()) return;
-    if (!running_.load(std::memory_order_acquire)) return;
-
-    const size_t record_count = batch->Size();
-    const bool accepted = DeliverToFirstStage(std::move(batch));
-    if (accepted) {
-        records_processed_.fetch_add(record_count, std::memory_order_relaxed);
-        batches_processed_.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        IL_WARN("Pipeline '{}': input channel full, data dropped", name_);
-    }
-
-    // 反压通知仍以第一个输入通道为准。
-    AsyncChannel* ingest = IngestChannel();
-    bool bp = ingest ? ingest->IsBackpressured() : false;
-    if (bp && source_rt_) {
-        if (auto* source = GetSource()) source->OnBackpressure(true);
-    }
-}
-
-void Pipeline::InjectFlush() {
-    if (!running_.load(std::memory_order_acquire)) return;
-    if (aggregator_rt_) {
-        aggregator_rt_->input.InjectFlush();
-        if (process_sched_) process_sched_->Schedule(aggregator_rt_);
-        return;
-    }
-    // 无 Aggregator 时把 flush 交给所有 Sink（调用其 Flush）。
-    std::vector<std::shared_ptr<PluginRuntime>> sinks;
-    {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        sinks = sinks_;
-    }
-    for (auto& sink : sinks) {
-        sink->input.InjectFlush();
-        if (sink_sched_) sink_sched_->Schedule(sink);
-    }
-}
-
-Status Pipeline::AddSinkRuntime(std::unique_ptr<SinkPlugin> sink) {
-    if (!sink) {
-        return Status::Error(StatusCode::kInvalidArgument,
-                             "Pipeline AddSinkRuntime received null sink");
-    }
-    if (running_.load(std::memory_order_acquire)) {
-        auto status = sink->Start();
-        if (!status.ok()) return status;
-    }
-
-    std::shared_ptr<Plugin> plugin(sink.release());
-    auto runtime = MakeRuntime(plugin, PluginPoolKind::kSink, false, false);
-    std::unique_lock<std::shared_mutex> lock(topology_mutex_);
-    sinks_.push_back(runtime);
-    all_runtimes_.push_back(runtime);
-    return Status::Ok();
-}
-
-Status Pipeline::RemoveSinkRuntime(const std::string& name) {
-    std::shared_ptr<PluginRuntime> removed;
-    {
-        std::unique_lock<std::shared_mutex> lock(topology_mutex_);
-        auto it = std::find_if(sinks_.begin(), sinks_.end(),
-                               [&name](const auto& rt) {
-                                   return rt && rt->Name() == name;
-                               });
-        if (it == sinks_.end()) {
-            return Status::Error(StatusCode::kNotFound,
-                                 "Sink not found in pipeline: " + name);
-        }
-        removed = *it;
-        sinks_.erase(it);
-        all_runtimes_.erase(
-            std::remove(all_runtimes_.begin(), all_runtimes_.end(), removed),
-            all_runtimes_.end());
-    }
-
-    // 暂停并拒绝新输入，然后等待可能正在执行的 Write 结束。
-    removed->paused.store(true, std::memory_order_release);
-    removed->input.Close();
-    if (sink_sched_) sink_sched_->WaitIdle(std::chrono::seconds(2));
-
-    if (auto* plugin = dynamic_cast<SinkPlugin*>(removed->plugin.get())) {
-        plugin->Flush();
-    }
-    removed->plugin->Stop();
-    return Status::Ok();
-}
-
-uint64_t Pipeline::ErrorCount() const {
-    uint64_t errors = local_errors_.load(std::memory_order_relaxed);
-    std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-    for (const auto& runtime : all_runtimes_) {
-        errors += runtime->errors.load(std::memory_order_relaxed);
-    }
-    return errors;
-}
-
-AsyncChannel* Pipeline::IngestChannel() const {
-    if (!processors_.empty()) return &processors_.front()->input;
-    if (aggregator_rt_) return &aggregator_rt_->input;
-    std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-    if (!sinks_.empty()) return &sinks_.front()->input;
-    return nullptr;
-}
-
-uint64_t Pipeline::ChannelEnqueued() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->stats().enqueued.load(std::memory_order_relaxed) : 0;
-}
-uint64_t Pipeline::ChannelDequeued() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->stats().dequeued.load(std::memory_order_relaxed) : 0;
-}
-uint64_t Pipeline::ChannelDropped() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->stats().dropped.load(std::memory_order_relaxed) : 0;
-}
-uint64_t Pipeline::ChannelFlushInjected() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->stats().flush_injected.load(std::memory_order_relaxed) : 0;
-}
-uint64_t Pipeline::ChannelBackpressureEvents() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->stats().backpressure_events.load(std::memory_order_relaxed)
-              : 0;
-}
-size_t Pipeline::ChannelSize() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->SizeApprox() : 0;
-}
-size_t Pipeline::ChannelCapacity() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->capacity() : channel_capacity_;
-}
-bool Pipeline::ChannelBackpressured() const {
-    auto* ch = IngestChannel();
-    return ch ? ch->IsBackpressured() : false;
-}
-
-StatusOr<DataBatchPtr> Pipeline::RunProcessors(DataBatchPtr batch) {
-    for (auto& runtime : processors_) {
-        auto* proc = dynamic_cast<ProcessorPlugin*>(runtime->plugin.get());
-        if (!proc) continue;
-        auto result = proc->Process(std::move(batch));
-        if (!result.ok()) return result.status();
-        batch = std::move(*result);
-    }
-    return batch;
-}
-
-std::vector<std::shared_ptr<SinkPlugin>> Pipeline::GetSinks() const {
-    std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-    std::vector<std::shared_ptr<SinkPlugin>> result;
-    result.reserve(sinks_.size());
-    for (auto& runtime : sinks_) {
-        if (auto* sink = dynamic_cast<SinkPlugin*>(runtime->plugin.get())) {
-            result.push_back(std::shared_ptr<SinkPlugin>(runtime->plugin, sink));
-        }
-    }
+    if (resume && !state_->sinks.empty())
+        return Resume();
     return result;
 }
-
-Status Pipeline::Reconfigure(const ConfigValue& params) {
-    bool requires_restart = false;
-    auto apply = [&](Plugin& plugin) -> Status {
-        auto status = plugin.Reconfigure(params);
-        if (!IsReconfigureContinueCode(status.code())) return status;
-        if (status.code() == StatusCode::kRequiresRestart) {
-            requires_restart = true;
-        }
-        return Status::Ok();
-    };
-
-    if (source_rt_) {
-        auto status = apply(*source_rt_->plugin);
-        if (!status.ok()) return status;
+PipelineSnapshot Pipeline::GetSnapshot() const {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    auto snap = s.stats;
+    snap.queued_items = s.main->queue.size() + s.main->current.size();
+    snap.input_pressure = s.main->pressure;
+    snap.queued_bytes = s.main->bytes;
+    for (const auto& w : s.main->current)
+        snap.queued_bytes += w.cost();
+    for (const auto& sink : s.sinks) {
+        snap.output_pressure |= sink->pressure;
+        snap.output_items += sink->queue.size() + sink->current.size();
+        snap.output_bytes += sink->bytes;
     }
-    for (auto& runtime : processors_) {
-        auto status = apply(*runtime->plugin);
-        if (!status.ok()) return status;
-    }
-    if (aggregator_rt_) {
-        auto status = apply(*aggregator_rt_->plugin);
-        if (!status.ok()) return status;
-    }
-    {
-        std::shared_lock<std::shared_mutex> lock(topology_mutex_);
-        for (auto& runtime : sinks_) {
-            auto status = apply(*runtime->plugin);
-            if (!status.ok()) return status;
-        }
-    }
-
-    if (requires_restart) {
-        return Status(StatusCode::kRequiresRestart,
-                      "some parameters require restart to take effect");
-    }
-    return Status::Ok();
+    snap.scheduling =
+        s.main->waiting ? "waiting"
+        : s.main->scheduled
+            ? (s.stats.current_phase.empty() ? "ready" : "running")
+            : "idle";
+    return snap;
 }
-
 }  // namespace illuminator

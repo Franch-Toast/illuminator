@@ -1,179 +1,116 @@
-// ============================================================================
-// InfrastructureManager — 基础设施管理器
-// ============================================================================
-//
-// 最底层组件，只管理共享基础设施（事件循环、三组线程池），不管理 Pipeline。
-//
-// 职责：
-//   1. 管理 TimerWheel（EventLoop 的定时器门面，唯一事件线程）
-//   2. 管理 CollectPool（采集线程池，Source）
-//   3. 管理 ProcessPool（短数据处理，Processor/Aggregator）
-//   4. 管理 SinkPool（写入线程池，Sink）
-//   5. 基础设施的启动、停止与线程预算
-//
-// 不负责：
-//   ✗ 构建 Pipeline
-//   ✗ 注册插件业务定时器
-//   ✗ 管理插件实例
-//
-// 并发约束：
-//   - Start/Stop 由宿主线程调用，内部加锁，可安全重复 Stop；
-//   - Get* 方法在 Start 之后可并发调用；Stop 与 Get* 并发由调用方保证
-//     不释放正在使用的池（Pipeline/PluginManager 先停业务再停基础设施）；
-//   - 线程池回调中不得再次调用 Start/Stop。
-//
-// 线程预算：
-//   CollectPool + ProcessPool + SinkPool + 1 个事件线程 + 管理线程，
-//   不含 dedicated 插件线程；dedicated 线程由 PluginManager 计入同一预算。
-// ============================================================================
-
+// 共享运行设施：只创建一个事件循环和两个数据池，不理解业务类型。
+// ModuleManager 必须先停止全部 Pipeline，再 Stop 本设施；这样 worker 中
+// 的业务调用和输出资源不会因池/事件循环提前析构而失效。
 #pragma once
-
-#include <algorithm>
-#include <atomic>
 #include <memory>
 #include <mutex>
-#include <thread>
-
 #include "core/common/config.h"
-#include "core/common/logging.h"
-#include "core/common/status.h"
 #include "core/engine/event_loop.h"
-#include "core/engine/timer_wheel.h"
 #include "core/threading/thread_pool.h"
-
 namespace illuminator {
-
 class InfrastructureManager {
-public:
+   public:
     static InfrastructureManager& Instance() {
-        static InfrastructureManager inst;
-        return inst;
+        static InfrastructureManager i;
+        return i;
     }
-
-    Status Start(const EngineConfig& config = EngineConfig{}) {
-        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-        if (started_.load(std::memory_order_acquire)) {
+    // 生命周期锁串行化 Start/Stop；状态锁仅保护设施句柄与配置。
+    Status Start(const EngineConfig& config = {}) {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (started_)
             return Status::Error(StatusCode::kAlreadyExists,
-                                 "InfrastructureManager already started");
-        }
-
-        {
-            std::lock_guard<std::mutex> config_lock(config_mutex_);
-            engine_config_ = config;
-        }
-
-        const size_t collect_threads =
-            config.collect_pool_threads > 0 ? config.collect_pool_threads : 2;
-        const size_t process_threads =
-            config.process_pool_threads > 0 ? config.process_pool_threads : 2;
-        size_t sink_threads = config.sink_pool_threads;
-        if (sink_threads == 0) {
-            sink_threads = std::max(2u, std::thread::hardware_concurrency() / 2);
-        }
-
-        collect_pool_ = std::make_shared<ThreadPool>(
-            MakeOptions(collect_threads, "collector",
-                        config.collect_max_queue_items,
-                        config.collect_max_in_flight));
-        process_pool_ = std::make_shared<ThreadPool>(
-            MakeOptions(process_threads, "processor",
-                        config.process_max_queue_items,
-                        config.process_max_in_flight));
-        sink_pool_ = std::make_shared<ThreadPool>(
-            MakeOptions(sink_threads, "sink-write",
-                        config.sink_max_queue_items,
-                        config.sink_max_in_flight));
-
-        // 事件线程统一由 TimerWheel 持有；eBPF ring buffer 等 fd 监听通过
-        // GetEventLoop() 复用同一个线程，避免额外的隐藏线程。
-        timer_.Start();
-
-        IL_INFO("InfrastructureManager started: CollectPool={} threads, "
-                "ProcessPool={} threads, SinkPool={} threads, event_loop={}",
-                collect_threads, process_threads, sink_threads,
-                config.event_loop_threads);
-        started_.store(true, std::memory_order_release);
+                                 "infrastructure already started");
+        auto valid = ValidateEngineConfig(config);
+        if (!valid.ok())
+            return valid;
+        config_ = config;
+        loop_ = CreatePlatformEventLoop();
+        if (!loop_)
+            return Status::Error(StatusCode::kUnavailable,
+                                 "event loop unavailable");
+        auto status = loop_->Start();
+        if (!status.ok())
+            return status;
+        process_ = std::make_shared<ThreadPool>(Options(
+            config.process_pool_threads, "process",
+            config.process_max_queue_items, config.process_max_in_flight));
+        sink_ = std::make_shared<ThreadPool>(
+            Options(config.sink_pool_threads, "sink",
+                    config.sink_max_queue_items, config.sink_max_in_flight));
+        started_ = true;
         return Status::Ok();
     }
-
+    // 停机先停止事件通知，再排空共享池；调用方必须已排空所有 Pipeline。
     Status Stop() {
-        // 只串行化 Start/Stop；停止过程中不持有 getter 使用的锁，避免
-        // worker 回调查询配置/池时与关机 join 互相等待。
-        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-        if (!started_.exchange(false, std::memory_order_acq_rel)) {
-            return Status::Ok();
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        std::shared_ptr<ThreadPool> process, sink;
+        EventLoop* loop;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_)
+                return Status::Ok();
+            started_ = false;
+            process = process_;
+            sink = sink_;
+            loop = loop_.get();
         }
-
-        // 先停事件源（定时器/监听），再停业务线程池。
-        timer_.Stop();
-
-        if (collect_pool_) {
-            collect_pool_->DrainAndStop();
-            collect_pool_.reset();
+        auto status = loop->Stop();
+        if (!status.ok())
+            return status;
+        process->DrainAndStop();
+        sink->DrainAndStop();
+        // 已停止的 EventLoop 对象保留到下次 Start，确保旧 Pipeline 清理
+        // 已撤销句柄时仍能访问有效对象。
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            process_.reset();
+            sink_.reset();
         }
-        if (process_pool_) {
-            process_pool_->DrainAndStop();
-            process_pool_.reset();
-        }
-        if (sink_pool_) {
-            sink_pool_->DrainAndStop();
-            sink_pool_.reset();
-        }
-
-        IL_INFO("InfrastructureManager stopped");
         return Status::Ok();
     }
-
     bool IsStarted() const {
-        return started_.load(std::memory_order_acquire);
+        std::lock_guard<std::mutex> lock(mutex_);
+        return started_;
     }
-
     EngineConfig GetEngineConfig() const {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        return engine_config_;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return config_;
+    }
+    EngineConfig::ChannelConfig GetChannelConfig() const {
+        return GetEngineConfig().channel;
+    }
+    // 借用指针：只在本轮设施生命周期内有效，不能跨下一次 Start 保存。
+    EventLoop* GetEventLoop() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return loop_.get();
+    }
+    std::shared_ptr<ThreadPool> GetProcessPool() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return process_;
+    }
+    std::shared_ptr<ThreadPool> GetSinkPool() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return sink_;
     }
 
-    const EngineConfig::ChannelConfig& GetChannelConfig() const {
-        return engine_config_.channel;
+   private:
+    static ThreadPool::Options Options(size_t threads, const char* name,
+                                       size_t queued, size_t in_flight) {
+        ThreadPool::Options o;
+        o.threads = threads ? threads : 2;
+        o.name_prefix = name;
+        o.max_queue_items = queued;
+        o.max_in_flight = in_flight;
+        return o;
     }
-
-    TimerWheel& GetTimerWheel() { return timer_; }
-
-    // 统一事件循环（TimerWheel 底层）。Start 之后有效。
-    EventLoop* GetEventLoop() { return timer_.GetEventLoop(); }
-
-    std::shared_ptr<ThreadPool> GetCollectPool() { return collect_pool_; }
-    std::shared_ptr<ThreadPool> GetProcessPool() { return process_pool_; }
-    std::shared_ptr<ThreadPool> GetSinkPool() { return sink_pool_; }
-
-private:
     InfrastructureManager() = default;
     ~InfrastructureManager() { Stop(); }
-
-    InfrastructureManager(const InfrastructureManager&) = delete;
-    InfrastructureManager& operator=(const InfrastructureManager&) = delete;
-
-    static ThreadPool::Options MakeOptions(size_t threads,
-                                           const std::string& name_prefix,
-                                           size_t max_queue_items,
-                                           size_t max_in_flight) {
-        ThreadPool::Options options;
-        options.threads = threads;
-        options.name_prefix = name_prefix;
-        options.max_queue_items = max_queue_items;
-        options.max_in_flight = max_in_flight;
-        return options;
-    }
-
-    std::mutex lifecycle_mutex_;         // 串行化 Start/Stop
-    mutable std::mutex config_mutex_;    // 保护 engine_config_
-    std::atomic<bool> started_{false};
-    EngineConfig engine_config_;
-    TimerWheel timer_;
-    std::shared_ptr<ThreadPool> collect_pool_;
-    std::shared_ptr<ThreadPool> process_pool_;
-    std::shared_ptr<ThreadPool> sink_pool_;
+    mutable std::mutex mutex_;
+    std::mutex lifecycle_mutex_;
+    bool started_ = false;
+    EngineConfig config_;
+    std::unique_ptr<EventLoop> loop_;
+    std::shared_ptr<ThreadPool> process_, sink_;
 };
-
 }  // namespace illuminator

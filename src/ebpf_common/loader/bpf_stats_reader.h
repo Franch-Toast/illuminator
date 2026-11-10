@@ -18,9 +18,10 @@
 
 #include "ebpf_common/include/bpf_compat.h"
 
-#include "plugin/api/source_plugin.h"
-
 namespace illuminator {
+struct MetaStats {
+    uint64_t total_events = 0, buffer_full = 0, dropped = 0, filtered = 0;
+};
 
 inline MetaStats ReadBpfMetaStats(int fd) {
     MetaStats stats{};
@@ -44,10 +45,18 @@ inline MetaStats ReadBpfMetaStats(int fd) {
             sum += values[i];
 
         switch (key) {
-            case 0: stats.total_events = sum; break;
-            case 1: stats.buffer_full = sum; break;
-            case 2: stats.dropped = sum; break;
-            case 3: stats.filtered = sum; break;
+            case 0:
+                stats.total_events = sum;
+                break;
+            case 1:
+                stats.buffer_full = sum;
+                break;
+            case 2:
+                stats.dropped = sum;
+                break;
+            case 3:
+                stats.filtered = sum;
+                break;
         }
     }
     return stats;

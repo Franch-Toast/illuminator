@@ -47,10 +47,13 @@ TEST(EventLoopTest, PostRunsOnEventThreadAndPreservesOrder) {
 
     for (int i = 0; i < 3; ++i) {
         ASSERT_TRUE(loop->Post([&, i] {
-            if (std::this_thread::get_id() != caller) same_thread = true;
-            order.push_back(static_cast<char>('a' + i));
-            if (i == 2) done.set_value();
-        }).ok());
+                            if (std::this_thread::get_id() != caller)
+                                same_thread = true;
+                            order.push_back(static_cast<char>('a' + i));
+                            if (i == 2)
+                                done.set_value();
+                        })
+                        .ok());
     }
 
     ASSERT_EQ(done.get_future().wait_for(2s), std::future_status::ready);
@@ -141,17 +144,18 @@ TEST(EventLoopTest, WatchPipeDeliversReadableAndUnwatchStopsCallbacks) {
     std::atomic<int> callbacks{0};
     std::promise<void> first;
     EventLoop::Handle watch = 0;
-    ASSERT_TRUE(loop->Watch(&watch, fds[0], EventBits::kReadable,
-                            [&](EventBits bits) {
-                                EXPECT_TRUE(HasEvent(bits, EventBits::kReadable));
-                                char buf[8];
-                                ssize_t ignored = read(fds[0], buf, sizeof(buf));
-                                (void)ignored;
-                                if (callbacks.fetch_add(1) == 0) {
-                                    first.set_value();
-                                }
-                            })
-                    .ok());
+    ASSERT_TRUE(
+        loop->Watch(&watch, fds[0], EventBits::kReadable,
+                    [&](EventBits bits) {
+                        EXPECT_TRUE(HasEvent(bits, EventBits::kReadable));
+                        char buf[8];
+                        ssize_t ignored = read(fds[0], buf, sizeof(buf));
+                        (void)ignored;
+                        if (callbacks.fetch_add(1) == 0) {
+                            first.set_value();
+                        }
+                    })
+            .ok());
     EXPECT_GE(watch, 1u);
 
     char byte = 'x';
@@ -187,6 +191,47 @@ TEST(EventLoopTest, PostAfterStopIsRejected) {
     ASSERT_TRUE(loop->Stop().ok());
     auto status = loop->Post([] {});
     EXPECT_EQ(status.code(), StatusCode::kUnavailable);
+}
+
+TEST(EventLoopTest, CancelWaitsForEnteredTimerCallback) {
+    auto loop = MakeLoop();
+    ASSERT_TRUE(loop->Start().ok());
+    std::promise<void> entered, release;
+    auto released = release.get_future().share();
+    auto timer = loop->AddTimer(1ms, [&] {
+        entered.set_value();
+        released.wait();
+    });
+    ASSERT_TRUE(timer.ok());
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    auto cancelled = std::async(std::launch::async,
+                                [&] { return loop->CancelTimer(*timer); });
+    EXPECT_EQ(cancelled.wait_for(10ms), std::future_status::timeout);
+    release.set_value();
+    EXPECT_TRUE(cancelled.get().ok());
+    EXPECT_TRUE(loop->Stop().ok());
+}
+TEST(EventLoopTest, ConcurrentStopsJoinOnceAndAllowRestart) {
+    auto loop = MakeLoop();
+    ASSERT_TRUE(loop->Start().ok());
+    auto first = std::async(std::launch::async, [&] { return loop->Stop(); });
+    auto second = std::async(std::launch::async, [&] { return loop->Stop(); });
+    EXPECT_TRUE(first.get().ok());
+    EXPECT_TRUE(second.get().ok());
+    EXPECT_TRUE(loop->Start().ok());
+    EXPECT_TRUE(loop->Stop().ok());
+}
+TEST(EventLoopTest, LoopThreadStopCanBeJoinedExternally) {
+    auto loop = MakeLoop();
+    ASSERT_TRUE(loop->Start().ok());
+    std::promise<Status> stopped;
+    auto result = stopped.get_future();
+    ASSERT_TRUE(loop->Post([&] { stopped.set_value(loop->Stop()); }).ok());
+    ASSERT_EQ(result.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(result.get().code(), StatusCode::kWouldBlock);
+    EXPECT_TRUE(loop->Stop().ok());
+    EXPECT_TRUE(loop->Start().ok());
+    EXPECT_TRUE(loop->Stop().ok());
 }
 
 }  // namespace

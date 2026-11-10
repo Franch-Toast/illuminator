@@ -157,7 +157,7 @@ jobs:
 
       - name: Build BPF probe and skeleton
         run: |
-          bazel build //src/plugin/sources:on_cpu_profile --config=ebpf \
+          bazel build //src/collectors:on_cpu_profile --config=ebpf \
             --action_env=BPF_BPFTOOL=/usr/local/bin/bpftool
 
   # ===========================================================

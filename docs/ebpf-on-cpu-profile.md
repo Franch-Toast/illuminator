@@ -1,7 +1,7 @@
 # eBPF on-CPU 采样
 
-[返回总览](../README.md)。本文说明 `on_cpu_profile` 插件的工作方式、权限要求、
-输出格式与验证方法。对应的指标插件见 [插件参考](plugin-reference.md)。
+[返回总览](../README.md)。本文说明 `on_cpu_profile` 模块的工作方式、权限要求、
+输出格式与验证方法。对应的指标模块见 [模块参考](module-reference.md)。
 
 ## 1. 目标
 
@@ -22,7 +22,7 @@ perf_event (per target PID) → BPF stack traces → 聚合 HASH
 - 不对全系统 attach，也不依赖 `bpf_get_current_pid_tgid` 之外的全量过滤。
 
 BPF 程序位于
-[`on_cpu_profile.bpf.c`](../src/plugin/sources/on_cpu_profile/on_cpu_profile.bpf.c)，
+[`on_cpu_profile.bpf.c`](../src/collectors/on_cpu_profile/on_cpu_profile.bpf.c)，
 使用 `BPF_PROG_TYPE_PERF_EVENT`：
 
 1. 检查 collection gate；
@@ -37,7 +37,7 @@ LRU/Map 满导致的淘汰会让该栈计数从新基线重新开始。
 
 ## 3. 构建模式
 
-默认构建**不链接 libbpf，也不生成 skeleton**：
+默认 CLI **不链接 libbpf，也不生成 skeleton**。全量构建/测试仍需要 libbpf 开发包来编译公共资源工具和历史 PID map 测试：
 
 ```bash
 bazel build //src/...
@@ -50,7 +50,7 @@ bazel build //src/...
 启用真实后端：
 
 ```bash
-bazel build //src/plugin/sources:on_cpu_profile --config=ebpf
+bazel build //src/collectors:on_cpu_profile --config=ebpf
 ```
 
 `--config=ebpf` 等价于 `--define=illuminator_ebpf=true`，需要
@@ -82,7 +82,8 @@ docker run --rm \
 ## 5. 配置与输出
 
 ```yaml
-plugins:
+api_version: 3
+modules:
   - id: on_cpu
     type: on_cpu_profile
     config:
@@ -91,27 +92,17 @@ plugins:
       user_stacks: true
       kernel_stacks: true
       stack_depth: 127
-  - id: symbolize
-    type: stack_symbolizer
-    config: {resolve_user: true, resolve_kernel: true, demangle: true}
-  - id: folded
-    type: folded_stack
-    config:
-      output: /tmp/on_cpu.folded
-      stack_order: root_first
-      min_count: 1
-
-pipelines:
-  - name: on_cpu_profile
-    source: on_cpu
-    processors: [symbolize]
-    sinks: [folded]
+      symbolizer: {resolve_user: true, resolve_kernel: true, demangle: true}
+    outputs:
+      - id: folded
+        type: folded_stack
+        config: {output: /tmp/on_cpu.folded, stack_order: root_first, min_count: 1}
 ```
 
 CLI 快捷方式：
 
 ```bash
-bazel run //src/cli:illuminator -- profile \
+bazel run //src/cli:illuminator --config=ebpf -- profile \
   --pid 1234 --duration 5 --sample-hz 49 --output /tmp/on_cpu.folded
 ```
 
@@ -132,9 +123,9 @@ comm;root_frame;...;leaf_frame count
 非特权测试（普通 CI 运行）：
 
 ```bash
-bazel test //src/plugin/sources:on_cpu_profile_test
-bazel test //src/plugin/sinks:folded_stack_test
-bazel test //src/plugin/processors:stack_symbolizer_test
+bazel test //src/collectors:on_cpu_profile_test
+bazel test //src/outputs:folded_stack_test
+bazel test //src/processing:stack_symbolizer_test
 ```
 
 这些测试注入 fake 后端与 fixture，覆盖配置校验、`CheckSupport` 错误、
@@ -152,7 +143,7 @@ sudo scripts/ebpf_smoke.sh
 2. 启动一个 CPU 自旋进程；
 3. 构建 `--config=ebpf` 并运行 `profile`；
 4. 断言折叠输出非空、包含 `;` 和计数；
-5. 验证停止、目标进程退出后的 perf/BPF 资源清理。
+5. 检查 CLI 正常结束并清理目标进程；脚本未逐 fd 验证内核资源泄漏。
 
 托管 CI 只执行 `ebpf-build`（生成 skeleton，不加载）和非特权测试；真实
 attach 需要特权环境，故意不放进 GitHub 托管 runner。
@@ -164,4 +155,14 @@ attach 需要特权环境，故意不放进 GitHub 托管 runner。
 - 用户栈依赖 frame pointer 与可读 ELF，完全 stripped 的二进制只能看到地址；
 - 内核符号依赖 `/proc/kallsyms` 权限；
 - 本期不做 DWARF 内联展开、Java/Python 解释器栈展开；
-- 不对不可信插件做进程隔离。
+- 不对不可信模块做进程隔离。
+
+## 8. 模块内顺序与最后窗口
+
+On-CPU 模块拥有采样器和符号化器。工作流先读取累计计数并计算窗口增量，
+保存批次作为续跑进度，再符号化并发布到输出 FIFO；下一个业务事件不能越过它。
+Stop 先等主流程结束，关闭采样 gate，再通过 EndInput 读取最终差分并符号化，
+输出 Flush 排在这些批次后，最后释放 perf/BPF 资源。
+
+符号化中的 ELF/进程映射读取可能较慢，当前仍在 ProcessPool 上执行；
+若后续成为瓶颈，需要显式的分片或异步解析协议，不能简单并发修改同一缓存。

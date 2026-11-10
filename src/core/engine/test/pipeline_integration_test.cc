@@ -1,874 +1,410 @@
-// pipeline_integration_test.cc — Pipeline 端到端集成测试
-// 验证 Source → Processor → Aggregator → Sink 完整数据流。
-// 使用内存 mock 组件，不依赖外部资源。
-
-#include <atomic>
-#include <chrono>
-#include <future>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <thread>
-#include <vector>
-
 #include <gtest/gtest.h>
-
-#include "core/common/config.h"
-#include "core/common/data_batch.h"
-#include "core/engine/infrastructure_manager.h"
-#include "core/engine/pipeline.h"
-#include "core/engine/self_observability.h"
-#include "core/threading/thread_pool.h"
-
+#include <atomic>
+#include <future>
+#include <thread>
+#include <unistd.h>
+#include "src/core/engine/test/test_workflows.h"
 namespace illuminator {
 namespace {
-
-// C++17 不支持 designated initializers，统一用辅助函数构造测试配置。
-EngineConfig MakeEngineConfig(uint32_t collect_threads, uint32_t sink_threads) {
-    EngineConfig config;
-    config.collect_pool_threads = collect_threads;
-    config.sink_pool_threads = sink_threads;
-    return config;
-}
-
-// MockSource: 模拟 Pull 数据源，每次 Collect 返回固定数据。
-class MockSource : public SourcePlugin {
-public:
-    const char* Name() const override { return "mock_source"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t IntervalMs() const override { return 50; }
-
-    StatusOr<DataBatchPtr> Collect() override {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        auto& rec = batch->AddRecord();
-        rec.labels.push_back({batch->InternString("src"), batch->InternString("mock")});
-        rec.SetField(batch->InternString("value"), double{42.0});
-        collect_count_.fetch_add(1, std::memory_order_relaxed);
-        return batch;
-    }
-
-    uint64_t CollectCount() const { return collect_count_.load(); }
-
-private:
-    std::atomic<uint64_t> collect_count_{0};
-};
-
-// MockSink: 模拟 Sink，记录收到的 DataBatch 数量。
-class MockSink : public SinkPlugin {
-public:
-    const char* Name() const override { return "mock_sink"; }
-    const char* Version() const override { return "0.1.0"; }
-
-    Status Write(ConstDataBatchPtr batch) override {
-        if (!batch) return Status::Ok();
-        std::lock_guard<std::mutex> lock(mu_);
-        received_.push_back(batch);
-        write_count_.fetch_add(1, std::memory_order_relaxed);
-        return Status::Ok();
-    }
-
-    uint64_t WriteCount() const { return write_count_.load(); }
-
-    std::vector<ConstDataBatchPtr> Received() {
-        std::lock_guard<std::mutex> lock(mu_);
-        return received_;
-    }
-
-private:
-    std::mutex mu_;
-    std::vector<ConstDataBatchPtr> received_;
-    std::atomic<uint64_t> write_count_{0};
-};
-
-// 测试：基本管道 Source → Sink（无 Processor，无 Aggregator）
-// 验证数据能从 Source 通过 channel 到达 Sink。
-TEST(PipelineIntegrationTest, BasicSourceToSinkDataFlow) {
-    Pipeline pipe("test_basic");
-
-    auto source = std::make_unique<MockSource>();
-    pipe.SetSource(std::move(source));
-
-    auto sink = std::make_unique<MockSink>();
-    auto* sink_ptr = sink.get();
-    pipe.AddSink(std::move(sink));
-
-    ASSERT_TRUE(pipe.Start().ok());
-    EXPECT_TRUE(pipe.IsRunning());
-
-    auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    auto& rec = batch->AddRecord();
-    rec.SetField(batch->InternString("x"), double{1.0});
-    pipe.Enqueue(batch);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-    ASSERT_TRUE(pipe.Stop().ok());
-    EXPECT_FALSE(pipe.IsRunning());
-
-    EXPECT_GT(sink_ptr->WriteCount(), 0u);
-    EXPECT_GT(pipe.BatchesProcessed(), 0u);
-}
-
-// 测试：Pipeline 含 Processor 链
-// 验证数据经过 PassthroughProcessor 后到达 Sink。
-TEST(PipelineIntegrationTest, ProcessorChainIsAppliedBeforeSink) {
-    Pipeline pipe("test_proc");
-
-    auto source = std::make_unique<MockSource>();
-    pipe.SetSource(std::move(source));
-
-    auto sink = std::make_unique<MockSink>();
-    auto* sink_ptr = sink.get();
-    pipe.AddSink(std::move(sink));
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    auto& rec = batch->AddRecord();
-    rec.SetField(batch->InternString("y"), int64_t{99});
-    pipe.Enqueue(batch);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-    ASSERT_TRUE(pipe.Stop().ok());
-
-    auto received = sink_ptr->Received();
-    ASSERT_GT(received.size(), 0u);
-}
-
-// 测试：Pipeline Start 无 Source 应返回错误。
-TEST(PipelineIntegrationTest, StartWithoutSourceReturnsError) {
-    Pipeline pipe("no_source");
-    auto sink = std::make_unique<MockSink>();
-    pipe.AddSink(std::move(sink));
-
-    auto status = pipe.Start();
-    EXPECT_FALSE(status.ok());
-    EXPECT_EQ(status.code(), StatusCode::kInvalidArgument);
-}
-
-// 测试：Pipeline Start 无 Sink 应返回错误。
-TEST(PipelineIntegrationTest, StartWithoutSinkReturnsError) {
-    Pipeline pipe("no_sink");
-    auto source = std::make_unique<MockSource>();
-    pipe.SetSource(std::move(source));
-
-    auto status = pipe.Start();
-    EXPECT_FALSE(status.ok());
-    EXPECT_EQ(status.code(), StatusCode::kInvalidArgument);
-}
-
-// 测试：空/nullptr batch Enqueue 不崩溃。
-TEST(PipelineIntegrationTest, EnqueueNullAndEmptyBatchDoesNotCrash) {
-    Pipeline pipe("test_null_enq");
-    pipe.SetSource(std::make_unique<MockSource>());
-    pipe.AddSink(std::make_unique<MockSink>());
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    pipe.Enqueue(nullptr);
-    pipe.Enqueue(std::make_shared<DataBatch>());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    ASSERT_TRUE(pipe.Stop().ok());
-}
-
-// 测试：InjectFlush 到管道不崩溃。
-TEST(PipelineIntegrationTest, InjectFlushDoesNotCrash) {
-    Pipeline pipe("test_flush");
-    pipe.SetSource(std::make_unique<MockSource>());
-    pipe.AddSink(std::make_unique<MockSink>());
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    pipe.InjectFlush();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    ASSERT_TRUE(pipe.Stop().ok());
-}
-
-// 测试：Pipeline 统计计数器初始值和更新。
-TEST(PipelineIntegrationTest, StatisticsCountersTrackProcessing) {
-    Pipeline pipe("test_stats");
-    pipe.SetSource(std::make_unique<MockSource>());
-
-    auto sink = std::make_unique<MockSink>();
-    pipe.AddSink(std::move(sink));
-
-    EXPECT_EQ(pipe.BatchesProcessed(), 0u);
-    EXPECT_EQ(pipe.RecordsProcessed(), 0u);
-    EXPECT_EQ(pipe.ErrorCount(), 0u);
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    batch->AddRecord();
-    batch->AddRecord();
-    pipe.Enqueue(batch);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    ASSERT_TRUE(pipe.Stop().ok());
-
-    EXPECT_GT(pipe.BatchesProcessed(), 0u);
-    EXPECT_GT(pipe.RecordsProcessed(), 0u);
-}
-
-// 测试：Channel 统计接口可正常访问。
-TEST(PipelineIntegrationTest, ChannelStatisticsAccessible) {
-    Pipeline pipe("test_chan_stats");
-    pipe.SetSource(std::make_unique<MockSource>());
-    pipe.AddSink(std::make_unique<MockSink>());
-
-    EXPECT_EQ(pipe.ChannelEnqueued(), 0u);
-    EXPECT_EQ(pipe.ChannelDequeued(), 0u);
-    EXPECT_EQ(pipe.ChannelDropped(), 0u);
-    EXPECT_GT(pipe.ChannelCapacity(), 0u);
-    EXPECT_EQ(pipe.ChannelSize(), 0u);
-    EXPECT_FALSE(pipe.ChannelBackpressured());
-}
-
-// 测试：EngineConfig channel.size 经 InfrastructureManager 传递到 Pipeline。
-TEST(PipelineIntegrationTest, ChannelConfigFromEngineConfig) {
-    auto& infra = InfrastructureManager::Instance();
-    if (infra.IsStarted()) {
-        ASSERT_TRUE(infra.Stop().ok());
-    }
-
-    EngineConfig config;
-    config.channel.size = "large";
-    config.collect_pool_threads = 1;
-    config.sink_pool_threads = 1;
-    ASSERT_TRUE(infra.Start(config).ok());
-
-    const auto& ch = infra.GetChannelConfig();
-    auto pipe = std::make_unique<Pipeline>(
-        "test_channel_config",
-        ResolveChannelCapacity(ch.size),
-        ResolveDropPolicy(ch.drop_policy),
-        ch.backpressure_high,
-        ch.backpressure_low);
-
-    EXPECT_EQ(ch.size, "large");
-    EXPECT_EQ(pipe->ChannelCapacity(), 16384u);
-
-    ASSERT_TRUE(infra.Stop().ok());
-}
-
-// 测试：RunProcessors 直接执行 Processor 链（不经过异步通道）。
-TEST(PipelineIntegrationTest, RunProcessorsDirectlyAppliesProcessorChain) {
-    Pipeline pipe("test_run_proc");
-    pipe.SetSource(std::make_unique<MockSource>());
-    pipe.AddSink(std::make_unique<MockSink>());
-
-    auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    batch->AddRecord();
-
-    auto result = pipe.RunProcessors(batch);
-    ASSERT_TRUE(result.ok());
-    EXPECT_EQ(result.value(), batch);
-}
-
-// MockEventSource: 模拟产生 ring buffer 事件的 eBPF 数据源
-class MockEventSource : public SourcePlugin {
-public:
-    const char* Name() const override { return "mock_event_source"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t IntervalMs() const override { return 50; }
-
-    StatusOr<DataBatchPtr> Collect() override {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kProfile);
-        auto& s = batch->AddStackSample();
-        s.pid = 1234;
-        s.tid = 1234;
-        s.count = 1;
-        collect_count_.fetch_add(1, std::memory_order_relaxed);
-        return batch;
-    }
-
-    uint64_t CollectCount() const { return collect_count_.load(); }
-
-private:
-    std::atomic<uint64_t> collect_count_{0};
-};
-
-// 测试：事件源通过 Pipeline + TimerWheel 工作
-TEST(PipelineIntegrationTest, EventSourceWorksWithCollect) {
-    auto& infra = InfrastructureManager::Instance();
-    if (!infra.IsStarted()) {
-        infra.Start(MakeEngineConfig(1, 2));
-    }
-
-    auto pipe = std::make_unique<Pipeline>("test_event_source");
-    pipe->SetSource(std::make_unique<MockEventSource>());
-
-    auto sink = std::make_unique<MockSink>();
-    auto* sink_ptr = sink.get();
-    pipe->AddSink(std::move(sink));
-    pipe->SetSinkPool(infra.GetSinkPool());
-
-    ASSERT_TRUE(pipe->Start().ok());
-
-    auto* src = pipe->GetSource();
-    for (int i = 0; i < 5; ++i) {
-        auto result = src->Collect();
-        if (result.ok()) pipe->Enqueue(std::move(result.value()));
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    pipe->Stop();
-
-    EXPECT_GT(sink_ptr->WriteCount(), 0u);
-}
-
-// 测试：多个 Pipeline 可以独立启动
-TEST(PipelineIntegrationTest, MultiplePipelinesStartIndependently) {
-    auto& infra = InfrastructureManager::Instance();
-    if (!infra.IsStarted()) {
-        infra.Start(MakeEngineConfig(1, 2));
-    }
-
-    auto create_pipeline = [&](const std::string& name) {
-        auto pipe = std::make_unique<Pipeline>(name);
-        pipe->SetSource(std::make_unique<MockEventSource>());
-        pipe->AddSink(std::make_unique<MockSink>());
-        pipe->SetSinkPool(infra.GetSinkPool());
-        return pipe;
+using namespace test;
+TEST(PipelineIntegrationTest, DirectCallsSerialAndOrdered) {
+    CapturedOutput output;
+    Pipeline p("ordered");
+    auto first = std::make_shared<Node>();
+    auto second = std::make_shared<Node>();
+    std::thread::id previous;
+    uint64_t previous_turn = 0;
+    std::atomic<int> active{0};
+    first->fn = [&](const TestEvent& e, WorkflowOutput& o) {
+        if (e.kind != WorkflowEventKind::kData)
+            return Status::Ok();
+        EXPECT_EQ(active.fetch_add(1), 0);
+        previous = std::this_thread::get_id();
+        previous_turn = p.GetSnapshot().turns;
+        active.fetch_sub(1);
+        return o.Emit(e.MutableData());
     };
-
-    auto p1 = create_pipeline("evt_1");
-    auto p2 = create_pipeline("evt_2");
-    auto p3 = create_pipeline("evt_3");
-
-    ASSERT_TRUE(p1->Start().ok());
-    ASSERT_TRUE(p2->Start().ok());
-    ASSERT_TRUE(p3->Start().ok());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    p1->Stop();
-    p2->Stop();
-    p3->Stop();
+    second->fn = [&](const TestEvent& e, WorkflowOutput& o) {
+        if (e.kind != WorkflowEventKind::kData)
+            return Status::Ok();
+        if (p.GetSnapshot().turns == previous_turn) {
+            EXPECT_EQ(previous, std::this_thread::get_id());
+        }
+        return o.Emit(e.MutableData());
+    };
+    auto business = std::make_shared<Workflow>();
+    business->run = [first, second](const WorkflowEvent& e, WorkflowProgress&,
+                                    WorkflowOutput& out) {
+        WorkflowOutput intermediate;
+        auto st = first->Execute(TestEvent(e), intermediate);
+        if (!st.ok())
+            return st;
+        for (auto& b : intermediate.Take()) {
+            st = second->Execute(TestEvent(WorkflowEvent::Data(std::move(b))),
+                                 out);
+            if (!st.ok())
+                return st;
+        }
+        return Status::Ok();
+    };
+    ASSERT_TRUE(p.BindWorkflow("business", business).ok());
+    ASSERT_TRUE(p.AddSink("out", output.Sink()).ok());
+    ASSERT_TRUE(p.Start().ok());
+    for (int i = 0; i < 30; ++i)
+        ASSERT_TRUE(p.Enqueue(Batch(i)).ok());
+    ASSERT_TRUE(p.Stop().ok());
+    ASSERT_EQ(output.sequence.size(), 30u);
+    for (size_t i = 0; i < output.sequence.size(); ++i)
+        EXPECT_EQ(output.sequence[i], i);
+    EXPECT_TRUE(output.read_only);
+    EXPECT_EQ(output.ends, 1u);
 }
-
-// =========================================================================
-// 新增 Mock 组件（用于扩展集成测试场景）
-// =========================================================================
-
-// ReconfigurableSource — 记录 Reconfigure 调用和参数
-// 场景 3: Reconfigure 动态修改参数 + 验证 Source 收到
-class ReconfigurableSource : public SourcePlugin {
-public:
-    const char* Name() const override { return "reconfig_source"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t IntervalMs() const override { return 50; }
-
-    StatusOr<DataBatchPtr> Collect() override {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        batch->AddRecord().SetField(batch->InternString("v"), double{1.0});
-        return batch;
-    }
-
-    Status Reconfigure(const ConfigValue& params) override {
-        reconfigure_count_.fetch_add(1, std::memory_order_relaxed);
-        last_interval_ms_.store(params["interval_ms"].AsInt(IntervalMs()));
-        return Status::Ok();
-    }
-
-    uint64_t ReconfigureCount() const { return reconfigure_count_.load(); }
-    int64_t LastIntervalMs() const { return last_interval_ms_.load(); }
-
-private:
-    std::atomic<uint64_t> reconfigure_count_{0};
-    std::atomic<int64_t> last_interval_ms_{0};
-};
-
-// BackpressureSource — 记录 OnBackpressure 调用
-// 场景 6: 反压触发 + 验证 Source OnBackpressure 被调用
-class BackpressureSource : public SourcePlugin {
-public:
-    const char* Name() const override { return "bp_source"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t IntervalMs() const override { return 50; }
-
-    StatusOr<DataBatchPtr> Collect() override {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        batch->AddRecord();
-        return batch;
-    }
-
-    void OnBackpressure(bool active) override {
-        if (active) {
-            bp_active_count_.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            bp_clear_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-
-    uint64_t BpActiveCount() const { return bp_active_count_.load(); }
-    uint64_t BpClearCount() const { return bp_clear_count_.load(); }
-
-private:
-    std::atomic<uint64_t> bp_active_count_{0};
-    std::atomic<uint64_t> bp_clear_count_{0};
-};
-
-// MockAggregator — 缓冲数据，仅在 Flush 时输出（模拟时间窗口聚合器）
-class MockAggregator : public AggregatorPlugin {
-public:
-    explicit MockAggregator(uint32_t flush_interval_ms = 100)
-        : flush_interval_ms_(flush_interval_ms) {}
-
-    const char* Name() const override { return "mock_aggregator"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t FlushIntervalMs() const override { return flush_interval_ms_; }
-
-    Status Add(DataBatchPtr batch) override {
-        if (batch && !batch->Empty()) {
-            buffered_.push_back(std::move(batch));
-        }
-        return Status::Ok();
-    }
-
-    StatusOr<std::vector<DataBatchPtr>> Flush() override {
-        flush_count_.fetch_add(1, std::memory_order_relaxed);
-        std::vector<DataBatchPtr> out = std::move(buffered_);
-        buffered_.clear();
-        return out;
-    }
-
-    uint64_t FlushCount() const { return flush_count_.load(); }
-
-private:
-    uint32_t flush_interval_ms_;
-    std::vector<DataBatchPtr> buffered_;
-    std::atomic<uint64_t> flush_count_{0};
-};
-
-// SlowSink — 每次写入时 sleep，用于触发反压和丢弃
-class SlowSink : public SinkPlugin {
-public:
-    const char* Name() const override { return "slow_sink"; }
-    const char* Version() const override { return "0.1.0"; }
-
-    explicit SlowSink(int delay_ms = 100) : delay_ms_(delay_ms) {}
-
-    Status Write(ConstDataBatchPtr batch) override {
-        if (!batch) return Status::Ok();
-        write_count_.fetch_add(1, std::memory_order_relaxed);
-        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
-        return Status::Ok();
-    }
-
-    uint64_t WriteCount() const { return write_count_.load(); }
-
-private:
-    int delay_ms_;
-    std::atomic<uint64_t> write_count_{0};
-};
-
-// TaggedSource — 生成带标签的数据，用于多 Pipeline 隔离测试
-class TaggedSource : public SourcePlugin {
-public:
-    explicit TaggedSource(std::string tag) : tag_(std::move(tag)) {}
-
-    const char* Name() const override { return "tagged_source"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t IntervalMs() const override { return 50; }
-
-    StatusOr<DataBatchPtr> Collect() override {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        auto& rec = batch->AddRecord();
-        rec.labels.push_back(
-            {batch->InternString("tag"), batch->InternString(tag_)});
-        rec.SetField(batch->InternString("value"), double{1.0});
-        return batch;
-    }
-
-private:
-    std::string tag_;
-};
-
-// TagCheckingSink — 检查收到的数据标签，验证隔离性
-class TagCheckingSink : public SinkPlugin {
-public:
-    explicit TagCheckingSink(std::string expected_tag)
-        : expected_tag_(std::move(expected_tag)) {}
-
-    const char* Name() const override { return "tag_check_sink"; }
-    const char* Version() const override { return "0.1.0"; }
-
-    Status Write(ConstDataBatchPtr batch) override {
-        if (!batch) return Status::Ok();
-        write_count_.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& rec : batch->records()) {
-            for (const auto& label : rec.labels) {
-                std::string key(label.key);
-                std::string val(label.value);
-                if (key == "tag" && val != expected_tag_) {
-                    foreign_count_.fetch_add(1, std::memory_order_relaxed);
+TEST(PipelineIntegrationTest, BusinessWindowFlushesDataBeforeOutputMarker) {
+    CapturedOutput output;
+    Pipeline p("aggregate");
+    auto aggregate = [] {
+        auto total = std::make_shared<uint64_t>(0);
+        return std::make_shared<Node>(
+            [total](const TestEvent& e, WorkflowOutput& o) {
+                if (e.kind == WorkflowEventKind::kData) {
+                    *total += e.Data()->sequence();
+                    return Status::Ok();
                 }
-            }
-        }
-        return Status::Ok();
-    }
-
-    uint64_t WriteCount() const { return write_count_.load(); }
-    uint64_t ForeignCount() const { return foreign_count_.load(); }
-
-private:
-    std::string expected_tag_;
-    std::atomic<uint64_t> write_count_{0};
-    std::atomic<uint64_t> foreign_count_{0};
-};
-
-// PausableSource — 支持 PauseCollection/ResumeCollection 的数据源
-class PausableSource : public SourcePlugin {
-public:
-    const char* Name() const override { return "pausable_source"; }
-    const char* Version() const override { return "0.1.0"; }
-    uint32_t IntervalMs() const override { return 50; }
-
-    StatusOr<DataBatchPtr> Collect() override {
-        if (paused_) return std::make_shared<DataBatch>(DataBatch::Type::kProfile);
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kProfile);
-        auto& s = batch->AddStackSample();
-        s.pid = 1234;
-        s.tid = 1234;
-        s.count = 1;
-        collect_count_.fetch_add(1, std::memory_order_relaxed);
-        return batch;
-    }
-
-    Status PauseCollection() override { paused_ = true; return Status::Ok(); }
-    Status ResumeCollection() override { paused_ = false; return Status::Ok(); }
-
-    uint64_t CollectCount() const { return collect_count_.load(); }
-    bool IsPaused() const { return paused_.load(); }
-
-private:
-    std::atomic<bool> paused_{false};
-    std::atomic<uint64_t> collect_count_{0};
-};
-
-class CollectDriver {
-public:
-    CollectDriver(Pipeline* pipe, uint32_t interval_ms = 0)
-        : pipe_(pipe), running_(true) {
-        if (interval_ms == 0 && pipe->GetSource()) {
-            interval_ms = pipe->GetSource()->IntervalMs();
-        }
-        if (interval_ms == 0) interval_ms = 50;
-        thread_ = std::thread([this, interval_ms] {
-            while (running_.load(std::memory_order_relaxed)) {
-                if (auto* src = pipe_->GetSource()) {
-                    auto result = src->Collect();
-                    if (result.ok() && result.value() && !result.value()->Empty()) {
-                        pipe_->Enqueue(std::move(result.value()));
-                    }
+                if ((e.kind == WorkflowEventKind::kFlush ||
+                     e.kind == WorkflowEventKind::kEndInput) &&
+                    *total) {
+                    auto batch = Batch(*total);
+                    *total = 0;
+                    return o.Emit(batch);
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+                return Status::Ok();
+            });
+    };
+    ASSERT_TRUE(p.BindWorkflow("a", aggregate()).ok());
+    ASSERT_TRUE(p.AddSink("out", output.Sink()).ok());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(p.Enqueue(Batch(2)).ok());
+    ASSERT_TRUE(p.Enqueue(Batch(3)).ok());
+    ASSERT_TRUE(p.InjectFlush().ok());
+    ASSERT_TRUE(p.Enqueue(Batch(7)).ok());
+    ASSERT_TRUE(p.Stop().ok());
+    EXPECT_EQ(output.sequence, (std::vector<uint64_t>{5, 7}));
+    EXPECT_EQ(output.flushes, 2u);
+    EXPECT_EQ(output.ends, 1u);
+}
+TEST(PipelineIntegrationTest, SlowCollectionCannotBeOvertakenByFlush) {
+    Gate gate;
+    CapturedOutput output;
+    std::vector<std::string> order;
+    Pipeline p("collection");
+    auto input =
+        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
+            if (e.kind == WorkflowEventKind::kTimer) {
+                gate.Enter();
+                order.push_back("collect");
+                return o.Emit(Batch());
             }
+            if (e.kind == WorkflowEventKind::kFlush)
+                order.push_back("flush");
+            return Status::Ok();
         });
-    }
-    ~CollectDriver() { Stop(); }
-    void Stop() {
-        running_.store(false, std::memory_order_relaxed);
-        if (thread_.joinable()) thread_.join();
-    }
-private:
-    Pipeline* pipe_;
-    std::atomic<bool> running_;
-    std::thread thread_;
-};
-
-// =========================================================================
-// 场景 2: 动态 AddSinkRuntime + 验证新 Sink 开始接收
-// =========================================================================
-TEST(PipelineIntegrationTest, DynamicAddSinkRuntimeReceivesData) {
-    Pipeline pipe("test_dynamic_add_int");
-    pipe.SetSource(std::make_unique<MockSource>());
-
-    auto sink1 = std::make_unique<MockSink>();
-    auto* sink1_ptr = sink1.get();
-    pipe.AddSink(std::move(sink1));
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    auto batch1 = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    batch1->AddRecord();
-    pipe.Enqueue(batch1);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    EXPECT_GT(sink1_ptr->WriteCount(), 0u);
-
-    // 动态添加第二个 Sink
-    auto sink2 = std::make_unique<MockSink>();
-    auto* sink2_ptr = sink2.get();
-    ASSERT_TRUE(pipe.AddSinkRuntime(std::move(sink2)).ok());
-
-    auto batch2 = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    batch2->AddRecord();
-    pipe.Enqueue(batch2);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    ASSERT_TRUE(pipe.Stop().ok());
-
-    EXPECT_GT(sink1_ptr->WriteCount(), 0u);
-    EXPECT_GT(sink2_ptr->WriteCount(), 0u);
+    Assemble(p, input, output.Sink());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(
+        p.Trigger("input", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+    EXPECT_TRUE(gate.Wait());
+    EXPECT_TRUE(p.InjectFlush().ok());
+    gate.Open();
+    ASSERT_TRUE(p.Stop().ok());
+    EXPECT_EQ(order, (std::vector<std::string>{"collect", "flush"}));
 }
-
-// =========================================================================
-// 场景 3: Reconfigure 动态修改参数 + 验证 Source 收到
-// =========================================================================
-TEST(PipelineIntegrationTest, ReconfigureParamsReachSource) {
-    Pipeline pipe("test_reconfig_int");
-    auto source = std::make_unique<ReconfigurableSource>();
-    auto* source_ptr = source.get();
-    pipe.SetSource(std::move(source));
-    pipe.AddSink(std::make_unique<MockSink>());
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    ConfigValue params;
-    params.Set("interval_ms", int64_t{250});
-
-    auto status = pipe.Reconfigure(params);
-    EXPECT_TRUE(status.ok()) << status.message();
-
-    EXPECT_EQ(source_ptr->ReconfigureCount(), 1u);
-    EXPECT_EQ(source_ptr->LastIntervalMs(), 250);
-
-    ASSERT_TRUE(pipe.Stop().ok());
+TEST(PipelineIntegrationTest, IndependentPipelinesExecuteInParallel) {
+    Gate one, two;
+    CapturedOutput out1, out2;
+    auto pool = std::make_shared<ThreadPool>(2);
+    Pipeline a("a"), b("b");
+    auto block = [](Gate& gate) {
+        return std::make_shared<Node>(
+            [&gate](const TestEvent& e, WorkflowOutput& o) {
+                if (e.kind == WorkflowEventKind::kData) {
+                    gate.Enter();
+                    return o.Emit(e.MutableData());
+                }
+                return Status::Ok();
+            });
+    };
+    Assemble(a, block(one), out1.Sink());
+    Assemble(b, block(two), out2.Sink());
+    a.SetProcessPool(pool);
+    b.SetProcessPool(pool);
+    ASSERT_TRUE(a.Start().ok());
+    ASSERT_TRUE(b.Start().ok());
+    EXPECT_TRUE(a.Enqueue(Batch()).ok());
+    EXPECT_TRUE(b.Enqueue(Batch()).ok());
+    EXPECT_TRUE(one.Wait());
+    EXPECT_TRUE(two.Wait());
+    one.Open();
+    two.Open();
+    EXPECT_TRUE(a.Stop().ok());
+    EXPECT_TRUE(b.Stop().ok());
 }
-
-// =========================================================================
-// 场景 4: Pause/Resume 状态切换 + 验证数据流中断/恢复
-// =========================================================================
-TEST(PipelineIntegrationTest, PauseResumeStopsAndResumesDataFlow) {
-    auto& infra = InfrastructureManager::Instance();
-    if (!infra.IsStarted()) {
-        infra.Start(MakeEngineConfig(1, 2));
+TEST(PipelineIntegrationTest,
+     LongChainYieldsAndResumesWithoutReplayingActions) {
+    CapturedOutput output;
+    Pipeline p("long");
+    std::vector<int> counts(32);
+    auto workflow = std::make_shared<Node>();
+    workflow->continuation = [&](const WorkflowEvent& e,
+                                 WorkflowProgress& progress,
+                                 WorkflowOutput& out) {
+        if (e.kind != WorkflowEventKind::kData)
+            return Status::Ok();
+        ++counts[progress.stage++];
+        if (progress.stage < counts.size()) {
+            progress.Yield();
+            return Status::Ok();
+        }
+        return out.Emit(e.MutableData());
+    };
+    ASSERT_TRUE(p.BindWorkflow("business", workflow).ok());
+    ASSERT_TRUE(p.AddSink("out", output.Sink()).ok());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(p.Enqueue(Batch(42)).ok());
+    ASSERT_TRUE(p.Stop().ok());
+    for (int n : counts)
+        EXPECT_EQ(n, 1);
+    EXPECT_EQ(output.sequence, (std::vector<uint64_t>{42}));
+    EXPECT_GT(p.GetSnapshot().turns, 4u);
+}
+// 续跑跨 turn 后，后续采集与 Flush 仍不能越过第一事件的最后一个阶段。
+TEST(PipelineIntegrationTest, ContinuationCompletesBeforeFollowingEvents) {
+    Pipeline p("continuation-order");
+    CapturedOutput captured;
+    std::vector<int> order;
+    auto workflow = std::make_shared<Workflow>();
+    workflow->run = [&](const WorkflowEvent& e, WorkflowProgress& progress,
+                        WorkflowOutput& out) {
+        if (e.kind == WorkflowEventKind::kData) {
+            order.push_back(int(e.Data()->sequence() * 100 + progress.stage));
+            if (++progress.stage < 12) {
+                progress.Yield();
+                return Status::Ok();
+            }
+            return out.Emit(e.MutableData());
+        }
+        if (e.kind == WorkflowEventKind::kFlush)
+            order.push_back(999);
+        return Status::Ok();
+    };
+    Assemble(p, workflow, captured.Sink());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(p.Enqueue(Batch(1)).ok());
+    ASSERT_TRUE(p.Enqueue(Batch(2)).ok());
+    ASSERT_TRUE(p.InjectFlush().ok());
+    ASSERT_TRUE(p.Stop().ok());
+    ASSERT_EQ(order.size(), 25u);
+    for (int i = 0; i < 12; ++i) {
+        EXPECT_EQ(order[i], 100 + i);
+        EXPECT_EQ(order[i + 12], 200 + i);
     }
-
-    auto pipe = std::make_unique<Pipeline>("test_pause_resume_int");
-    pipe->SetSource(std::make_unique<PausableSource>());
-    auto sink = std::make_unique<MockSink>();
-    auto* sink_ptr = sink.get();
-    pipe->AddSink(std::move(sink));
-    pipe->SetSinkPool(infra.GetSinkPool());
-
-    ASSERT_TRUE(pipe->Start().ok());
-    CollectDriver driver(pipe.get());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    uint64_t count_before = sink_ptr->WriteCount();
-    EXPECT_GT(count_before, 0u);
-
-    // 暂停采集
-    auto* src = pipe->GetSource();
-    ASSERT_TRUE(src->PauseCollection().ok());
-    EXPECT_TRUE(static_cast<PausableSource*>(src)->IsPaused());
-
-    uint64_t count_at_pause = sink_ptr->WriteCount();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    uint64_t count_during_pause = sink_ptr->WriteCount();
-    EXPECT_EQ(count_during_pause, count_at_pause)
-        << "Data should not flow while paused";
-
-    // 恢复采集
-    ASSERT_TRUE(src->ResumeCollection().ok());
-    EXPECT_FALSE(static_cast<PausableSource*>(src)->IsPaused());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    uint64_t count_after = sink_ptr->WriteCount();
-    EXPECT_GT(count_after, count_during_pause);
-
-    driver.Stop();
-    pipe->Stop();
+    EXPECT_EQ(order.back(), 999);
+    EXPECT_EQ(captured.sequence, (std::vector<uint64_t>{1, 2}));
 }
-
-// =========================================================================
-// 场景 5: 多 Pipeline 并行运行不互相干扰
-// =========================================================================
-TEST(PipelineIntegrationTest, MultiplePipelinesDoNotInterfere) {
-    auto& infra = InfrastructureManager::Instance();
-    if (!infra.IsStarted()) {
-        infra.Start(MakeEngineConfig(2, 4));
-    }
-
-    auto pipe1 = std::make_unique<Pipeline>("test_isolation_A");
-    pipe1->SetSource(std::make_unique<TaggedSource>("pipeline_A"));
-    auto sink1 = std::make_unique<TagCheckingSink>("pipeline_A");
-    auto* sink1_ptr = sink1.get();
-    pipe1->AddSink(std::move(sink1));
-    pipe1->SetSinkPool(infra.GetSinkPool());
-
-    auto pipe2 = std::make_unique<Pipeline>("test_isolation_B");
-    pipe2->SetSource(std::make_unique<TaggedSource>("pipeline_B"));
-    auto sink2 = std::make_unique<TagCheckingSink>("pipeline_B");
-    auto* sink2_ptr = sink2.get();
-    pipe2->AddSink(std::move(sink2));
-    pipe2->SetSinkPool(infra.GetSinkPool());
-
-    ASSERT_TRUE(pipe1->Start().ok());
-    ASSERT_TRUE(pipe2->Start().ok());
-
-    auto batch_a = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    auto& rec_a = batch_a->AddRecord();
-    rec_a.labels.push_back(
-        {batch_a->InternString("tag"), batch_a->InternString("pipeline_A")});
-    rec_a.SetField(batch_a->InternString("v"), double{1.0});
-    pipe1->Enqueue(batch_a);
-
-    auto batch_b = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    auto& rec_b = batch_b->AddRecord();
-    rec_b.labels.push_back(
-        {batch_b->InternString("tag"), batch_b->InternString("pipeline_B")});
-    rec_b.SetField(batch_b->InternString("v"), double{2.0});
-    pipe2->Enqueue(batch_b);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-    pipe1->Stop();
-    pipe2->Stop();
-
-    EXPECT_GT(sink1_ptr->WriteCount(), 0u);
-    EXPECT_GT(sink2_ptr->WriteCount(), 0u);
-    // 各自只收到自己 Pipeline 的数据
-    EXPECT_EQ(sink1_ptr->ForeignCount(), 0u);
-    EXPECT_EQ(sink2_ptr->ForeignCount(), 0u);
+TEST(PipelineIntegrationTest, MultipleOutputsAreDepthFirst) {
+    CapturedOutput output;
+    Pipeline p("fanout");
+    auto node =
+        std::make_shared<Node>([](const TestEvent& e, WorkflowOutput& o) {
+            if (e.kind != WorkflowEventKind::kData)
+                return Status::Ok();
+            auto s = o.Emit(Batch(e.Data()->sequence() * 10));
+            if (!s.ok())
+                return s;
+            return o.Emit(Batch(e.Data()->sequence() * 10 + 1));
+        });
+    Assemble(p, node, output.Sink());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(p.Enqueue(Batch(1)).ok());
+    ASSERT_TRUE(p.Enqueue(Batch(2)).ok());
+    ASSERT_TRUE(p.Stop().ok());
+    EXPECT_EQ(output.sequence, (std::vector<uint64_t>{10, 11, 20, 21}));
 }
-
-// =========================================================================
-// 场景 6: 反压触发 + 验证 Source OnBackpressure 被调用
-// =========================================================================
-TEST(PipelineIntegrationTest, BackpressureTriggersSourceCallback) {
-    // 小 channel + 慢 sink → channel 填满 → 反压触发
-    Pipeline pipe("test_bp_int", 8);  // capacity=8, bp_high=0.8 → bp at ~7
-    auto source = std::make_unique<BackpressureSource>();
-    auto* source_ptr = source.get();
-    pipe.SetSource(std::move(source));
-    pipe.AddSink(std::make_unique<SlowSink>(50));  // 50ms per write
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    // 快速注入大量数据，填满 channel
-    for (int i = 0; i < 30; ++i) {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        batch->AddRecord();
-        pipe.Enqueue(batch);
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    // OnBackpressure(true) 应该被调用
-    EXPECT_GT(source_ptr->BpActiveCount(), 0u);
-    EXPECT_GT(pipe.ChannelBackpressureEvents(), 0u);
-
-    // 等待数据排空
-    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-
-    ASSERT_TRUE(pipe.Stop().ok());
+TEST(PipelineIntegrationTest, CapacityWaitWakesWithoutDroppingWork) {
+    Gate gate;
+    CapturedOutput output;
+    ThreadPool::Options options;
+    options.threads = 1;
+    options.max_in_flight = 1;
+    auto pool = std::make_shared<ThreadPool>(options);
+    auto held = pool->Submit([&] { gate.Enter(); });
+    EXPECT_TRUE(gate.Wait());
+    Pipeline p("waiting");
+    Assemble(p, std::make_shared<Node>(), output.Sink());
+    p.SetProcessPool(pool);
+    EXPECT_TRUE(p.Start().ok());
+    EXPECT_TRUE(p.Enqueue(Batch(9)).ok());
+    EXPECT_EQ(p.GetSnapshot().scheduling, "waiting");
+    gate.Open();
+    held.get();
+    ASSERT_TRUE(p.Stop().ok());
+    EXPECT_EQ(output.sequence, (std::vector<uint64_t>{9}));
 }
-
-// =========================================================================
-// 场景 7: Channel 满时数据丢弃 + 统计正确
-// =========================================================================
-TEST(PipelineIntegrationTest, ChannelFullDropsDataAndUpdatesStats) {
-    // 极小 channel + 慢 sink → 数据被丢弃
-    Pipeline pipe("test_drop_int", 4);  // capacity=4
-    pipe.SetSource(std::make_unique<MockSource>());
-    pipe.AddSink(std::make_unique<SlowSink>(100));  // 100ms per write
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    // 快速注入超过 channel 容量的数据
-    for (int i = 0; i < 30; ++i) {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        batch->AddRecord();
-        pipe.Enqueue(batch);
-    }
-
-    // 应该有数据被丢弃
-    EXPECT_GT(pipe.ChannelDropped(), 0u);
-    EXPECT_GT(pipe.ChannelEnqueued(), 0u);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    ASSERT_TRUE(pipe.Stop().ok());
+TEST(PipelineIntegrationTest, FaultStopsAdmissionAndPreservesError) {
+    CapturedOutput output;
+    Pipeline p("fault");
+    Assemble(p, std::make_shared<Node>([](const TestEvent& e, WorkflowOutput&) {
+                 if (e.kind == WorkflowEventKind::kData)
+                     throw std::runtime_error("bad node");
+                 return Status::Ok();
+             }),
+             output.Sink());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(p.Enqueue(Batch()).ok());
+    ASSERT_TRUE(p.WaitIdle());
+    EXPECT_FALSE(p.Enqueue(Batch()).ok());
+    EXPECT_EQ(p.GetSnapshot().lifecycle, "failed");
+    EXPECT_NE(p.GetSnapshot().last_error.find("bad node"), std::string::npos);
+    EXPECT_TRUE(p.Stop().ok());
 }
-
-// =========================================================================
-// FlushSentinel — 控制消息驱动 Aggregator 输出窗口
-// =========================================================================
-TEST(PipelineIntegrationTest, FlushSentinelFlushesAggregator) {
-    constexpr uint32_t kFlushIntervalMs = 100;
-    Pipeline pipe("test_force_flush");
-
-    pipe.SetSource(std::make_unique<MockSource>());
-    pipe.SetAggregator(std::make_unique<MockAggregator>(kFlushIntervalMs));
-
-    auto sink = std::make_unique<MockSink>();
-    auto* sink_ptr = sink.get();
-    pipe.AddSink(std::move(sink));
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-    batch->AddRecord().SetField(batch->InternString("v"), double{1.0});
-    pipe.Enqueue(batch);
-
-    // 新模型由定时器/调用方注入 FlushSentinel，而不是在 Pipeline 内轮询。
-    pipe.InjectFlush();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    ASSERT_TRUE(pipe.Stop().ok());
-
-    EXPECT_GT(pipe.ChannelFlushInjected(), 0u);
-    EXPECT_GT(sink_ptr->WriteCount(), 0u)
-        << "FlushSentinel should flush aggregator data to sink";
+TEST(PipelineIntegrationTest, RejectsDuplicateAndIncompatibleNodes) {
+    Pipeline p("invalid");
+    auto node = std::make_shared<Node>();
+    EXPECT_TRUE(p.BindWorkflow("x", node).ok());
+    EXPECT_FALSE(p.BindWorkflow("y", node).ok());
+    EXPECT_TRUE(p.AddSink("out", node).ok());
+    EXPECT_TRUE(p.Start().ok());
+    EXPECT_TRUE(p.Stop().ok());
 }
-
-// =========================================================================
-// 输入通道满：按 DropNewest 策略拒绝新数据，不占用无限内存
-// =========================================================================
-TEST(PipelineIntegrationTest, FullInputChannelDropsNewestAndRecovers) {
-    constexpr const char* kPipeName = "test_sink_overload";
-    Pipeline pipe(kPipeName, /*channel_capacity=*/64);
-    pipe.SetSource(std::make_unique<MockSource>());
-
-    auto sink = std::make_unique<MockSink>();
-    auto* sink_ptr = sink.get();
-    pipe.AddSink(std::move(sink));
-
-    // 用单线程池 + 阻塞任务制造“下游暂时不消费”的场景。
-    auto sink_pool = std::make_shared<ThreadPool>(1, "test-sink-pool");
-    pipe.SetSinkPool(sink_pool);
-
-    std::promise<void> release;
-    auto gate = release.get_future().share();
-    sink_pool->Submit([gate] { gate.wait(); });
-
-    ASSERT_TRUE(pipe.Start().ok());
-
-    for (int i = 0; i < 300; ++i) {
-        auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
-        batch->AddRecord();
-        pipe.Enqueue(batch);
-    }
-
-    // 容量 64（同时受 4 MiB 字节预算约束）：队列被填满，其余按
-    // kDropNewest 丢弃，不会无限占用内存。
-    EXPECT_GE(pipe.ChannelSize(), 32u);
-    EXPECT_LE(pipe.ChannelSize(), 64u);
-    EXPECT_GT(pipe.ChannelDropped(), 0u);
-
-    release.set_value();  // 解除阻塞，让 Stop 能排空并退出。
-    ASSERT_TRUE(pipe.Stop().ok());
-
-    // 每个被接受的数据批次最终都写到 Sink，没有丢失。
-    EXPECT_GT(pipe.BatchesProcessed(), 0u);
-    EXPECT_EQ(sink_ptr->WriteCount(), pipe.BatchesProcessed());
+TEST(PipelineIntegrationTest, ReadableOneShotDispatchesOnWorker) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    auto loop = CreatePlatformEventLoop();
+    ASSERT_TRUE(loop->Start().ok());
+    CapturedOutput output;
+    Pipeline p("fd");
+    std::atomic<int> reads{0};
+    auto node =
+        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
+            if (e.kind != WorkflowEventKind::kReadable)
+                return Status::Ok();
+            char byte;
+            if (read(fds[0], &byte, 1) != 1)
+                return Status::Error(StatusCode::kInternal, "read failed");
+            ++reads;
+            return o.Emit(Batch());
+        });
+    node->triggers = {{WorkflowEventKind::kReadable, 0ms, fds[0], 7}};
+    Assemble(p, node, output.Sink());
+    p.SetEventLoop(loop.get());
+    ASSERT_TRUE(p.Start().ok());
+    EXPECT_EQ(write(fds[1], "x", 1), 1);
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (reads.load() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(reads.load(), 1);
+    ASSERT_TRUE(p.Stop().ok());
+    loop->Stop();
+    close(fds[0]);
+    close(fds[1]);
+}
+TEST(PipelineIntegrationTest, FdNotificationSurvivesFullInputQueue) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    auto loop = CreatePlatformEventLoop();
+    ASSERT_TRUE(loop->Start().ok());
+    Gate gate;
+    CapturedOutput output;
+    std::atomic<int> reads{0};
+    Pipeline p("full-fd", 1);
+    auto node =
+        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
+            if (e.kind == WorkflowEventKind::kData) {
+                gate.Enter();
+                return o.Emit(e.MutableData());
+            }
+            if (e.kind == WorkflowEventKind::kReadable) {
+                char byte;
+                if (read(fds[0], &byte, 1) == 1)
+                    ++reads;
+            }
+            return Status::Ok();
+        });
+    node->triggers = {{WorkflowEventKind::kReadable, 0ms, fds[0], 3}};
+    Assemble(p, node, output.Sink());
+    p.SetEventLoop(loop.get());
+    ASSERT_TRUE(p.Start().ok());
+    EXPECT_TRUE(p.Enqueue(Batch(1)).ok());
+    EXPECT_TRUE(gate.Wait());
+    EXPECT_TRUE(p.Enqueue(Batch(2)).ok());
+    EXPECT_EQ(write(fds[1], "x", 1), 1);
+    // Barrier ensures the event thread has dispatched the readable
+    // notification.
+    std::promise<void> barrier;
+    auto ready = barrier.get_future();
+    EXPECT_TRUE(loop->Post([&] { barrier.set_value(); }).ok());
+    EXPECT_EQ(ready.wait_for(2s), std::future_status::ready);
+    gate.Open();
+    EXPECT_TRUE(p.WaitIdle());
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (reads == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_EQ(reads, 1);
+    EXPECT_TRUE(p.Stop().ok());
+    loop->Stop();
+    close(fds[0]);
+    close(fds[1]);
+}
+TEST(PipelineIntegrationTest, MetadataTracksProducerAndConfigurationRevision) {
+    Pipeline p("metadata");
+    auto node =
+        std::make_shared<Node>([](const TestEvent& e, WorkflowOutput& o) {
+            if (e.kind == WorkflowEventKind::kTimer)
+                return o.Emit(Batch());
+            return Status::Ok();
+        });
+    std::vector<uint32_t> revisions;
+    auto sink = std::make_shared<Node>(
+        [&](const TestEvent& e, WorkflowOutput&) {
+            if (e.kind == WorkflowEventKind::kData) {
+                EXPECT_EQ(e.Data()->source_plugin_id(), "in");
+                EXPECT_EQ(e.Data()->producer_plugin_id(), "in");
+                revisions.push_back(e.Data()->source_config_revision());
+            }
+            return Status::Ok();
+        },
+        true);
+    ASSERT_TRUE(p.BindWorkflow("in", node, 8).ok());
+    ASSERT_TRUE(p.AddSink("out", sink).ok());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(
+        p.Trigger("in", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+    ASSERT_TRUE(p.Pause().ok());
+    ASSERT_TRUE(p.Reconfigure("in", {}).ok());
+    ASSERT_TRUE(p.Resume().ok());
+    ASSERT_TRUE(
+        p.Trigger("in", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+    ASSERT_TRUE(p.Stop().ok());
+    EXPECT_EQ(revisions, (std::vector<uint32_t>{8, 9}));
+}
+TEST(PipelineIntegrationTest, TimerOutputsHaveIncreasingSequences) {
+    Pipeline p("source-sequences");
+    CapturedOutput output;
+    auto node =
+        std::make_shared<Node>([](const TestEvent& e, WorkflowOutput& out) {
+            if (e.kind == WorkflowEventKind::kTimer) {
+                auto status = out.Emit(Batch());
+                if (!status.ok())
+                    return status;
+                return out.Emit(Batch());
+            }
+            return Status::Ok();
+        });
+    Assemble(p, node, output.Sink());
+    ASSERT_TRUE(p.Start().ok());
+    ASSERT_TRUE(
+        p.Trigger("input", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+    ASSERT_TRUE(p.Stop().ok());
+    EXPECT_EQ(output.sequence, (std::vector<uint64_t>{1, 2}));
 }
 }  // namespace
 }  // namespace illuminator

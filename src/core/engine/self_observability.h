@@ -48,11 +48,11 @@ namespace illuminator {
 // ============================================================================
 // 用途：监控 Illuminator 自身的运行状态，包括：
 //   - pipeline 处理的数据批次数和记录数
-//   - 各级插件的错误次数
+//   - 各业务模块的错误次数
 //   - 关键操作的延迟分布
 //   - 进程内存使用量
 class InternalMetrics {
-public:
+   public:
     // 单例访问 — 线程安全的延迟初始化
     static InternalMetrics& Instance() {
         static InternalMetrics inst;
@@ -79,10 +79,12 @@ public:
     void RecordLatency(const std::string& name, uint64_t us) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& hist = histograms_[name];
-        hist.count++;          // 增加样本数
-        hist.sum += us;        // 累加总延迟
-        if (us < hist.min) hist.min = us;  // 更新最小值
-        if (us > hist.max) hist.max = us;  // 更新最大值
+        hist.count++;    // 增加样本数
+        hist.sum += us;  // 累加总延迟
+        if (us < hist.min)
+            hist.min = us;  // 更新最小值
+        if (us > hist.max)
+            hist.max = us;  // 更新最大值
     }
 
     // ---- 读取操作 ----
@@ -145,37 +147,41 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         nlohmann::json j;
         nlohmann::json c = nlohmann::json::object();
-        for (auto& [name, val] : counters_) c[name] = val;
+        for (auto& [name, val] : counters_)
+            c[name] = val;
         j["counters"] = std::move(c);
 
         nlohmann::json g = nlohmann::json::object();
-        for (auto& [name, val] : gauges_) g[name] = val;
+        for (auto& [name, val] : gauges_)
+            g[name] = val;
         j["gauges"] = std::move(g);
 
         nlohmann::json h = nlohmann::json::object();
         for (auto& [name, hist] : histograms_) {
-            h[name] = {{"count", hist.count}, {"sum", hist.sum},
-                        {"min", hist.min}, {"max", hist.max}};
+            h[name] = {{"count", hist.count},
+                       {"sum", hist.sum},
+                       {"min", hist.min},
+                       {"max", hist.max}};
         }
         j["histograms"] = std::move(h);
         return j.dump();
     }
 
-private:
+   private:
     InternalMetrics() = default;
 
     // 直方图/摘要数据结构
     struct Histogram {
-        uint64_t count = 0;           // 样本总数
-        uint64_t sum = 0;             // 延迟总和（微秒）
-        uint64_t min = UINT64_MAX;    // 最小延迟（初始化为最大可能值）
-        uint64_t max = 0;             // 最大延迟
+        uint64_t count = 0;         // 样本总数
+        uint64_t sum = 0;           // 延迟总和（微秒）
+        uint64_t min = UINT64_MAX;  // 最小延迟（初始化为最大可能值）
+        uint64_t max = 0;           // 最大延迟
     };
 
-    mutable std::mutex mutex_;                             // 保护所有映射表的互斥锁
-    std::unordered_map<std::string, uint64_t> counters_;   // 计数器映射
-    std::unordered_map<std::string, double> gauges_;       // 仪表盘映射
-    std::unordered_map<std::string, Histogram> histograms_; // 直方图映射
+    mutable std::mutex mutex_;  // 保护所有映射表的互斥锁
+    std::unordered_map<std::string, uint64_t> counters_;     // 计数器映射
+    std::unordered_map<std::string, double> gauges_;         // 仪表盘映射
+    std::unordered_map<std::string, Histogram> histograms_;  // 直方图映射
 };
 
 // ============================================================================
@@ -184,7 +190,7 @@ private:
 // 监控 Illuminator 自身的资源消耗，防止过度占用系统资源。
 // 当前主要关注内存使用（通过 /proc/self/statm 获取 RSS）。
 class ResourceLimiter {
-public:
+   public:
     // 资源上限配置
     struct Limits {
         uint64_t max_memory_bytes = 512 * 1024 * 1024;  // 最大内存 512 MB
@@ -201,24 +207,25 @@ public:
 
     // 当前资源使用情况
     struct Usage {
-        uint64_t rss_bytes = 0;       // 常驻内存大小（字节）
-        bool memory_exceeded = false; // 内存是否超限
+        uint64_t rss_bytes = 0;        // 常驻内存大小（字节）
+        bool memory_exceeded = false;  // 内存是否超限
     };
 
     // 检查当前资源消耗是否超出限制
     Usage Check() {
         Usage u;
-        u.rss_bytes = GetRssBytes();                           // 读取进程 RSS
-        u.memory_exceeded = u.rss_bytes > limits_.max_memory_bytes; // 判断是否超限
+        u.rss_bytes = GetRssBytes();  // 读取进程 RSS
+        u.memory_exceeded =
+            u.rss_bytes > limits_.max_memory_bytes;  // 判断是否超限
 
         // 将内存使用量同步到内部指标系统
         InternalMetrics::Instance().SetGauge("rss_bytes",
-            static_cast<double>(u.rss_bytes));
+                                             static_cast<double>(u.rss_bytes));
 
         return u;
     }
 
-private:
+   private:
     ResourceLimiter() = default;
 
     // 从 /proc/self/statm 读取进程 RSS（常驻内存页数）
@@ -228,13 +235,16 @@ private:
     // 字节数 = 页数 × 系统页大小（sysconf(_SC_PAGESIZE)）
     static uint64_t GetRssBytes() {
         FILE* f = fopen("/proc/self/statm", "r");
-        if (!f) return 0;
+        if (!f)
+            return 0;
         unsigned long pages = 0;
         // fscanf 格式：跳过第一列（%*u），读取第二列到 pages
-        if (fscanf(f, "%*u %lu", &pages) != 1) pages = 0;
+        if (fscanf(f, "%*u %lu", &pages) != 1)
+            pages = 0;
         fclose(f);
         long psz = ::sysconf(_SC_PAGESIZE);
-        if (psz <= 0) psz = 4096;
+        if (psz <= 0)
+            psz = 4096;
         return pages * static_cast<uint64_t>(psz);
     }
 

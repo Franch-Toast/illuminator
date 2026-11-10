@@ -2,7 +2,7 @@
 // Illuminator AsyncChannel — 有界、可等待、数据/控制分离的异步通道
 // ============================================================================
 //
-// AsyncChannel 是生产者（Source/Processor/回调）与消费者（插件调度器）之间
+// AsyncChannel 是生产者（Source/Processor/回调）与消费者（任务调度器）之间
 // 的传输通道，承载 std::variant<DataBatchPtr, FlushSentinel> 两类消息。
 //
 // 核心设计：
@@ -23,7 +23,7 @@
 //    做内存准入。
 //
 // 4. 事件通知而非轮询
-//    入队成功后调用 SetOnDataAvailable 注册的回调，插件调度器据此把实例
+//    入队成功后调用 SetOnDataAvailable 注册的回调，任务调度器据此把实例
 //    放入待处理队列；Dequeue 使用 condition_variable 等待，不再 spin/yield/
 //    sleep 轮询。Close() 唤醒所有等待者。
 //
@@ -66,8 +66,12 @@ namespace illuminator {
 //       [](const DataBatchPtr& batch) { /* 处理数据 */ },
 //       [](FlushSentinel)            { /* 处理刷盘信号 */ },
 //   }, item);
-template <class... Ts> struct Overloaded : Ts... { using Ts::operator()...; };
-template <class... Ts> Overloaded(Ts...) -> Overloaded<Ts...>;
+template <class... Ts>
+struct Overloaded : Ts... {
+    using Ts::operator()...;
+};
+template <class... Ts>
+Overloaded(Ts...) -> Overloaded<Ts...>;
 
 // ============================================================================
 // FlushSentinel — 刷盘信号（空载荷标记）
@@ -96,18 +100,18 @@ enum class DropPolicy : uint8_t {
 // AsyncChannel — 异步有界通道
 // ============================================================================
 class AsyncChannel {
-public:
+   public:
     // ---- 统计信息 ----
     struct Stats {
-        std::atomic<uint64_t> enqueued{0};            // 成功入队的数据批次数
-        std::atomic<uint64_t> dropped{0};             // 被丢弃的数据批次数
-        std::atomic<uint64_t> dequeued{0};            // 成功出队的消息数（含控制）
-        std::atomic<uint64_t> flush_injected{0};      // FlushSentinel 注入次数
-        std::atomic<uint64_t> backpressure_events{0}; // 进入反压的次数
-        std::atomic<uint64_t> bytes_enqueued{0};      // 累计入队数据字节
-        std::atomic<uint64_t> bytes_dequeued{0};      // 累计出队数据字节
-        std::atomic<uint64_t> control_dropped{0};     // 控制消息积压溢出次数
-        std::atomic<uint64_t> wait_count{0};          // 调用 Dequeue 时队列为空的次数
+        std::atomic<uint64_t> enqueued{0};        // 成功入队的数据批次数
+        std::atomic<uint64_t> dropped{0};         // 被丢弃的数据批次数
+        std::atomic<uint64_t> dequeued{0};        // 成功出队的消息数（含控制）
+        std::atomic<uint64_t> flush_injected{0};  // FlushSentinel 注入次数
+        std::atomic<uint64_t> backpressure_events{0};  // 进入反压的次数
+        std::atomic<uint64_t> bytes_enqueued{0};       // 累计入队数据字节
+        std::atomic<uint64_t> bytes_dequeued{0};       // 累计出队数据字节
+        std::atomic<uint64_t> control_dropped{0};      // 控制消息积压溢出次数
+        std::atomic<uint64_t> wait_count{0};  // 调用 Dequeue 时队列为空的次数
     };
 
     // 控制消息独立积压上限。Flush 信号通常低频；设置有限上限避免异常
@@ -141,7 +145,8 @@ public:
     // bytes == 0 时使用 batch->RetainedBytes() 作为预算成本。
     // 返回 true 表示数据已进入通道；false 表示被拒绝/丢弃/通道已关闭。
     bool TryEnqueue(DataBatchPtr batch, size_t bytes = 0) {
-        if (!batch) return false;
+        if (!batch)
+            return false;
 
         const size_t cost = bytes != 0 ? bytes : batch->RetainedBytes();
         std::function<void()> notify;
@@ -183,7 +188,8 @@ public:
             accepted = true;
             cv_.notify_one();
         }
-        if (notify) notify();
+        if (notify)
+            notify();
         return accepted;
     }
 
@@ -196,7 +202,8 @@ public:
         std::function<void()> notify;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) return false;
+            if (closed_)
+                return false;
             if (control_items_ >= kMaxControlBacklog) {
                 stats_.control_dropped.fetch_add(1, std::memory_order_relaxed);
                 return false;
@@ -207,7 +214,8 @@ public:
             notify = on_data_available_;
             cv_.notify_one();
         }
-        if (notify) notify();
+        if (notify)
+            notify();
         return true;
     }
 
@@ -223,19 +231,21 @@ public:
             cv_.wait_for(lock, timeout,
                          [this] { return !items_.empty() || closed_; });
         }
-        if (items_.empty()) return std::nullopt;
+        if (items_.empty())
+            return std::nullopt;
         return PopFrontLocked();
     }
 
     // 非阻塞出队：立即返回，不等待。
     std::optional<ChannelItem> TryDequeue() {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (items_.empty()) return std::nullopt;
+        if (items_.empty())
+            return std::nullopt;
         return PopFrontLocked();
     }
 
     // 注册“有数据可用”回调。入队成功后在入队线程执行。
-    // 回调只应做轻量通知（例如把插件放入待处理队列），不得阻塞。
+    // 回调只应做轻量通知（例如通知业务事件就绪），不得阻塞。
     void SetOnDataAvailable(std::function<void()> cb) {
         std::lock_guard<std::mutex> lock(mutex_);
         on_data_available_ = std::move(cb);
@@ -246,7 +256,8 @@ public:
     void Close() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) return;
+            if (closed_)
+                return;
             closed_ = true;
             cv_.notify_all();
         }
@@ -277,7 +288,7 @@ public:
 
     const Stats& stats() const { return stats_; }
 
-private:
+   private:
     // 通道中的统一条目。数据和控制在同一个 FIFO 中，保证 FlushSentinel
     // 与它之前入队的数据之间的顺序关系；容量/字节预算只统计数据条目。
     struct Item {
@@ -287,17 +298,21 @@ private:
     };
 
     bool HasRoomLocked(size_t cost) const {
-        if (data_items_ >= capacity_) return false;
-        if (max_bytes_ != 0 && data_bytes_ + cost > max_bytes_) return false;
+        if (data_items_ >= capacity_)
+            return false;
+        if (max_bytes_ != 0 && data_bytes_ + cost > max_bytes_)
+            return false;
         return true;
     }
 
     // 丢弃最旧的数据条目，直到能容纳新数据或没有数据可丢。
     void EvictOldestDataLocked(size_t incoming_cost) {
         while (!HasRoomLocked(incoming_cost)) {
-            auto it = std::find_if(items_.begin(), items_.end(),
-                                   [](const Item& item) { return item.is_data; });
-            if (it == items_.end()) break;  // 只有控制消息，不能为数据腾空间
+            auto it =
+                std::find_if(items_.begin(), items_.end(),
+                             [](const Item& item) { return item.is_data; });
+            if (it == items_.end())
+                break;  // 只有控制消息，不能为数据腾空间
             data_bytes_ -= it->bytes;
             --data_items_;
             items_.erase(it);
@@ -338,14 +353,14 @@ private:
     }
 
     // ---- 底层数据结构 ----
-    mutable std::mutex mutex_;               // 保护 items_、预算与回调
-    std::condition_variable cv_;             // 数据/关闭通知
-    std::deque<Item> items_;                 // 数据 + 控制消息的 FIFO
-    size_t capacity_;                        // 数据条目容量
-    size_t max_bytes_;                       // 数据字节预算（0 = 不限）
-    size_t data_items_ = 0;                  // 当前数据条目数
-    size_t data_bytes_ = 0;                  // 当前数据字节数
-    size_t control_items_ = 0;               // 当前控制消息数
+    mutable std::mutex mutex_;    // 保护 items_、预算与回调
+    std::condition_variable cv_;  // 数据/关闭通知
+    std::deque<Item> items_;      // 数据 + 控制消息的 FIFO
+    size_t capacity_;             // 数据条目容量
+    size_t max_bytes_;            // 数据字节预算（0 = 不限）
+    size_t data_items_ = 0;       // 当前数据条目数
+    size_t data_bytes_ = 0;       // 当前数据字节数
+    size_t control_items_ = 0;    // 当前控制消息数
     DropPolicy drop_policy_;
     double high_wm_;
     double low_wm_;

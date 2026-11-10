@@ -1,41 +1,24 @@
-# Illuminator 配置示例
-#
-# 运行：
-#   bazel run //src/cli:illuminator -- run --config illuminator.yaml.example --duration 3
-#
-# 结构：
-#   api_version: 1
-#   global/engine : 宿主与共享线程池设置
-#   plugins:      插件实例（id 唯一，type 为注册名）
-#   pipelines:    用实例 id 组装 source/processors/aggregator/sinks
-#
-# 约束：
-#   - 一个实例只能在一个 pipeline/角色中使用；
-#   - 当前只支持 run_mode=shared（dedicated/process 会明确报错）；
-#   - 每个 pipeline 至少一个 sink。
-
-api_version: 1
-
+# API 3：完整业务模块拥有自己的输出；不再配置内部节点链。
+# 运行：bazel run //src/cli:illuminator -- run --config illuminator.yaml.example --duration 3
+api_version: 3
 global:
   log_level: info
-  log_file: ""
   data_dir: ./data
-  plugin_dirs: []
-
+  module_dirs: []
 engine:
-  collect_pool_threads: 2
   process_pool_threads: 2
   sink_pool_threads: 2
   event_loop_threads: 1
-  max_plugin_instances: 64
-  managed_memory_bytes: 67108864
+  management_threads: 1
+  max_module_instances: 64
+  managed_memory_bytes: 67108864 # 预留，当前不执行全局内存准入
   channel:
-    size: medium                     # small(1024) | medium(4096) | large(16384)
+    size: medium # small=1024 / medium=4096 / large=16384 项
     drop_policy: drop_newest
     backpressure_high: 0.8
     backpressure_low: 0.2
 
-plugins:
+modules:
   # ---- 系统指标采集 ----
   - id: cpu
     type: system_cpu
@@ -44,6 +27,10 @@ plugins:
       per_cpu: true
       include_load: true
       include_frequency: false
+    outputs:
+      - id: recording
+        type: recording
+        config: {feature_name: cpu, output_dir: ./data, auto_start: true}
 
   - id: memory
     type: system_memory
@@ -51,6 +38,10 @@ plugins:
       interval_ms: 1000
       include_swap: true
       include_cached: true
+    outputs:
+      - id: recording
+        type: recording
+        config: {feature_name: memory, output_dir: ./data, auto_start: true}
 
   - id: disk
     type: system_disk
@@ -58,12 +49,20 @@ plugins:
       interval_ms: 1000
       include_partitions: false
       exclude: [loop0, ram0]
+    outputs:
+      - id: recording
+        type: recording
+        config: {feature_name: disk, output_dir: ./data, auto_start: true}
 
   - id: network
     type: system_network
     config:
       interval_ms: 1000
       include_loopback: false
+    outputs:
+      - id: recording
+        type: recording
+        config: {feature_name: network, output_dir: ./data, auto_start: true}
 
   - id: processes
     type: process_cpu
@@ -71,59 +70,19 @@ plugins:
       interval_ms: 1000
       top_n: 20
       threshold_percent: 0.1
+    outputs:
+      - id: recording
+        type: recording
+        config: {feature_name: process, output_dir: ./data, auto_start: true}
 
-  # ---- 输出 ----
-  - id: out_cpu
-    type: recording
-    config: {feature_name: cpu, output_dir: ./data, auto_start: true}
-  - id: out_memory
-    type: recording
-    config: {feature_name: memory, output_dir: ./data, auto_start: true}
-  - id: out_disk
-    type: recording
-    config: {feature_name: disk, output_dir: ./data, auto_start: true}
-  - id: out_network
-    type: recording
-    config: {feature_name: network, output_dir: ./data, auto_start: true}
-  - id: out_process
-    type: recording
-    config: {feature_name: process, output_dir: ./data, auto_start: true}
-
-  # ---- eBPF on-CPU（需要 --config=ebpf + root/CAP_BPF/CAP_PERFMON） ----
+  # eBPF 模块内部完成采样、增量计算、符号化；需要 ebpf 构建与内核权限。
   # - id: on_cpu
   #   type: on_cpu_profile
   #   config:
   #     sample_hz: 49
   #     target_pids: [1234]
-  #     user_stacks: true
-  #     kernel_stacks: true
-  # - id: symbolize
-  #   type: stack_symbolizer
-  #   config: {resolve_user: true, resolve_kernel: true, demangle: true}
-  # - id: folded
-  #   type: folded_stack
-  #   config:
-  #     output: /tmp/on_cpu.folded
-  #     stack_order: root_first
-
-pipelines:
-  - name: system_cpu
-    source: cpu
-    sinks: [out_cpu]
-  - name: system_memory
-    source: memory
-    sinks: [out_memory]
-  - name: system_disk
-    source: disk
-    sinks: [out_disk]
-  - name: system_network
-    source: network
-    sinks: [out_network]
-  - name: process_cpu
-    source: processes
-    sinks: [out_process]
-
-  # - name: on_cpu_profile
-  #   source: on_cpu
-  #   processors: [symbolize]
-  #   sinks: [folded]
+  #     symbolizer: {resolve_user: true, resolve_kernel: true, demangle: true}
+  #   outputs:
+  #     - id: folded
+  #       type: folded_stack
+  #       config: {output: /tmp/on_cpu.folded, stack_order: root_first}

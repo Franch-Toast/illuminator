@@ -1,7 +1,7 @@
 # 测试指南
 
 [返回总览](../README.md)。本项目以确定性测试为主：使用注入时钟、假文件系统、
-手动事件循环和 fake eBPF 后端，尽量避免 `sleep` 与对宿主状态的依赖。
+真实事件循环配合 promise/Gate 和 fake eBPF 后端，尽量避免 `sleep` 与对宿主状态的依赖。
 
 ## 1. 运行方式
 
@@ -11,10 +11,10 @@ bazel test //src/... --test_output=errors
 
 # 常用子集
 bazel test //src/core/... --test_output=errors
-bazel test //src/plugin/... --test_output=errors
+bazel test //src/modules/... //src/collectors/... //src/processing/... //src/outputs/... --test_output=errors
 
 # 单个测试
-bazel test //src/plugin/sources:system_cpu_test --test_output=all
+bazel test //src/collectors:system_cpu_test --test_output=all
 
 # Sanitizer
 bazel test //src/... --config=asan --test_output=errors
@@ -36,13 +36,12 @@ bazel test //src/... --nocache_test_results --test_timeout=120
 | 设施 | 路径 | 用途 |
 | --- | --- | --- |
 | `ManualClock` | `src/core/testing/manual_clock.h` | 手动推进单调时间，验证速率/间隔逻辑 |
-| `Latch` / `Gate` | `src/core/testing/latch.h` | 阻塞/放行插件执行，验证停机和并发边界 |
-| `FakeProcFs` | `src/core/testing/fake_proc_fs.h` | 注入 `/proc` 文件内容，采集插件不依赖宿主 |
+| `Latch` / Pipeline `Gate` | `src/core/testing/latch.h`、`src/core/engine/test/test_workflows.h` | 阻塞/放行业务执行，验证停机和并发边界 |
+| `FakeProcFs` | `src/core/testing/fake_proc_fs.h` | 注入 `/proc` 文件内容，采集模块不依赖宿主 |
 | `fixtures.h` | `src/core/testing/fixtures.h` | `/proc/stat`、`meminfo`、`diskstats`、`net/dev`、`/proc/<pid>/stat` 样例 |
-| `ManualEventLoop` | `src/core/engine/event_loop.h` 的测试路径 | 手动推进定时器与通知 |
 | fake eBPF 后端 | `on_cpu_profile_test.cc` 内部 | 不加载 BPF 也能验证配置、差分和输出 |
 
-采集插件的测试模式：
+采集模块的测试模式：
 
 1. 用 `FakeProcFs::SetFile()` 写入两份或多份 fixture；
 2. 手动推进 `ManualClock`；
@@ -56,11 +55,11 @@ bazel test //src/... --nocache_test_results --test_timeout=120
 | --- | --- |
 | 状态/配置/数据 | `status_test`、`config_test`、`yaml_config_test`、`data_batch_test` |
 | 内存/线程 | `arena_test`、`lock_free_queue_test`、`thread_pool_test` |
-| 引擎 | `async_channel_test`、`timer_wheel_test`、`event_loop_test`、`infrastructure_manager_test`、`pid_manager_test` |
+| 引擎 | `async_channel_test`、`event_loop_test`、`infrastructure_manager_test`、`pid_manager_test` |
 | Pipeline | `pipeline_integration_test`、`pipeline_dynamic_sink_test`、`pipeline_shutdown_test`、`stress_test` |
-| 插件基础设施 | `plugin_registry_test`、`plugin_manager_test` |
-| 指标插件 | `system_cpu_test`、`system_memory_test`、`system_disk_test`、`system_network_test`、`process_cpu_test` |
-| eBPF/符号化/折叠 | `on_cpu_profile_test`、`stack_symbolizer_test`、`folded_stack_test` |
+| 模块基础设施 | `module_registry_test`、`module_manager_test` |
+| 指标模块 | `system_cpu_test`、`system_memory_test`、`system_disk_test`、`system_network_test`、`process_cpu_test` |
+| eBPF/符号化/折叠 | `on_cpu_profile_test`、`stack_symbolizer_test`、`folded_stack_test`、`recording_sink_test` |
 | 存储 | `sqlite_backend_test` |
 
 ## 4. 端到端冒烟
@@ -86,3 +85,22 @@ sudo scripts/ebpf_smoke.sh
 - 并发测试使用 Latch/Gate 和明确的完成条件，不用固定 `sleep` 猜测时序；
 - 断言错误时同时检查 `StatusCode` 与消息中的关键字段；
 - eBPF 真实 attach 不作为单元测试前置条件。
+
+## API 3 调度与管理回归
+
+Pipeline 测试覆盖单工作流绑定、内部直接调用、跨 Pipeline 并行、业务窗口刷新、
+只读异步输出、容量唤醒、显式业务进度续跑、fd one-shot、满队列就绪标记、
+停止超时保留资源、输出移除和清理重试。压力测试核对接纳/丢弃批次守恒。
+
+ModuleManager 测试核对整模块启停/移除、新会话、配置版本二次校验、更新失败、
+更新成功但恢复失败、工厂对象独立性，以及慢操作期间快照查询不阻塞。
+CLI 冒烟覆盖真实 API 3 SO、旧 API SO 拒绝、SIGTERM 和 ILR 内容校验。
+
+本环境 GCC 9 的 TSan 链接文件不完整，可使用已安装的 GCC 11 运行时：
+
+```bash
+bazel test //src/... --config=tsan --linkopt=-B/usr/lib/gcc/x86_64-linux-gnu/11
+```
+
+eBPF 配置测试生成 skeleton 并运行 fake 后端回归，不等于执行特权 attach。
+实际验证结果见 [实施状态](implementation-status.md)。

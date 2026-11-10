@@ -1,106 +1,59 @@
-# 实施状态
+# 实施状态与已知限制
 
-[返回总览](../README.md)。设计文档见
-[核心架构重设计](core-architecture-redesign.md)。本文记录当前代码实际完成的内容、
-与设计的差异和后续项，避免把计划当成已实现能力。
+[架构总览](core-architecture-redesign.md)。本文件描述实际代码，不把未来方向当成已交付能力。
 
-## 1. 里程碑
+## 已实现
 
-| 里程碑 | 内容 | 状态 |
-| --- | --- | --- |
-| M0 | C++17 基线、`StatusCode` 扩展、测试设施 | 已完成 |
-| M1 | ThreadPool 硬容量、AsyncChannel 字节预算/通知、EventLoop | 已完成（Linux） |
-| M2 | Plugin 生命周期、PluginPool 串行调度、Pipeline v4 | 已完成（shared 路径；dedicated/融合未实现） |
-| M3 | RuntimeConfig/YAML、PluginManager、CLI `run --config` | 已完成 |
-| M4 | 5 个 `/proc` 指标插件 | 已完成 |
-| M5 | eBPF on-CPU、符号化、折叠栈 Sink | 已完成（默认构建为不可用后端） |
-| M6 | CI 扩展、脚本、文档 | 已完成 |
+- API 3 以完整业务模块为扩展、配置和管理单位；移除通用 Plugin 角色与节点链。
+- 核心只依赖 Workflow/Output 协议，不依赖具体业务实现。
+- 普通采集组件位于 collectors，处理工具位于 processing，异步输出位于 outputs，业务工厂与管理器位于 modules。
+- Pipeline 只绑定一个完整工作流；单在途、有界事件 FIFO、业务进度续跑和跨模块共享线程池。
+- ProcessPool + SinkPool，默认各 2 worker；单 EventLoop 和单管理线程；无 CollectPool、ProcessThread 或公开 TimerWheel。
+- Linux epoll/eventfd/timerfd 后端；fd one-shot、就绪合并、满队列保留标记和旧回调代际隔离。
+- 每输出连接独立有界 FIFO；Write/Flush 按序执行，发布批次只读，丢弃计数可观察。
+- 暂停、恢复、旧配置 Flush、版本校验、整模块启停/移除、异步 operation id 和非阻塞快照。
+- 安全停止、EndInput 最后窗口、输出排空、超时保留资源、清理失败可重试。
+- 进程内会话编号、起止时间、排空结果和批次元信息关联。
+- 5 个 `/proc` 指标业务及 On-CPU 采样/符号化模块；录制与 folded 输出。
+- API 3 模块 SO 加载与库句柄生命周期；拒绝旧插件符号/不兼容版本。
 
-## 2. 已实现
+## 验证范围
 
-### 核心运行时
+本次改造完成后的验证结果：
 
-- `Pipeline` 不再创建 `ProcessThread`；每条连接一个 `AsyncChannel`；
-- 三个共享池：CollectPool（Source）、ProcessPool（Processor/Aggregator）、
-  SinkPool（Sink），每个池一条 FIFO ready 队列；
-- 同一插件实例最多一个在途 turn，逻辑串行；turn 预算 8 batches /
-  256 KiB / 250 μs，超出后重新入队；
-- 下游优先启动、上游优先停止；停止前等待在途、Flush，再关闭 Sink；
-- `ThreadPool` 支持硬容量、`SubmitResult`、一次性 FIFO waiter、关闭/排空；
-- `AsyncChannel` 支持条目与字节预算、控制消息、`WaitDequeue` 与数据通知；
-- `EventLoop`：Linux `epoll + eventfd + timerfd`，其他平台返回
-  `kUnimplemented`；`TimerWheel` 保留为兼容外观；
-- `InfrastructureManager` 管理事件线程、三个池与定时器，支持实例化。
+| 验证 | 结果 |
+| --- | --- |
+| `bazel build //src/...` | 全量构建成功 |
+| 普通全量测试 | 28 / 28 测试目标通过 |
+| ASan 全量测试 | 28 / 28 测试目标通过 |
+| TSan 全量测试 | 28 / 28 测试目标通过；本机使用 GCC 11 TSan 运行时 |
+| eBPF 配置全量测试 | 28 / 28 测试目标通过，包含探针/skeleton 构建 |
+| 五个真实 /proc 指标模块 | 每个录制非空，运行时 errors=0、completion=complete |
+| 录制身份关联 | 每批 metadata 包含 module_id/session_id，配置版本写入 ILR |
+| 文档与格式 | 本地文档链接、变更 C++ 格式、shell 语法、git diff --check 通过 |
 
-### 配置与生命周期
+测试包含真实 API 3 SO、旧插件拒绝、CLI 录制内容和 SIGTERM。eBPF 单元测试使用 fake backend，不加载内核探针；**未执行特权 attach**，不能从 skeleton 构建成功推导目标采样环境可用。命令见 [测试指南](testing.md)。
 
-- `api_version: 1`，`plugins:` + `pipelines:` 配置；
-- 严格校验未知根键/插件键、必填项、引用存在性与实例唯一使用；
-- `PluginManager::ApplyConfig/Start/Stop/Pause/Resume/Reconfigure/
-  RemoveInstance/GetSnapshot`；
-- 配置版本冲突返回 `kConflict`；`Reconfigure` 在插件暂停、在途排空后执行；
-- 运行中允许删除 Sink，其他角色要求先 Stop；
-- CLI：`demo`、`run --source`、`run --config`、`profile`、`plugins`、
-  `storage`、`version`。
+## 限制
 
-### 插件
+| 项目 | 当前状态 |
+| --- | --- |
+| 模块内部事件并行 | 默认串行；没有自动分片/重排/合并 |
+| 非阻塞保证 | 主池仍可能读取 /proc、ELF、符号；时间预算不能中断长调用 |
+| 全局内存上限 | managed_memory_bytes 仅预留；业务缓存与输出聚合尚无统一硬限额 |
+| 输出可靠性 | 有界丢弃；没有 WAL、重试或 fsync 级交付保证 |
+| 输出失败隔离 | 输出错误使所属模块失败；其他模块继续 |
+| 完成证明 | complete 只代表执行设施排空与已记录错误/丢弃结果 |
+| 热配置 | 部分 /proc 参数可更新；On-CPU 采样参数需要重建配置 |
+| 运行期拓扑 | 支持完整模块启停/移除；新增/重建须全局 Stop + ApplyConfig |
+| 历史操作 | 进程内保存操作结果，尚无持久化/过期清理策略 |
+| 资源快照 | 静默点缓存，不逐请求执行资源方法 |
+| 前后端 | 有 C++ 管理快照和操作接口，未提供 HTTP/WebSocket/UI |
+| 跨平台 | Linux 已实现；QNX 等后端尚未实现 |
+| 进程隔离 | 没有独立业务进程执行器，不隔离恶意/永久阻塞模块 |
 
-| 插件 | 角色 | 状态 |
-| --- | --- | --- |
-| `system_cpu` | Source | 已实现 |
-| `system_memory` | Source | 已实现 |
-| `system_disk` | Source | 已实现 |
-| `system_network` | Source | 已实现 |
-| `process_cpu` | Source | 已实现 |
-| `on_cpu_profile` | Source | 已实现（eBPF 后端需 `--config=ebpf`） |
-| `recording` | Sink | 已实现 |
-| `stack_symbolizer` | Processor | 已实现 |
-| `folded_stack` | Sink | 已实现 |
+## 架构验收要点
 
-配置键与输出字段见 [插件参考](plugin-reference.md)。
+对新增业务审查以下事实：内部普通调用是否直接表达顺序，是否只有一个工作流绑定，Yield 是否保存进度而非重放，Flush/EndInput 是否在最终数据之后，发布后是否还修改批次，以及停止失败时资源是否仍有效。
 
-### 测试与 CI
-
-- 28 个测试目标，覆盖核心原语、Pipeline 生命周期、配置、5 个指标
-  插件、eBPF 非特权路径、符号化和折叠输出；
-- CI：`backend-build`、`backend-test`、`cli-smoke`、`ebpf-build`、
-  `sanitizer-asan`、`sanitizer-tsan`、`ci-gate`、手动 Docker 构建；
-- `scripts/ebpf_smoke.sh` 提供特权环境冒烟；
-- `make fmt-check` / `make lint` 与 `.clang-format` / `.clang-tidy` 已提供，
-  但未设为托管 CI 的阻断项（现有代码尚未整体格式化）。
-
-## 3. 与设计的差异
-
-| 设计 | 当前实现 | 原因 |
-| --- | --- | --- |
-| `run_mode: dedicated` | 配置可解析，但 `ApplyConfig` 返回 `kUnimplemented` | 首期只交付 shared 池；dedicated 需要独立执行器与预算核算 |
-| `run_mode: process` | 明确拒绝 | 本期不做进程隔离 |
-| 短 Processor 融合 | 未实现 | 调度正确性优先；融合需要等价的控制请求拆分测试 |
-| eBPF 流式 ring buffer | 未实现 | 主路径采用聚合 map + 用户态差分 |
-| 全量 schema 注册 | 仅轻量元数据 | 避免在首期引入 schema 校验器 |
-| HTTP/SSE/WebSocket、JSON Patch | 不在本期 | 仅进程内生命周期 |
-| cgroup 内存采集 | 不支持 | `system_memory` 只读 `/proc/meminfo` |
-| 全平台 EventLoop | 仅 Linux | QNX/Windows/macOS 保留接口 |
-| 托管 CI 真实 eBPF attach | 不做 | 避免特权 runner；改用本地脚本 |
-
-## 4. 已知限制
-
-- `on_cpu_profile` 的用户栈质量依赖 frame pointer、ELF 可读性和二进制是否
-  stripped；完全 stripped 时只能保留地址；
-- 聚合 map 满或 LRU 淘汰会造成少量计数重置；
-- Map 快照间隔内进程退出，最后一个窗口可能不完整；
-- 共享池的 turn 预算固定为默认值，尚未暴露 YAML 配置；
-- `PluginManager` 的 `Reconfigure` 是同步管理操作，调用方不要在高频路径使用；
-- `bazel run` 的工作目录是 Bazel execroot，配置中的相对输出路径会落在
-  execroot 下；需要稳定位置时使用绝对路径或显式 `--output-dir`。
-
-## 5. 后续项
-
-1. `dedicated` 执行器与 shared/dedicated 在线切换（需重启 Pipeline）；
-2. 短 Processor 融合与等价性测试；
-3. Processor/Aggregator 独立调度测试与多输入公平性专项；
-4. EventLoop 的 QNX/Windows/macOS 后端；
-5. 流式 eBPF 事件与 ring buffer 消费；
-6. HTTP 控制面、配置推送与前端实时展示；
-7. ResourceLimiter 准入与更细的内存预算；
-8. 目标设备（含 QNX）上的性能/延迟验收。
+不要把诊断阶段恢复为可独立管理 Plugin，也不要为了可视化预先增加通用 DAG 执行引擎。

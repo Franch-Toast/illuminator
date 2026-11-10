@@ -33,7 +33,8 @@ std::string ReadSelfComm() {
 // ---- 辅助函数：检查 vector 是否包含某值 ----
 bool Contains(const std::vector<int32_t>& v, int32_t val) {
     for (auto x : v) {
-        if (x == val) return true;
+        if (x == val)
+            return true;
     }
     return false;
 }
@@ -153,8 +154,7 @@ TEST(PidManagerTest, ScanProcDiscoversSelf) {
     // 获取当前进程的 PID 和 comm
     int32_t self_pid = static_cast<int32_t>(getpid());
     std::string self_comm = ReadSelfComm();
-    ASSERT_FALSE(self_comm.empty())
-        << "Cannot read /proc/self/comm";
+    ASSERT_FALSE(self_comm.empty()) << "Cannot read /proc/self/comm";
 
     // 设置目标进程名为当前进程名
     mgr.SetTargetProcessNames({self_comm});
@@ -165,8 +165,8 @@ TEST(PidManagerTest, ScanProcDiscoversSelf) {
     auto pids = mgr.GetActivePids();
     // 应该发现当前进程的 PID
     EXPECT_TRUE(Contains(pids, self_pid))
-        << "Expected to find self PID " << self_pid
-        << " (comm='" << self_comm << "') in active PIDs";
+        << "Expected to find self PID " << self_pid << " (comm='" << self_comm
+        << "') in active PIDs";
 }
 
 // ========================================================================
@@ -237,17 +237,17 @@ TEST(PidManagerTest, ScanProcWithNoTargetNamesIsNoop) {
 // ========================================================================
 TEST(PidManagerTest, AutoDiscoveryRegistration) {
     PidManager mgr(-1, "test_feature");
-    TimerWheel tw;
+    auto loop = CreatePlatformEventLoop();
 
     // 在没有 target_names 时注册自动发现
     mgr.SetTargetProcessNames({"__nonexistent_process_xyz__"});
-    mgr.RegisterAutoDiscovery(tw, std::chrono::seconds(60));
+    mgr.RegisterAutoDiscovery(*loop, [] {}, std::chrono::seconds(60));
 
     // 取消注册
-    mgr.UnregisterAutoDiscovery(tw);
+    mgr.UnregisterAutoDiscovery(*loop);
 
     // 重复取消是安全的
-    mgr.UnregisterAutoDiscovery(tw);
+    mgr.UnregisterAutoDiscovery(*loop);
 
     SUCCEED();
 }

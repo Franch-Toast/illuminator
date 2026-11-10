@@ -31,7 +31,7 @@
 //
 // 使用场景：
 // ==========
-// 当前在 Pipeline 和 Plugin 间传递 DataBatch 时可能使用（预留）
+// 当前在 工作流和异步输出间传递 DataBatch 时可能使用（预留）
 // 适合在 Source 采集线程到 Processor 处理线程之间建立无锁通道
 // ============================================================================
 
@@ -48,17 +48,22 @@ namespace illuminator {
 
 namespace detail {
 inline size_t RoundUpPow2(size_t v) {
-    if (v == 0) return 1;
+    if (v == 0)
+        return 1;
     --v;
-    v |= v >> 1;  v |= v >> 2;  v |= v >> 4;
-    v |= v >> 8;  v |= v >> 16; v |= v >> 32;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    v |= v >> 32;
     return v + 1;
 }
 }  // namespace detail
 
 template <typename T>
 class LockFreeQueue {
-public:
+   public:
     explicit LockFreeQueue(size_t requested_capacity = 4096)
         : capacity_(detail::RoundUpPow2(requested_capacity)),
           mask_(capacity_ - 1),
@@ -72,7 +77,8 @@ public:
 
     ~LockFreeQueue() {
         T tmp;
-        while (TryPop(tmp)) {}
+        while (TryPop(tmp)) {
+        }
     }
 
     LockFreeQueue(const LockFreeQueue&) = delete;
@@ -85,10 +91,12 @@ public:
         for (;;) {
             cell = &cells_[pos & mask_];
             size_t seq = cell->sequence.load(std::memory_order_acquire);
-            intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+            intptr_t diff =
+                static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
 
             if (diff == 0) {
-                if (head_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                if (head_.compare_exchange_weak(pos, pos + 1,
+                                                std::memory_order_relaxed)) {
                     break;
                 }
             } else if (diff < 0) {
@@ -108,10 +116,12 @@ public:
         for (;;) {
             cell = &cells_[pos & mask_];
             size_t seq = cell->sequence.load(std::memory_order_acquire);
-            intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
+            intptr_t diff =
+                static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1);
 
             if (diff == 0) {
-                if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                if (tail_.compare_exchange_weak(pos, pos + 1,
+                                                std::memory_order_relaxed)) {
                     break;
                 }
             } else if (diff < 0) {
@@ -142,7 +152,7 @@ public:
         return SizeApprox() < static_cast<size_t>(capacity_ * ratio);
     }
 
-private:
+   private:
     const size_t capacity_;
     const size_t mask_;
 

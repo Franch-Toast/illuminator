@@ -12,18 +12,16 @@ namespace illuminator {
 namespace {
 
 // C++17 不支持 designated initializers，统一用辅助函数构造测试配置。
-EngineConfig MakeEngineConfig(uint32_t collect_threads, uint32_t sink_threads) {
+EngineConfig MakeEngineConfig(uint32_t process_threads, uint32_t sink_threads) {
     EngineConfig config;
-    config.collect_pool_threads = collect_threads;
+    config.process_pool_threads = process_threads;
     config.sink_pool_threads = sink_threads;
     return config;
 }
 
 class InfrastructureManagerTest : public ::testing::Test {
-protected:
-    void TearDown() override {
-        InfrastructureManager::Instance().Stop();
-    }
+   protected:
+    void TearDown() override { InfrastructureManager::Instance().Stop(); }
 };
 
 TEST_F(InfrastructureManagerTest, SingletonReturnsConsistentInstance) {
@@ -40,7 +38,7 @@ TEST_F(InfrastructureManagerTest, StartAndStopCleanly) {
     EXPECT_TRUE(status.ok());
     EXPECT_TRUE(mgr.IsStarted());
 
-    EXPECT_NE(mgr.GetCollectPool(), nullptr);
+    EXPECT_NE(mgr.GetProcessPool(), nullptr);
     EXPECT_NE(mgr.GetSinkPool(), nullptr);
 
     auto stop_status = mgr.Stop();
@@ -65,8 +63,14 @@ TEST_F(InfrastructureManagerTest, PoolsExecuteTasks) {
 
     std::atomic<int> counter{0};
 
-    auto fut1 = mgr.GetCollectPool()->Submit([&] { counter.fetch_add(1); return 0; });
-    auto fut2 = mgr.GetSinkPool()->Submit([&] { counter.fetch_add(10); return 0; });
+    auto fut1 = mgr.GetProcessPool()->Submit([&] {
+        counter.fetch_add(1);
+        return 0;
+    });
+    auto fut2 = mgr.GetSinkPool()->Submit([&] {
+        counter.fetch_add(10);
+        return 0;
+    });
 
     fut1.get();
     fut2.get();
@@ -74,12 +78,12 @@ TEST_F(InfrastructureManagerTest, PoolsExecuteTasks) {
     EXPECT_EQ(counter.load(), 11);
 }
 
-TEST_F(InfrastructureManagerTest, TimerWheelAccessible) {
+TEST_F(InfrastructureManagerTest, EventLoopAccessible) {
     auto& mgr = InfrastructureManager::Instance();
     mgr.Start(MakeEngineConfig(0, 2));
 
-    auto& tw = mgr.GetTimerWheel();
-    (void)tw;  // Just verify it doesn't crash
+    auto* loop = mgr.GetEventLoop();
+    (void)loop;  // Just verify it doesn't crash
 }
 
 TEST_F(InfrastructureManagerTest, AutoThreadCountWhenZero) {

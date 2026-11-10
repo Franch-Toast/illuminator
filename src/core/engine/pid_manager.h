@@ -33,7 +33,7 @@
 
 #include "core/common/logging.h"
 #include "core/common/status.h"
-#include "core/engine/timer_wheel.h"
+#include "core/engine/event_loop.h"
 
 // ---- 条件编译：BPF 支持 ----
 // 当 <bpf/bpf.h> 可用时包含真实 BPF API；
@@ -48,7 +48,7 @@
 namespace illuminator {
 
 class PidManager {
-public:
+   public:
     PidManager(int bpf_map_fd, const std::string& feature_name)
         : bpf_map_fd_(bpf_map_fd), feature_name_(feature_name) {}
 
@@ -62,7 +62,8 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         target_pids_ = pids;
         SyncBpfMapLocked();
-        IL_INFO("{}: SetTargetPids (count={})", feature_name_, target_pids_.size());
+        IL_INFO("{}: SetTargetPids (count={})", feature_name_,
+                target_pids_.size());
         return Status::Ok();
     }
 
@@ -77,7 +78,10 @@ public:
             for (auto pid : discovered) {
                 bool already_known = false;
                 for (auto existing : discovered_pids_) {
-                    if (existing == pid) { already_known = true; break; }
+                    if (existing == pid) {
+                        already_known = true;
+                        break;
+                    }
                 }
                 if (!already_known) {
                     discovered_pids_.push_back(pid);
@@ -99,7 +103,8 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         // 检查是否已存在
         for (auto p : target_pids_) {
-            if (p == pid) return Status::Ok();  // 幂等
+            if (p == pid)
+                return Status::Ok();  // 幂等
         }
         target_pids_.push_back(pid);
         SyncBpfMapLocked();
@@ -118,8 +123,8 @@ public:
             changed = true;
         }
 
-        auto dit = std::remove(discovered_pids_.begin(),
-                              discovered_pids_.end(), pid);
+        auto dit =
+            std::remove(discovered_pids_.begin(), discovered_pids_.end(), pid);
         if (dit != discovered_pids_.end()) {
             discovered_pids_.erase(dit, discovered_pids_.end());
             changed = true;
@@ -139,30 +144,39 @@ public:
         for (auto pid : discovered_pids_) {
             bool found = false;
             for (auto existing : result) {
-                if (existing == pid) { found = true; break; }
+                if (existing == pid) {
+                    found = true;
+                    break;
+                }
             }
-            if (!found) result.push_back(pid);
+            if (!found)
+                result.push_back(pid);
         }
         return result;
     }
 
-    // ---- 定时扫描回调（由 TimerWheel 调用） ----
+    // ---- 定时扫描动作（由宿主分派到 worker） ----
     // 遍历 /proc/[pid]/comm，查找匹配 target_names_ 的新进程。
     void ScanProc() {
         std::lock_guard<std::mutex> lock(mutex_);
         scans_total_++;
 
-        if (target_names_.empty()) return;
+        if (target_names_.empty())
+            return;
 
         auto new_pids = ScanProcForNamesLocked(target_names_);
-        if (new_pids.empty()) return;
+        if (new_pids.empty())
+            return;
 
         // 检查是否有新发现的 PID
         bool changed = false;
         for (auto pid : new_pids) {
             bool already_known = false;
             for (auto existing : discovered_pids_) {
-                if (existing == pid) { already_known = true; break; }
+                if (existing == pid) {
+                    already_known = true;
+                    break;
+                }
             }
             if (!already_known) {
                 discovered_pids_.push_back(pid);
@@ -172,13 +186,14 @@ public:
         }
 
         // 移除已消失的 PID
-        auto it = std::remove_if(discovered_pids_.begin(), discovered_pids_.end(),
-            [&](int32_t pid) {
-                for (auto current : new_pids) {
-                    if (current == pid) return false;  // 仍然存在
-                }
-                return true;  // 已消失
-            });
+        auto it = std::remove_if(discovered_pids_.begin(),
+                                 discovered_pids_.end(), [&](int32_t pid) {
+                                     for (auto current : new_pids) {
+                                         if (current == pid)
+                                             return false;  // 仍然存在
+                                     }
+                                     return true;  // 已消失
+                                 });
         if (it != discovered_pids_.end()) {
             discovered_pids_.erase(it, discovered_pids_.end());
             changed = true;
@@ -187,29 +202,33 @@ public:
         if (changed) {
             SyncBpfMapLocked();
             IL_INFO("{}: ScanProc discovered {} PIDs (total active={})",
-                    feature_name_, discovered_pids_.size(), GetActivePidsCountLocked());
+                    feature_name_, discovered_pids_.size(),
+                    GetActivePidsCountLocked());
         }
     }
 
-    // ---- 注册定时自动发现（通过 TimerWheel） ----
-    void RegisterAutoDiscovery(TimerWheel& tw,
-                                std::chrono::seconds interval =
-                                    std::chrono::seconds(30)) {
-        if (scan_timer_id_ != 0) return;  // 已注册
-        scan_timer_id_ = tw.AddRepeating(
-            std::chrono::duration_cast<std::chrono::milliseconds>(interval),
-            [this] { ScanProc(); });
-        IL_INFO("{}: auto-discovery registered (interval={}s, timer_id={})",
-                feature_name_, interval.count(), scan_timer_id_);
+    // ---- 注册定时自动发现（通过 EventLoop） ----
+    // The dispatch callback is provided by the owning Pipeline/host; /proc
+    // scanning must not execute on the event thread. Unregister before
+    // destruction.
+    Status RegisterAutoDiscovery(
+        EventLoop& loop, std::function<void()> dispatch,
+        std::chrono::seconds interval = std::chrono::seconds(30)) {
+        if (scan_timer_id_ != 0)
+            return Status::Ok();
+        auto handle = loop.AddRepeating(interval, std::move(dispatch));
+        if (!handle.ok())
+            return handle.status();
+        scan_timer_id_ = *handle;
+        return Status::Ok();
     }
-
-    // ---- 取消定时自动发现 ----
-    void UnregisterAutoDiscovery(TimerWheel& tw) {
-        if (scan_timer_id_ == 0) return;
-        tw.Cancel(scan_timer_id_);
-        IL_INFO("{}: auto-discovery unregistered (timer_id={})",
-                feature_name_, scan_timer_id_);
-        scan_timer_id_ = 0;
+    Status UnregisterAutoDiscovery(EventLoop& loop) {
+        if (!scan_timer_id_)
+            return Status::Ok();
+        auto status = loop.CancelTimer(scan_timer_id_);
+        if (status.ok())
+            scan_timer_id_ = 0;
+        return status;
     }
 
     // ---- 统计信息 ----
@@ -225,11 +244,13 @@ public:
 
     int bpf_map_fd() const { return bpf_map_fd_; }
 
-private:
+   private:
     // ---- 同步 PID 列表到 BPF map（调用者持锁） ----
-    // 策略：先清空 BPF map 中所有旧条目，再写入当前 target_pids_ + discovered_pids_。
+    // 策略：先清空 BPF map 中所有旧条目，再写入当前 target_pids_ +
+    // discovered_pids_。
     void SyncBpfMapLocked() {
-        if (bpf_map_fd_ < 0) return;  // 非 BPF 模式，跳过
+        if (bpf_map_fd_ < 0)
+            return;  // 非 BPF 模式，跳过
 
 #if IL_HAS_BPF_SUPPORT
         // 1. 清空 BPF map 中所有现有条目
@@ -255,7 +276,10 @@ private:
             // 跳过已存在于 target_pids_ 中的
             bool dup = false;
             for (auto tp : target_pids_) {
-                if (tp == pid) { dup = true; break; }
+                if (tp == pid) {
+                    dup = true;
+                    break;
+                }
             }
             if (!dup) {
                 uint32_t key = static_cast<uint32_t>(pid);
@@ -271,29 +295,36 @@ private:
     std::vector<int32_t> ScanProcForNamesLocked(
         const std::vector<std::string>& names) {
         std::vector<int32_t> result;
-        if (names.empty()) return result;
+        if (names.empty())
+            return result;
 
         DIR* dir = opendir("/proc");
-        if (!dir) return result;
+        if (!dir)
+            return result;
 
         struct dirent* entry;
         while ((entry = readdir(dir)) != nullptr) {
-            if (entry->d_type != DT_DIR) continue;
+            if (entry->d_type != DT_DIR)
+                continue;
 
             // 过滤非数字目录名
             char* endp;
             long pid = strtol(entry->d_name, &endp, 10);
-            if (*endp != '\0' || pid <= 0) continue;
+            if (*endp != '\0' || pid <= 0)
+                continue;
 
             // 读取 /proc/[pid]/comm
-            std::string comm_path = "/proc/" + std::string(entry->d_name) + "/comm";
+            std::string comm_path =
+                "/proc/" + std::string(entry->d_name) + "/comm";
             std::ifstream f(comm_path);
-            if (!f.is_open()) continue;
+            if (!f.is_open())
+                continue;
 
             std::string comm;
             std::getline(f, comm);
             // 去除可能的尾部换行
-            while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r'))
+            while (!comm.empty() &&
+                   (comm.back() == '\n' || comm.back() == '\r'))
                 comm.pop_back();
 
             // 检查是否匹配任一目标进程名
@@ -314,9 +345,13 @@ private:
         for (auto pid : discovered_pids_) {
             bool found = false;
             for (auto tp : target_pids_) {
-                if (tp == pid) { found = true; break; }
+                if (tp == pid) {
+                    found = true;
+                    break;
+                }
             }
-            if (!found) ++count;
+            if (!found)
+                ++count;
         }
         return count;
     }
@@ -325,11 +360,11 @@ private:
     std::string feature_name_;
     mutable std::mutex mutex_;
     std::vector<int32_t> target_pids_;       // 手动指定的 PID
-    std::vector<std::string> target_names_;   // 按进程名匹配
-    std::vector<int32_t> discovered_pids_;    // 自动发现的 PID
-    uint32_t scan_timer_id_ = 0;              // TimerWheel 定时器 ID
-    uint64_t scans_total_ = 0;                // 总扫描次数
-    uint64_t new_pids_found_ = 0;             // 新发现的 PID 总数
+    std::vector<std::string> target_names_;  // 按进程名匹配
+    std::vector<int32_t> discovered_pids_;   // 自动发现的 PID
+    EventLoop::Handle scan_timer_id_ = 0;    // EventLoop 定时器 ID
+    uint64_t scans_total_ = 0;               // 总扫描次数
+    uint64_t new_pids_found_ = 0;            // 新发现的 PID 总数
 };
 
 }  // namespace illuminator

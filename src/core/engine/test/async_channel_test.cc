@@ -70,16 +70,11 @@ TEST(AsyncChannelTest, VariantDispatchDistinguishesDataAndFlush) {
     while (steps < 2) {
         auto item = ch.TryDequeue();
         ASSERT_TRUE(item.has_value());
-        std::visit(
-            Overloaded{
-                [&](const DataBatchPtr&) {
-                    kind_sum += 1;
-                },
-                [&](FlushSentinel) {
-                    kind_sum += 10;
-                },
-            },
-            *item);
+        std::visit(Overloaded{
+                       [&](const DataBatchPtr&) { kind_sum += 1; },
+                       [&](FlushSentinel) { kind_sum += 10; },
+                   },
+                   *item);
         ++steps;
     }
     EXPECT_EQ(kind_sum, 11);
@@ -94,7 +89,8 @@ TEST(AsyncChannelTest, DropNewestDropsNewElementWhenFull) {
         if (!ch.TryEnqueue(b)) {
             break;
         }
-        ASSERT_LT(i, ch.capacity() + 64u);  // 安全措施，避免极端情况下死循环测试
+        ASSERT_LT(i,
+                  ch.capacity() + 64u);  // 安全措施，避免极端情况下死循环测试
     }
 
     auto extra = std::make_shared<DataBatch>();
@@ -139,8 +135,8 @@ TEST(AsyncChannelTest, BackpressureSignalsHighAndClearsNearLowWatermark) {
     ASSERT_FALSE(ch.IsBackpressured());
     auto target = static_cast<size_t>(64 * 0.8) + 2;
 
-    for (size_t guard = 0; ch.SizeApprox() < target && guard < ch.capacity() * 8;
-         ++guard) {
+    for (size_t guard = 0;
+         ch.SizeApprox() < target && guard < ch.capacity() * 8; ++guard) {
         ASSERT_TRUE(ch.TryEnqueue(std::make_shared<DataBatch>()));
     }
     EXPECT_TRUE(ch.IsBackpressured());
@@ -150,7 +146,8 @@ TEST(AsyncChannelTest, BackpressureSignalsHighAndClearsNearLowWatermark) {
         ASSERT_TRUE(x.has_value());
     }
     ASSERT_FALSE(ch.IsBackpressured());
-    EXPECT_GT(ch.stats().backpressure_events.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(ch.stats().backpressure_events.load(std::memory_order_relaxed),
+              0u);
 }
 
 // 统计数据：enqueue/drop/dequeue/flush 计数与实际行为一致。
@@ -173,7 +170,8 @@ TEST(AsyncChannelTest, StatsCountersTrackOperations) {
     for (size_t i = 0; i < tiny.capacity(); ++i) {
         ASSERT_TRUE(tiny.TryEnqueue(std::make_shared<DataBatch>()));
     }
-    ASSERT_FALSE(tiny.TryEnqueue(std::make_shared<DataBatch>()));  // newest dropped
+    ASSERT_FALSE(
+        tiny.TryEnqueue(std::make_shared<DataBatch>()));  // newest dropped
 
     EXPECT_GE(tiny.stats().dropped.load(std::memory_order_relaxed), 1u);
 }
@@ -185,7 +183,8 @@ TEST(AsyncChannelTest, DequeueReturnsNulloptOnTimeoutWhenEmpty) {
     auto res = ch.Dequeue(80ms);
     EXPECT_FALSE(res.has_value());
 
-    EXPECT_GE(std::chrono::steady_clock::now() - dead, 60ms);  // 应经历近似完整的超时窗口
+    EXPECT_GE(std::chrono::steady_clock::now() - dead,
+              60ms);  // 应经历近似完整的超时窗口
 }
 
 // 数据队列已满时，控制消息使用独立额度，不会驱逐任何数据。
