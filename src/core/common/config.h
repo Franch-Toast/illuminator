@@ -5,7 +5,7 @@
 // 本文件定义了配置结构：
 // 1. ConfigValue — 扁平的键值对配置容器，支持嵌套 key 的点号表示法
 //    设计目标：避免递归类型问题，简化跨语言边界的配置传递
-// 2. GlobalConfig — 全局配置，包含日志、业务模块和引擎设置
+// 2. GlobalConfig — 全局配置，包含日志、业务 Pipeline 和引擎设置
 //
 // 设计理念：
 // - ConfigValue 使用扁平化存储（string->string map），嵌套通过 "parent.child"
@@ -160,10 +160,10 @@ struct EngineConfig {
     // 事件循环线程数。当前薄封装为单事件线程（定时器与 fd 监听共用），
     // 保留配置项用于预算校验和后续扩展，当前只接受 1。
     uint32_t event_loop_threads = 1;
-    // 管理线程数（ModuleManager 串行推进配置/生命周期操作）。
+    // 管理线程数（PipelineManager 串行推进配置/生命周期操作）。
     uint32_t management_threads = 1;
-    // 业务模块实例上限；0 表示不限制。
-    size_t max_module_instances = 256;
+    // 业务 Pipeline 实例上限；0 表示不限制。
+    size_t max_pipeline_instances = 256;
     // 预留全局托管预算，当前尚未执行全局内存准入。
     size_t managed_memory_bytes = 64 * 1024 * 1024;
 
@@ -203,13 +203,13 @@ inline Status ValidateEngineConfig(const EngineConfig& c) {
     return Status::Ok();
 }
 
-// 输出属于一个模块，不与其他模块共享可变状态，也不暴露独立业务启停。
+// 输出属于一个 Pipeline，不与其他 Pipeline 共享可变状态，也不暴露独立业务启停。
 struct OutputSpec {
     std::string id, type;
     ConfigValue config;
 };
-// 一个声明就是一个完整业务模块；内部处理流程由模块代码定义。
-struct ModuleSpec {
+// 一个声明就是一个完整业务 Pipeline；内部处理流程由 Pipeline 代码定义。
+struct PipelineSpec {
     std::string id, type;
     ConfigValue config;
     std::string desired_state = "running";
@@ -217,24 +217,24 @@ struct ModuleSpec {
     std::vector<OutputSpec> outputs;
 };
 struct RuntimeConfig {
-    uint32_t api_version = 3;
+    uint32_t api_version = 4;
     EngineConfig engine;
-    std::vector<ModuleSpec> modules;
+    std::vector<PipelineSpec> pipelines;
 };
 struct GlobalConfig {
     std::string log_level = "info", log_file;
     size_t log_max_size = 10 * 1024 * 1024, log_max_files = 3;
     std::string data_dir = "./data";
-    std::vector<std::string> module_dirs;
+    std::vector<std::string> pipeline_dirs;
     EngineConfig engine;
-    uint32_t api_version = 3;
-    std::vector<ModuleSpec> modules;
+    uint32_t api_version = 4;
+    std::vector<PipelineSpec> pipelines;
     // 宿主日志与动态库搜索目录不进入业务运行配置。
     RuntimeConfig ToRuntimeConfig() const {
         RuntimeConfig c;
         c.api_version = api_version;
         c.engine = engine;
-        c.modules = modules;
+        c.pipelines = pipelines;
         return c;
     }
 };

@@ -1,6 +1,6 @@
 # 05 数据、预算、限制和迁移
 
-[架构总览](../core-architecture-redesign.md)。API 3 是配置/模块 SDK 版本，ILR v1 是文件格式版本，两者独立。
+[架构总览](../core-architecture-redesign.md)。API 4 是配置/Pipeline SDK 版本，ILR v1 是文件格式版本，两者独立。
 
 ## 数据所有权
 
@@ -8,7 +8,7 @@
 
 工作流最终输出声明 `output_types`，输出声明 `InputTypes`，空列表表示通用类型。Start 先做类型兼容检查，运行时仍检查最终批次。业务内部步骤的类型关系由业务代码表达，核心不建立步骤拓扑。
 
-历史 DataBatch 中 `source_plugin_id`、`producer_plugin_id` 等字段继续保留，语义改为所属模块和完整业务的最终生产者，避免无关修改数据身份字段名。运行时另外添加 `module_id`、`session_id` 元信息；ILR v1 保留 records/stack_samples 结构，新增 metadata、sequence 与配置身份等可选字段供离线关联。revision 表示实际应用配置；session id 仅在当前进程内唯一，不是跨重启的持久化主键。
+历史 DataBatch 中 `source_plugin_id`、`producer_plugin_id` 等字段继续保留，继续标识采集来源与完整业务的最终生产者，避免无关修改数据身份字段名。运行时另外添加 `pipeline_id`、`session_id` 元信息；ILR v1 保留 records/stack_samples 结构，新增 metadata、sequence 与配置身份等可选字段供离线关联。revision 表示实际应用配置；session id 仅在当前进程内唯一，不是跨重启的持久化主键。
 
 ## 当前硬边界
 
@@ -33,28 +33,36 @@ FIFO 满时按配置丢新/丢旧，不丢控制标记，计数反映输入和�
 
 folded 输出的聚合是文本格式整理，位于 SinkPool；影响业务结果窗口的聚合必须在工作流中按顺序完成。录制每次 Write 刷新 C++ 流，未提供 fsync 级持久性或远端确认。
 
-## API 2 → API 3
+## API 3 → API 4：移除 Module 层
 
-旧配置：plugins 列出 cpu、symbolizer、recording 等实例，pipelines 用 steps/sinks 连接。新配置：每个完整业务是一个 modules 条目，内部普通步骤由工厂直接编排，outputs 嵌入该模块。
+API 3 使用 Module 工厂返回 Workflow 回调对象，管理器额外创建 Pipeline 调度设施。API 4 将完整业务实现为 Pipeline 子类，调度机制移入私有 PipelineExecutor。配置和 C++ SDK 均有破坏性变更，旧动态库必须重编译。
 
-| 原做法 | API 3 替代 |
+| API 3 | API 4 |
 | --- | --- |
-| `Plugin::Execute` 及 Processor/Aggregator 角色接口 | 完整模块的 Workflow 回调 + 普通组件方法 |
-| `Pipeline::AddStep` 多节点链 | `BindWorkflow` 一次，只接受一个完整工作流 |
-| `PluginManager` 按内部实例管理 | `ModuleManager` 按模块 id 管理 |
-| `plugins / pipelines / steps / sinks` | `modules / outputs` |
-| `global.plugin_dirs` | `global.module_dirs` |
-| `engine.max_plugin_instances` | `engine.max_module_instances` |
-| `illuminator_plugin_describe` | API 3 `illuminator_module_describe`，重新编译完整模块 |
-| `src/plugin/sources` | `src/collectors` |
-| `src/plugin/processors`、`common` | `src/processing` |
-| `src/plugin/sinks` | `src/outputs` |
-| `src/plugin/infra` | `src/modules/infra` |
+| ModuleManager / ModuleRegistry | PipelineManager / PipelineRegistry |
+| 工厂返回 shared_ptr<Workflow>、捕获 Context | 工厂返回 MakePipeline<具体子类>()，组件为子类成员 |
+| Workflow::run | protected OnEvent；资源操作实现对应 OnStartResources 等钩子 |
+| 宿主创建 Pipeline 并 BindWorkflow | 子类对象 Init；内部执行器由基类唯一持有，业务不绑定回调 |
+| modules / outputs | pipelines / outputs |
+| global.module_dirs | global.pipeline_dirs |
+| engine.max_module_instances | engine.max_pipeline_instances |
+| illuminator_module_describe / IlModuleDescriptor | illuminator_pipeline_describe / IlPipelineDescriptor，api_version=4 |
+| create 返回 Workflow* | create 返回转换为基类的 Pipeline*，宿主先 Stop 再 destroy |
+| WorkflowEvent / WorkflowProgress / WorkflowOutput | PipelineEvent / PipelineProgress / PipelineOutput |
+| src/modules | src/pipelines；核心调度实现位于 core/engine/detail |
+| CLI modules | CLI pipelines；run --source 的参数现在指定 Pipeline type |
+| metadata.module_id | metadata.pipeline_id；session_id 与 ILR v1 文件结构保持 |
 
-On-CPU 不再配置独立 stack_symbolizer 实例，改为模块 `config.symbolizer` 子配置；folded_stack 是它的一个输出。`run --source` 暂保留命令行拼写，但参数现在指定模块 type；列出能力使用 `modules` 命令。
+迁移配置时将 api_version 改为 4，modules 改为 pipelines，并迁移目录/实例上限字段。业务 type、config、outputs 的含义保持。配置加载器拒绝旧版和未知宿主字段，不静默猜测业务拓扑。离线读取历史 ILR 时，消费者若需要关联旧业务身份，可自行读取旧 metadata.module_id；新写出只产生 pipeline_id。
+
+旧 API 1/2 Plugin 节点链同样不兼容：将 steps/sinks 中有业务顺序的采集、处理和聚合写入具体 Pipeline::OnEvent，只把最终写出放入 outputs。内部采集组件位于 collectors，处理工具位于 processing，输出位于 outputs，不再继承通用 Plugin。On-CPU 使用 config.symbolizer 子配置，不注册独立符号化实例。
+
+### 所有权迁移检查
+
+用 MakePipeline 创建内置对象；动态库按 SDK 返回 new 的基类指针并在库内 delete。不要再依赖基类析构调用虚钩子。最后一个所有者在管理/宿主线程释放，先完成 Stop、EndInput 和输出排空，再释放子类成员和动态库。显式 Stop 失败时保留实例重试；最终 deleter 安全优先，永久阻塞仍可能等待，资源清理返回失败会 terminate。
 
 ## 后续扩展约束
 
-同模块并发前必须明确：共享状态归谁、结果怎样归并、失败是否取消其他任务、更新和停止如何等待所有在途任务。独立资源消费可以拆成模块实例或模块特有异步边界；当前没有独立 Plugin 执行器。
+同一 Pipeline 并发前必须明确：共享状态归谁、结果怎样归并、失败是否取消其他任务、更新和停止如何等待所有在途任务。独立资源消费可以拆成多个 Pipeline 实例或业务专有异步边界；当前没有独立 Plugin 执行器。
 
-新增前端先补管理查询与数据分析 API，不应让 UI 直接修改业务内部函数调用顺序。新增平台先实现 EventLoop 后端和真实采集模块，不将 Linux fd 假设渗入核心协议。
+新增前端先补管理查询与数据分析 API，不应让 UI 直接修改业务内部函数调用顺序。新增平台先实现 EventLoop 后端和真实采集 Pipeline，不将 Linux fd 假设渗入核心协议。

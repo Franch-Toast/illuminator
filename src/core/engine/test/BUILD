@@ -30,11 +30,11 @@ cc_test(
 
 cc_test(
     name = "pipeline_integration_test",
-    srcs = ["pipeline_integration_test.cc", "test_workflows.h"],
+    srcs = ["pipeline_integration_test.cc", "executor_test_support.h"],
     deps = [
         "//src/core:common",
         "//src/core:engine",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
         "@googletest//:gtest_main",
     ],
 )
@@ -62,27 +62,27 @@ cc_test(
 
 cc_test(
     name = "pipeline_dynamic_sink_test",
-    srcs = ["pipeline_dynamic_sink_test.cc", "test_workflows.h"],
+    srcs = ["pipeline_dynamic_sink_test.cc", "executor_test_support.h"],
     deps = [
         "//src/core:engine",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
         "@googletest//:gtest_main",
     ],
 )
 
 cc_test(
     name = "stress_test",
-    srcs = ["stress_test.cc", "test_workflows.h"],
+    srcs = ["stress_test.cc", "executor_test_support.h"],
     deps = [
         "//src/core:engine",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
         "@googletest//:gtest_main",
     ],
 )
 
 cc_test(
     name = "pipeline_shutdown_test",
-    srcs = ["pipeline_shutdown_test.cc", "test_workflows.h"],
+    srcs = ["pipeline_shutdown_test.cc", "executor_test_support.h"],
     deps = [
         "//src/core:engine",
         "@googletest//:gtest_main",
@@ -90,9 +90,9 @@ cc_test(
 )
 
 cc_library(
-    name = "workflow_test_support",
+    name = "executor_test_support",
     testonly = True,
-    hdrs = ["test_workflows.h"],
-    visibility = ["//src/modules/test:__pkg__"],
-    deps = ["//src/core:engine", "//src/core:workflow"],
+    hdrs = ["executor_test_support.h"],
+    visibility = ["//src/pipelines/test:__pkg__"],
+    deps = ["//src/core:engine", "//src/core:pipeline_protocol"],
 )

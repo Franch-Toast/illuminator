@@ -24,7 +24,7 @@
 //
 // StorageFactory — 存储后端工厂
 // =================================
-// 类似 ModuleRegistry，提供"按名称创建存储后端实例"的能力
+// 类似 PipelineRegistry，提供"按名称创建存储后端实例"的能力
 // - Register(name, creator): 注册工厂函数
 // - Create(name): 创建实例
 // - Available(): 列出可用后端
@@ -139,7 +139,7 @@ class StorageBackend {
 // ============================================================================
 // StorageFactory — 存储后端工厂
 // ============================================================================
-// 类似 ModuleRegistry，管理存储后端的注册和创建。
+// 类似 PipelineRegistry，管理存储后端的注册和创建。
 // 内置的 SQLite 后端通过静态初始化器自动注册。
 class StorageFactory {
    public:

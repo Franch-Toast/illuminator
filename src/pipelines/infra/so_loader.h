@@ -1,25 +1,26 @@
 // ============================================================================
-// Illuminator SoLoader — 动态库（.so）模块加载器
+// Illuminator SoLoader — 动态库（.so）Pipeline 加载器
 // ============================================================================
 //
-// SoLoader 负责在运行时通过 dlopen/dlsym 加载共享库（.so）格式的模块。
-// 这使得用户可以开发和部署独立的模块动态库，无需重新编译主程序。
+// SoLoader 负责在运行时通过 dlopen/dlsym 加载共享库（.so）格式的 Pipeline。
+// 这使得用户可以开发和部署独立的 Pipeline 动态库，无需重新编译主程序。
 //
 // 加载流程：
 // ==========
 // 1. dlopen(path, RTLD_NOW | RTLD_LOCAL)
 //    - RTLD_NOW: 立即解析所有符号（而非懒加载），可以在加载时发现缺失符号
-//    - RTLD_LOCAL: 模块符号不对外暴露，避免符号冲突
+//    - RTLD_LOCAL: Pipeline 符号不对外暴露，避免符号冲突
 //
-// 2. dlsym(handle, "illuminator_module_describe")
-//    - 查找约定的导出函数 illuminator_module_describe
-//    - 该函数返回 IlModuleDescriptor* 描述模块信息
+// 2. dlsym(handle, "illuminator_pipeline_describe")
+//    - 查找约定的导出函数 illuminator_pipeline_describe
+//    - 该函数返回 IlPipelineDescriptor* 描述 Pipeline 信息
 //
 // 3. 保存 handle（用于后续 dlclose）和 descriptor
 //
 // 生命周期管理：
 // ==============
-// SoLoader 析构时自动 dlclose 所有加载的库，防止内存泄漏。
+// SoLoader、已注册工厂与实例共享库 token；最后一个 token 释放时 dlclose。
+// 实例的具体析构必须完成后才释放 token，不能仅随加载器析构就提前卸载。
 // ============================================================================
 
 #pragma once
@@ -33,7 +34,7 @@
 
 #include "core/common/logging.h"
 #include "core/common/status.h"
-#include "modules/api/module_api.h"
+#include "pipelines/api/pipeline_api.h"
 
 namespace illuminator {
 
@@ -49,12 +50,12 @@ class SoLoader {
         return allowed_dirs_;
     }
 
-    Status LoadModule(const std::string& path) {
+    Status LoadPipeline(const std::string& path) {
         if (!IsPathAllowed(path)) {
             return Status::Error(
                 StatusCode::kPermissionDenied,
-                "Module path '" + path +
-                    "' is not under any allowed module directory");
+                "Pipeline path '" + path +
+                    "' is not under any allowed pipeline directory");
         }
 
         void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -63,32 +64,33 @@ class SoLoader {
                                  std::string("dlopen failed: ") + dlerror());
         }
 
-        // 第二步：查找导出符号 illuminator_module_describe
-        auto describe_fn = reinterpret_cast<IlModuleDescribeFn>(
-            dlsym(handle, IL_MODULE_EXPORT_NAME));
+        // 第二步：查找导出符号 illuminator_pipeline_describe
+        auto describe_fn = reinterpret_cast<IlPipelineDescribeFn>(
+            dlsym(handle, IL_PIPELINE_EXPORT_NAME));
         if (!describe_fn) {
             dlclose(handle);  // 找不到符号，立即释放
-            return Status::Error(StatusCode::kInvalidArgument,
-                                 std::string("API 1/2 plugins are unsupported; "
-                                             "API 3 requires symbol: ") +
-                                     IL_MODULE_EXPORT_NAME);
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                std::string("API 1/2/3 extensions are unsupported; "
+                            "API 4 requires symbol: ") +
+                    IL_PIPELINE_EXPORT_NAME);
         }
 
-        // 第三步：调用 describe 函数获取模块描述符
-        const IlModuleDescriptor* desc = describe_fn();
+        // 第三步：调用 describe 函数获取 Pipeline 描述符
+        const IlPipelineDescriptor* desc = describe_fn();
         if (!desc) {
             dlclose(handle);
             return Status::Error(StatusCode::kInternal,
-                                 "Module describe() returned null");
+                                 "Pipeline describe() returned null");
         }
 
         // 第四步：校验 API 版本兼容性
-        if (desc->api_version != IL_MODULE_API_VERSION) {
+        if (desc->api_version != IL_PIPELINE_API_VERSION) {
             const std::string message =
-                std::string("Module '") +
+                std::string("Pipeline '") +
                 (desc->name ? desc->name : "<unnamed>") + "' API version " +
                 std::to_string(desc->api_version) + " != host version " +
-                std::to_string(IL_MODULE_API_VERSION);
+                std::to_string(IL_PIPELINE_API_VERSION);
             dlclose(handle);
             return Status::Error(StatusCode::kInvalidArgument, message);
         }
@@ -96,7 +98,7 @@ class SoLoader {
         if (!desc->name || !desc->version || !desc->create || !desc->destroy) {
             dlclose(handle);
             return Status::Error(StatusCode::kInvalidArgument,
-                                 "incomplete module descriptor");
+                                 "incomplete pipeline descriptor");
         }
         handles_.emplace_back(handle, [](void* library) { dlclose(library); });
         descriptors_.push_back(desc);  // 保存描述符
@@ -107,8 +109,8 @@ class SoLoader {
         return handles_.at(index);
     }
 
-    // ---- 获取所有已加载模块的描述符 ----
-    const std::vector<const IlModuleDescriptor*>& Descriptors() const {
+    // ---- 获取所有已加载 Pipeline 的描述符 ----
+    const std::vector<const IlPipelineDescriptor*>& Descriptors() const {
         return descriptors_;
     }
 
@@ -137,7 +139,7 @@ class SoLoader {
     }
 
     std::vector<std::shared_ptr<void>> handles_;
-    std::vector<const IlModuleDescriptor*> descriptors_;
+    std::vector<const IlPipelineDescriptor*> descriptors_;
     std::vector<std::string> allowed_dirs_;
 };
 

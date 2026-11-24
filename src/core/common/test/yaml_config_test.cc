@@ -1,3 +1,4 @@
+// 执行器与业务协议的回归验证：保护事件顺序、配置和资源边界。
 #include <gtest/gtest.h>
 #include "core/common/yaml_config_loader.h"
 
@@ -7,7 +8,7 @@ TEST(YamlConfigTest, LoadsCoreSettingsWithoutApplicationLayer) {
 global:
   log_level: debug
   data_dir: /tmp/core-data
-  module_dirs: [/tmp/plugins]
+  pipeline_dirs: [/tmp/plugins]
 engine:
   process_pool_threads: 3
   sink_pool_threads: 2
@@ -20,8 +21,8 @@ engine:
     ASSERT_TRUE(result.ok()) << result.status().message();
     EXPECT_EQ(result.value().log_level, "debug");
     EXPECT_EQ(result.value().data_dir, "/tmp/core-data");
-    ASSERT_EQ(result.value().module_dirs.size(), 1u);
-    EXPECT_EQ(result.value().module_dirs[0], "/tmp/plugins");
+    ASSERT_EQ(result.value().pipeline_dirs.size(), 1u);
+    EXPECT_EQ(result.value().pipeline_dirs[0], "/tmp/plugins");
     EXPECT_EQ(result.value().engine.process_pool_threads, 3u);
     EXPECT_EQ(result.value().engine.sink_pool_threads, 2u);
     EXPECT_EQ(result.value().engine.channel.size, "small");
@@ -39,10 +40,10 @@ TEST(YamlConfigTest, RejectsInvalidCoreConfiguration) {
         EXPECT_FALSE(YamlConfigLoader::LoadFromString(invalid).ok()) << invalid;
     }
 }
-TEST(YamlConfigTest, ParsesModuleWithNestedConfigAndOwnedOutputs) {
+TEST(YamlConfigTest, ParsesPipelineWithNestedConfigAndOwnedOutputs) {
     auto c = YamlConfigLoader::LoadFromString(R"(
-api_version: 3
-modules:
+api_version: 4
+pipelines:
   - id: cpu
     type: system_cpu
     config_revision: 7
@@ -55,22 +56,22 @@ modules:
         config: {auto_start: true}
 )");
     ASSERT_TRUE(c.ok()) << c.status().message();
-    ASSERT_EQ(c->modules.size(), 1u);
-    EXPECT_EQ(c->api_version, 3u);
-    EXPECT_EQ(c->modules[0].config["interval_ms"].AsInt(), 500);
-    EXPECT_EQ(c->modules[0].config["exclude"].AsList().size(), 2u);
-    EXPECT_EQ(c->modules[0].outputs[0].type, "recording");
-    EXPECT_EQ(c->ToRuntimeConfig().modules[0].config_revision, 7u);
+    ASSERT_EQ(c->pipelines.size(), 1u);
+    EXPECT_EQ(c->api_version, 4u);
+    EXPECT_EQ(c->pipelines[0].config["interval_ms"].AsInt(), 500);
+    EXPECT_EQ(c->pipelines[0].config["exclude"].AsList().size(), 2u);
+    EXPECT_EQ(c->pipelines[0].outputs[0].type, "recording");
+    EXPECT_EQ(c->ToRuntimeConfig().pipelines[0].config_revision, 7u);
 }
-TEST(YamlConfigTest, RejectsOldTopologyAndMalformedModules) {
+TEST(YamlConfigTest, RejectsOldTopologyAndMalformedPipelines) {
     for (const auto* invalid :
-         {"api_version: 2", "plugins: []", "pipelines: []",
+         {"api_version: 2", "api_version: 3", "plugins: []", "modules: []",
           "global: {plugin_dirs: []}", "engine: {collect_pool_threads: 1}",
-          "modules: [{id: a, type: t}]",
-          "modules: [{id: a, type: t, steps: []}]",
-          "modules: [{id: a, type: t, outputs: [{id: f, type: s}, {id: f, "
+          "pipelines: [{id: a, type: t}]",
+          "pipelines: [{id: a, type: t, steps: []}]",
+          "pipelines: [{id: a, type: t, outputs: [{id: f, type: s}, {id: f, "
           "type: s}]}]",
-          "modules: [{id: a, type: t, config_revision: 0, outputs: [{id: f, "
+          "pipelines: [{id: a, type: t, config_revision: 0, outputs: [{id: f, "
           "type: s}]}]",
           "engine: {event_loop_threads: 2}",
           "engine: {channel: {backpressure_high: .nan}}"})

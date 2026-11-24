@@ -1,4 +1,5 @@
-// 命令行宿主：解析运行参数、构造模块配置并展示快照；业务编排位于 modules。
+// 命令行宿主：解析运行参数、构造 Pipeline 配置并展示快照；业务编排位于
+// pipelines。
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -15,8 +16,8 @@
 #include "core/common/yaml_config_loader.h"
 #include "core/engine/infrastructure_manager.h"
 #include "core/engine/pipeline.h"
-#include "modules/infra/builtin_modules.h"
-#include "modules/infra/module_manager.h"
+#include "pipelines/infra/builtin_pipelines.h"
+#include "pipelines/infra/pipeline_manager.h"
 #include "outputs/recording_sink/recording_sink.h"
 #include "storage/sqlite_backend/sqlite_backend.h"
 
@@ -27,27 +28,33 @@ void SignalHandler(int) {
     interrupted = 1;
 }
 
-// 无特权的合成业务模块：用于验证调度、异步录制和退出流程。
-std::shared_ptr<Workflow> DemoWorkflow() {
-    auto counter = std::make_shared<int64_t>(0);
-    auto w = std::make_shared<Workflow>();
-    w->name = "demo_counter";
-    w->triggers = [] {
-        return std::vector<WorkflowTrigger>{
-            {WorkflowEventKind::kTimer, std::chrono::milliseconds(50), -1, 0}};
-    };
-    w->run = [counter](const WorkflowEvent& e, WorkflowProgress&,
-                       WorkflowOutput& out) {
-        if (e.kind != WorkflowEventKind::kTimer)
+// 无特权的合成业务 Pipeline：用于验证调度、异步录制和退出流程。
+class DemoPipeline final : public Pipeline {
+   public:
+    PipelineDescription Describe() const override {
+        return {
+            "demo_counter", "1", "合成计数采集", {DataBatch::Type::kMetrics}};
+    }
+
+   protected:
+    std::vector<PipelineTrigger> OnTriggers() const override {
+        return {
+            {PipelineEventKind::kTimer, std::chrono::milliseconds(50), -1, 0}};
+    }
+    Status OnEvent(const PipelineEvent& e, PipelineProgress&,
+                   PipelineOutput& out) override {
+        if (e.kind != PipelineEventKind::kTimer)
             return Status::Ok();
         auto b = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
         auto& r = b->AddRecord();
         r.timestamp = NowTimestamp();
-        r.SetField(b->InternString("value"), ++*counter);
+        r.SetField(b->InternString("value"), ++counter_);
         return out.Emit(std::move(b));
-    };
-    return w;
-}
+    }
+
+   private:
+    int64_t counter_ = 0;  // 仅由本 Pipeline 的串行主流程访问。
+};
 
 struct Options {
     std::string command;
@@ -64,13 +71,13 @@ struct Options {
 void Usage() {
     std::cout
         << "Illuminator core runtime\n"
-        << "Usage: illuminator <demo|run|profile|modules|storage|version> "
+        << "Usage: illuminator <demo|run|profile|pipelines|storage|version> "
            "[options]\n"
         << "  demo                 Run a synthetic Source -> RecordingSink "
            "pipeline\n"
-        << "  run --source <name>  Run a registered module (including .so "
-           "modules)\n"
-        << "  run --config <path>  Run business modules declared in YAML\n"
+        << "  run --source <name>  Run a registered pipeline (including .so "
+           "pipelines)\n"
+        << "  run --config <path>  Run business pipelines declared in YAML\n"
         << "  profile --pid <list> Collect on-CPU folded stacks for processes\n"
         << "  --sink <name>        Registered output (default: recording)\n"
         << "  --config <path>      Core YAML configuration\n"
@@ -83,9 +90,9 @@ void Usage() {
            "default 49)\n";
 }
 
-// 配置驱动运行：实例创建、Pipeline 装配与生命周期全部交给 ModuleManager。
+// 配置驱动运行：实例创建、Pipeline 装配与生命周期全部交给 PipelineManager。
 int RunManaged(const Options& options, const GlobalConfig& config) {
-    auto& manager = ModuleManager::Instance();
+    auto& manager = PipelineManager::Instance();
     Status status = manager.ApplyConfig(config.ToRuntimeConfig());
     if (!status.ok()) {
         IL_ERROR("ApplyConfig: {}", status.ToString());
@@ -105,11 +112,11 @@ int RunManaged(const Options& options, const GlobalConfig& config) {
     }
     status = manager.Stop();
 
-    for (const auto& spec : config.modules) {
+    for (const auto& spec : config.pipelines) {
         auto snapshot = manager.GetSnapshot(spec.id);
         if (!snapshot.ok())
             continue;
-        std::cout << "module=" << spec.id << " type=" << spec.type
+        std::cout << "pipeline=" << spec.id << " type=" << spec.type
                   << " state=" << snapshot->applied_state
                   << " revision=" << snapshot->applied_revision
                   << " session=" << snapshot->runtime.session_id
@@ -134,23 +141,24 @@ int RunManaged(const Options& options, const GlobalConfig& config) {
 
 int Run(const Options& options, const GlobalConfig& config) {
     if (options.command == "demo")
-        ModuleRegistry::Instance().Register("demo_counter", DemoWorkflow);
+        PipelineRegistry::Instance().Register(
+            "demo_counter", [] { return MakePipeline<DemoPipeline>(); });
     GlobalConfig runtime = config;
-    runtime.api_version = 3;
-    runtime.modules.clear();
-    ModuleSpec module;
-    module.id = "input";
-    module.type = options.command == "demo" ? "demo_counter" : options.source;
+    runtime.api_version = 4;
+    runtime.pipelines.clear();
+    PipelineSpec pipeline;
+    pipeline.id = "input";
+    pipeline.type = options.command == "demo" ? "demo_counter" : options.source;
     OutputSpec output;
     output.id = "output";
     output.type = options.sink;
-    output.config.Set("feature_name", module.type);
+    output.config.Set("feature_name", pipeline.type);
     output.config.Set("output_dir", options.output_dir.empty()
                                         ? config.data_dir
                                         : options.output_dir);
     output.config.Set("auto_start", "true");
-    module.outputs = {output};
-    runtime.modules = {module};
+    pipeline.outputs = {output};
+    runtime.pipelines = {pipeline};
     return RunManaged(options, runtime);
 }
 
@@ -169,7 +177,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (options.command != "demo" && options.command != "run" &&
-        options.command != "profile" && options.command != "modules" &&
+        options.command != "profile" && options.command != "pipelines" &&
         options.command != "storage" && options.command != "version") {
         Usage();
         return 2;
@@ -224,8 +232,8 @@ int main(int argc, char** argv) {
         std::cout << kBuildVersion << '\n';
         return 0;
     }
-    // run 既可以走 --source 单模块路径，也可以走 --config 中的
-    // modules/outputs； 具体校验在读取配置后完成。
+    // run 既可以走 --source 单 Pipeline 路径，也可以走 --config 中的
+    // pipelines/outputs； 具体校验在读取配置后完成。
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
     try {
@@ -242,15 +250,15 @@ int main(int argc, char** argv) {
         spdlog::set_level(spdlog::level::from_str(config.log_level));
         ConfigureFileLogging(config.log_file, config.log_max_size,
                              config.log_max_files);
-        RegisterBuiltinModules();
-        auto& manager = ModuleManager::Instance();
-        auto status = manager.LoadModulesFromDirs(config.module_dirs);
+        RegisterBuiltinPipelines();
+        auto& manager = PipelineManager::Instance();
+        auto status = manager.LoadPipelinesFromDirs(config.pipeline_dirs);
         if (!status.ok()) {
-            IL_ERROR("Module loading: {}", status.message());
+            IL_ERROR("Pipeline loading: {}", status.message());
             return 1;
         }
-        if (options.command == "modules") {
-            manager.PrintRegisteredModules();
+        if (options.command == "pipelines") {
+            manager.PrintRegisteredPipelines();
             return 0;
         }
         if (options.command == "storage") {
@@ -263,13 +271,13 @@ int main(int argc, char** argv) {
                 std::cerr << "profile requires --pid <pid[,pid...]>\n";
                 return 2;
             }
-            // 程序化选择 On-CPU 完整模块及 folded_stack 输出，
+            // 程序化选择 On-CPU 完整 Pipeline 及 folded_stack 输出，
             // 便于没有 YAML 时直接验证 eBPF 采样链路。
             GlobalConfig profile = config;
-            profile.api_version = 3;
-            profile.modules.clear();
+            profile.api_version = 4;
+            profile.pipelines.clear();
 
-            ModuleSpec source;
+            PipelineSpec source;
             source.id = "profile";
             source.type = "on_cpu_profile";
             source.config.Set("sample_hz", int64_t{options.sample_hz});
@@ -303,15 +311,15 @@ int main(int argc, char** argv) {
                                           ? "/tmp/on_cpu.folded"
                                           : options.output);
             source.outputs = {sink};
-            profile.modules.push_back(source);
+            profile.pipelines.push_back(source);
             return RunManaged(options, profile);
         }
-        if (options.command == "run" && !config.modules.empty()) {
+        if (options.command == "run" && !config.pipelines.empty()) {
             return RunManaged(options, config);
         }
         if (options.command == "run" && options.source.empty()) {
             std::cerr
-                << "run requires --source <name> or a config with modules\n";
+                << "run requires --source <name> or a config with pipelines\n";
             return 2;
         }
         return Run(options, config);

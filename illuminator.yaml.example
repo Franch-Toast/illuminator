@@ -1,16 +1,16 @@
-# API 3：完整业务模块拥有自己的输出；不再配置内部节点链。
+# API 4：完整业务 Pipeline 拥有自己的输出；不再配置内部节点链。
 # 运行：bazel run //src/cli:illuminator -- run --config illuminator.yaml.example --duration 3
-api_version: 3
+api_version: 4
 global:
   log_level: info
   data_dir: ./data
-  module_dirs: []
+  pipeline_dirs: []
 engine:
   process_pool_threads: 2
   sink_pool_threads: 2
   event_loop_threads: 1
   management_threads: 1
-  max_module_instances: 64
+  max_pipeline_instances: 64
   managed_memory_bytes: 67108864 # 预留，当前不执行全局内存准入
   channel:
     size: medium # small=1024 / medium=4096 / large=16384 项
@@ -18,7 +18,7 @@ engine:
     backpressure_high: 0.8
     backpressure_low: 0.2
 
-modules:
+pipelines:
   # ---- 系统指标采集 ----
   - id: cpu
     type: system_cpu
@@ -75,7 +75,7 @@ modules:
         type: recording
         config: {feature_name: process, output_dir: ./data, auto_start: true}
 
-  # eBPF 模块内部完成采样、增量计算、符号化；需要 ebpf 构建与内核权限。
+  # eBPF Pipeline 内部完成采样、增量计算、符号化；需要 ebpf 构建与内核权限。
   # - id: on_cpu
   #   type: on_cpu_profile
   #   config:

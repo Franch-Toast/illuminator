@@ -1,6 +1,7 @@
+// 执行器与业务协议的回归验证：保护事件顺序、配置和资源边界。
 #include <gtest/gtest.h>
 #include <future>
-#include "src/core/engine/test/test_workflows.h"
+#include "src/core/engine/test/executor_test_support.h"
 namespace illuminator {
 namespace {
 using namespace test;
@@ -8,7 +9,7 @@ TEST(StressTest, ConcurrentProducersPreserveAcceptedWorkAcrossPipelines) {
     auto process = std::make_shared<ThreadPool>(2),
          sink = std::make_shared<ThreadPool>(2);
     CapturedOutput out1, out2;
-    Pipeline a("a"), b("b");
+    PipelineExecutor a("a"), b("b");
     Assemble(a, std::make_shared<Node>(), out1.Sink());
     Assemble(b, std::make_shared<Node>(), out2.Sink());
     for (auto* p : {&a, &b}) {

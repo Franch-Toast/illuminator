@@ -1,14 +1,14 @@
-# 模块与输出参考
+# Pipeline 与输出参考
 
-[返回总览](../README.md)。本文列出当前实现的内置业务模块、配置键、输出标签/字段和限制。
+[返回总览](../README.md)。本文列出当前实现的内置业务 Pipeline、配置键、输出标签/字段和限制。
 
-宿主以完整业务模块管理配置和生命周期。Pipeline 调用模块工作流，内部直接
-调用普通 Collect/Process 方法；输出通过 Output 的 Write/Flush 接口异步执行。
+宿主以 Pipeline 子类管理配置和生命周期。子类在 OnEvent 中直接
+调用成员采集器和处理工具的 Collect/Process 方法；输出通过 Output 的 Write/Flush 接口异步执行。
 
-采集模块遵循以下约定：
+采集 Pipeline 遵循以下约定：
 
 - `interval_ms` 为采集周期，范围 `50..60000`，默认 `1000`；
-- 速率型模块首次采集建立基线，增量从第二个周期开始；system_memory 直接返回当前值；
+- 速率型业务首次采集建立基线，增量从第二个周期开始；system_memory 直接返回当前值；
 - 计数器回退（进程重启、设备热插拔）时跳过本次速率，不输出负数；
 - `Reconfigure` 成功后会丢弃旧基线，避免新旧口径混算；
 - `Pause` 停止产生新批次，`Resume` 后重新建立基线；
@@ -143,7 +143,7 @@ fields：`cpu_percent`、`user_percent`、`system_percent`、`rss_bytes`、
 
 ## On-CPU 内部组件：stack_symbolizer
 
-这不是可独立注册/启停的模块，配置位于 `on_cpu_profile.config.symbolizer`。
+这不是可独立注册/启停的业务，配置位于 `on_cpu_profile.config.symbolizer`。
 
 将 `StackSample` 的地址解析为函数名和模块名，保留原始地址。
 
@@ -180,3 +180,10 @@ fields：`cpu_percent`、`user_percent`、`system_percent`、`rss_bytes`、
 接受任意类型批次，按 `.ilr` v1 NDJSON 格式异步落盘。配置包含 feature_name（流名称）、output_dir、max_file_mb（默认 100）、auto_start（默认 false）。CLI 程序化运行会设置 auto_start=true。结束输入事件先刷新，Stop 关闭文件。文件路径和已写批次数在停止后的资源快照中可查询。
 
 所有终端输出由 Pipeline 通过 SinkPool 串行调用，只有只读批次视图；数据队列满时按引擎配置丢弃并计数，不承诺无损。
+
+## 类与目录映射
+
+`src/pipelines/metric_pipeline.h` 定义 MetricPipeline 模板和五个指标子类；
+`src/pipelines/on_cpu_profile_pipeline.h` 定义 OnCpuProfilePipeline。
+这些子类拥有组件，PipelineManager 不再额外创建 Module 或 Workflow。
+资源钩子、注册方式与所有权要求见 [Pipeline 开发](core-architecture/03-pipeline-contract-and-platform.md)。

@@ -78,7 +78,8 @@ TEST(ThreadPoolTest, NumThreadsMatchesConstructor) {
     EXPECT_EQ(single.NumThreads(), 1u);
 }
 
-// 任务抛出异常：异常应保存在 packaged_task/future 中，且工作线程继续服务后续任务。
+// 任务抛出异常：异常应保存在 packaged_task/future
+// 中，且工作线程继续服务后续任务。
 TEST(ThreadPoolTest, TaskExceptionDoesNotKillWorkerThreads) {
     ThreadPool pool(2);
     auto bad = pool.Submit([]() -> int {
@@ -96,7 +97,8 @@ TEST(ThreadPoolTest, TaskExceptionDoesNotKillWorkerThreads) {
     EXPECT_TRUE(done.load(std::memory_order_acquire));
 }
 
-// 析构：在仍有“执行中”任务时销毁线程池，应阻塞直到任务结束，future 仍可取到结果。
+// 析构：在仍有“执行中”任务时销毁线程池，应阻塞直到任务结束，future
+// 仍可取到结果。
 TEST(ThreadPoolTest, DestructorWaitsForInFlightTasks) {
     std::promise<void> started;
     std::promise<void> unblock;
@@ -151,7 +153,8 @@ bool WaitUntil(Pred pred,
                std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
     auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (pred()) return true;
+        if (pred())
+            return true;
         std::this_thread::yield();
     }
     return pred();
@@ -264,7 +267,8 @@ TEST(ThreadPoolTest, CloseRejectsNewWorkButDrainsAccepted) {
 
     release.set_value();
     blocker.wait();
-    EXPECT_TRUE(WaitUntil([&] { return pool.PendingTasks() == 0; }));
+    // 队列为空只代表 worker 已取出任务；关闭后必须等待在途任务完成。
+    pool.DrainAndStop();
     EXPECT_EQ(executed.load(), 2);
 }
 
@@ -288,8 +292,7 @@ TEST(ThreadPoolTest, CancelPendingNotifiesCancelledTasks) {
 
     std::atomic<bool> done_executed{true};
     std::atomic<bool> done_called{false};
-    ASSERT_EQ(pool.TrySubmit([] {},
-                             ThreadPool::TaskCost{},
+    ASSERT_EQ(pool.TrySubmit([] {}, ThreadPool::TaskCost{},
                              [&](bool executed) {
                                  done_executed.store(executed);
                                  done_called.store(true);
@@ -326,9 +329,8 @@ TEST(ThreadPoolTest, WaiterIsWokenWhenCapacityIsReleased) {
 
     std::promise<void> woken;
     ThreadPool::WaiterId waiter_id = 0;
-    auto result = pool.TrySubmitOrWait(
-        [] {}, ThreadPool::TaskCost{}, nullptr,
-        [&] { woken.set_value(); }, &waiter_id);
+    auto result = pool.TrySubmitOrWait([] {}, ThreadPool::TaskCost{}, nullptr,
+                                       [&] { woken.set_value(); }, &waiter_id);
     EXPECT_EQ(result, ThreadPool::SubmitResult::kFull);
     EXPECT_NE(waiter_id, 0u);
     EXPECT_EQ(pool.GetStats().waiters, 1u);
@@ -370,10 +372,10 @@ TEST(ThreadPoolTest, CancelWaiterSuppressesWakeup) {
 
     std::atomic<int> wake_count{0};
     ThreadPool::WaiterId waiter_id = 0;
-    ASSERT_EQ(pool.TrySubmitOrWait(
-                  [] {}, ThreadPool::TaskCost{}, nullptr,
-                  [&] { wake_count.fetch_add(1); }, &waiter_id),
-              ThreadPool::SubmitResult::kFull);
+    ASSERT_EQ(
+        pool.TrySubmitOrWait([] {}, ThreadPool::TaskCost{}, nullptr,
+                             [&] { wake_count.fetch_add(1); }, &waiter_id),
+        ThreadPool::SubmitResult::kFull);
     pool.CancelWaiter(waiter_id);
     EXPECT_EQ(pool.GetStats().waiters, 0u);
 

@@ -1,22 +1,23 @@
+// 执行器与业务协议的回归验证：保护事件顺序、配置和资源边界。
 #include <gtest/gtest.h>
 #include <atomic>
 #include <future>
 #include <thread>
 #include <unistd.h>
-#include "src/core/engine/test/test_workflows.h"
+#include "src/core/engine/test/executor_test_support.h"
 namespace illuminator {
 namespace {
 using namespace test;
 TEST(PipelineIntegrationTest, DirectCallsSerialAndOrdered) {
     CapturedOutput output;
-    Pipeline p("ordered");
+    PipelineExecutor p("ordered");
     auto first = std::make_shared<Node>();
     auto second = std::make_shared<Node>();
     std::thread::id previous;
     uint64_t previous_turn = 0;
     std::atomic<int> active{0};
-    first->fn = [&](const TestEvent& e, WorkflowOutput& o) {
-        if (e.kind != WorkflowEventKind::kData)
+    first->fn = [&](const TestEvent& e, PipelineOutput& o) {
+        if (e.kind != PipelineEventKind::kData)
             return Status::Ok();
         EXPECT_EQ(active.fetch_add(1), 0);
         previous = std::this_thread::get_id();
@@ -24,30 +25,30 @@ TEST(PipelineIntegrationTest, DirectCallsSerialAndOrdered) {
         active.fetch_sub(1);
         return o.Emit(e.MutableData());
     };
-    second->fn = [&](const TestEvent& e, WorkflowOutput& o) {
-        if (e.kind != WorkflowEventKind::kData)
+    second->fn = [&](const TestEvent& e, PipelineOutput& o) {
+        if (e.kind != PipelineEventKind::kData)
             return Status::Ok();
         if (p.GetSnapshot().turns == previous_turn) {
             EXPECT_EQ(previous, std::this_thread::get_id());
         }
         return o.Emit(e.MutableData());
     };
-    auto business = std::make_shared<Workflow>();
-    business->run = [first, second](const WorkflowEvent& e, WorkflowProgress&,
-                                    WorkflowOutput& out) {
-        WorkflowOutput intermediate;
+    auto business = std::make_shared<detail::ExecutorCallbacks>();
+    business->run = [first, second](const PipelineEvent& e, PipelineProgress&,
+                                    PipelineOutput& out) {
+        PipelineOutput intermediate;
         auto st = first->Execute(TestEvent(e), intermediate);
         if (!st.ok())
             return st;
         for (auto& b : intermediate.Take()) {
-            st = second->Execute(TestEvent(WorkflowEvent::Data(std::move(b))),
+            st = second->Execute(TestEvent(PipelineEvent::Data(std::move(b))),
                                  out);
             if (!st.ok())
                 return st;
         }
         return Status::Ok();
     };
-    ASSERT_TRUE(p.BindWorkflow("business", business).ok());
+    ASSERT_TRUE(p.BindCallbacks("business", business).ok());
     ASSERT_TRUE(p.AddSink("out", output.Sink()).ok());
     ASSERT_TRUE(p.Start().ok());
     for (int i = 0; i < 30; ++i)
@@ -61,17 +62,17 @@ TEST(PipelineIntegrationTest, DirectCallsSerialAndOrdered) {
 }
 TEST(PipelineIntegrationTest, BusinessWindowFlushesDataBeforeOutputMarker) {
     CapturedOutput output;
-    Pipeline p("aggregate");
+    PipelineExecutor p("aggregate");
     auto aggregate = [] {
         auto total = std::make_shared<uint64_t>(0);
         return std::make_shared<Node>(
-            [total](const TestEvent& e, WorkflowOutput& o) {
-                if (e.kind == WorkflowEventKind::kData) {
+            [total](const TestEvent& e, PipelineOutput& o) {
+                if (e.kind == PipelineEventKind::kData) {
                     *total += e.Data()->sequence();
                     return Status::Ok();
                 }
-                if ((e.kind == WorkflowEventKind::kFlush ||
-                     e.kind == WorkflowEventKind::kEndInput) &&
+                if ((e.kind == PipelineEventKind::kFlush ||
+                     e.kind == PipelineEventKind::kEndInput) &&
                     *total) {
                     auto batch = Batch(*total);
                     *total = 0;
@@ -80,7 +81,7 @@ TEST(PipelineIntegrationTest, BusinessWindowFlushesDataBeforeOutputMarker) {
                 return Status::Ok();
             });
     };
-    ASSERT_TRUE(p.BindWorkflow("a", aggregate()).ok());
+    ASSERT_TRUE(p.BindCallbacks("a", aggregate()).ok());
     ASSERT_TRUE(p.AddSink("out", output.Sink()).ok());
     ASSERT_TRUE(p.Start().ok());
     ASSERT_TRUE(p.Enqueue(Batch(2)).ok());
@@ -96,22 +97,22 @@ TEST(PipelineIntegrationTest, SlowCollectionCannotBeOvertakenByFlush) {
     Gate gate;
     CapturedOutput output;
     std::vector<std::string> order;
-    Pipeline p("collection");
+    PipelineExecutor p("collection");
     auto input =
-        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kTimer) {
+        std::make_shared<Node>([&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kTimer) {
                 gate.Enter();
                 order.push_back("collect");
                 return o.Emit(Batch());
             }
-            if (e.kind == WorkflowEventKind::kFlush)
+            if (e.kind == PipelineEventKind::kFlush)
                 order.push_back("flush");
             return Status::Ok();
         });
     Assemble(p, input, output.Sink());
     ASSERT_TRUE(p.Start().ok());
     ASSERT_TRUE(
-        p.Trigger("input", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+        p.Trigger("input", TestEvent::Signal(PipelineEventKind::kTimer)).ok());
     EXPECT_TRUE(gate.Wait());
     EXPECT_TRUE(p.InjectFlush().ok());
     gate.Open();
@@ -122,11 +123,11 @@ TEST(PipelineIntegrationTest, IndependentPipelinesExecuteInParallel) {
     Gate one, two;
     CapturedOutput out1, out2;
     auto pool = std::make_shared<ThreadPool>(2);
-    Pipeline a("a"), b("b");
+    PipelineExecutor a("a"), b("b");
     auto block = [](Gate& gate) {
         return std::make_shared<Node>(
-            [&gate](const TestEvent& e, WorkflowOutput& o) {
-                if (e.kind == WorkflowEventKind::kData) {
+            [&gate](const TestEvent& e, PipelineOutput& o) {
+                if (e.kind == PipelineEventKind::kData) {
                     gate.Enter();
                     return o.Emit(e.MutableData());
                 }
@@ -151,13 +152,13 @@ TEST(PipelineIntegrationTest, IndependentPipelinesExecuteInParallel) {
 TEST(PipelineIntegrationTest,
      LongChainYieldsAndResumesWithoutReplayingActions) {
     CapturedOutput output;
-    Pipeline p("long");
+    PipelineExecutor p("long");
     std::vector<int> counts(32);
     auto workflow = std::make_shared<Node>();
-    workflow->continuation = [&](const WorkflowEvent& e,
-                                 WorkflowProgress& progress,
-                                 WorkflowOutput& out) {
-        if (e.kind != WorkflowEventKind::kData)
+    workflow->continuation = [&](const PipelineEvent& e,
+                                 PipelineProgress& progress,
+                                 PipelineOutput& out) {
+        if (e.kind != PipelineEventKind::kData)
             return Status::Ok();
         ++counts[progress.stage++];
         if (progress.stage < counts.size()) {
@@ -166,7 +167,7 @@ TEST(PipelineIntegrationTest,
         }
         return out.Emit(e.MutableData());
     };
-    ASSERT_TRUE(p.BindWorkflow("business", workflow).ok());
+    ASSERT_TRUE(p.BindCallbacks("business", workflow).ok());
     ASSERT_TRUE(p.AddSink("out", output.Sink()).ok());
     ASSERT_TRUE(p.Start().ok());
     ASSERT_TRUE(p.Enqueue(Batch(42)).ok());
@@ -178,13 +179,13 @@ TEST(PipelineIntegrationTest,
 }
 // 续跑跨 turn 后，后续采集与 Flush 仍不能越过第一事件的最后一个阶段。
 TEST(PipelineIntegrationTest, ContinuationCompletesBeforeFollowingEvents) {
-    Pipeline p("continuation-order");
+    PipelineExecutor p("continuation-order");
     CapturedOutput captured;
     std::vector<int> order;
-    auto workflow = std::make_shared<Workflow>();
-    workflow->run = [&](const WorkflowEvent& e, WorkflowProgress& progress,
-                        WorkflowOutput& out) {
-        if (e.kind == WorkflowEventKind::kData) {
+    auto workflow = std::make_shared<detail::ExecutorCallbacks>();
+    workflow->run = [&](const PipelineEvent& e, PipelineProgress& progress,
+                        PipelineOutput& out) {
+        if (e.kind == PipelineEventKind::kData) {
             order.push_back(int(e.Data()->sequence() * 100 + progress.stage));
             if (++progress.stage < 12) {
                 progress.Yield();
@@ -192,7 +193,7 @@ TEST(PipelineIntegrationTest, ContinuationCompletesBeforeFollowingEvents) {
             }
             return out.Emit(e.MutableData());
         }
-        if (e.kind == WorkflowEventKind::kFlush)
+        if (e.kind == PipelineEventKind::kFlush)
             order.push_back(999);
         return Status::Ok();
     };
@@ -212,10 +213,10 @@ TEST(PipelineIntegrationTest, ContinuationCompletesBeforeFollowingEvents) {
 }
 TEST(PipelineIntegrationTest, MultipleOutputsAreDepthFirst) {
     CapturedOutput output;
-    Pipeline p("fanout");
+    PipelineExecutor p("fanout");
     auto node =
-        std::make_shared<Node>([](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind != WorkflowEventKind::kData)
+        std::make_shared<Node>([](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind != PipelineEventKind::kData)
                 return Status::Ok();
             auto s = o.Emit(Batch(e.Data()->sequence() * 10));
             if (!s.ok())
@@ -238,7 +239,7 @@ TEST(PipelineIntegrationTest, CapacityWaitWakesWithoutDroppingWork) {
     auto pool = std::make_shared<ThreadPool>(options);
     auto held = pool->Submit([&] { gate.Enter(); });
     EXPECT_TRUE(gate.Wait());
-    Pipeline p("waiting");
+    PipelineExecutor p("waiting");
     Assemble(p, std::make_shared<Node>(), output.Sink());
     p.SetProcessPool(pool);
     EXPECT_TRUE(p.Start().ok());
@@ -251,9 +252,9 @@ TEST(PipelineIntegrationTest, CapacityWaitWakesWithoutDroppingWork) {
 }
 TEST(PipelineIntegrationTest, FaultStopsAdmissionAndPreservesError) {
     CapturedOutput output;
-    Pipeline p("fault");
-    Assemble(p, std::make_shared<Node>([](const TestEvent& e, WorkflowOutput&) {
-                 if (e.kind == WorkflowEventKind::kData)
+    PipelineExecutor p("fault");
+    Assemble(p, std::make_shared<Node>([](const TestEvent& e, PipelineOutput&) {
+                 if (e.kind == PipelineEventKind::kData)
                      throw std::runtime_error("bad node");
                  return Status::Ok();
              }),
@@ -267,10 +268,10 @@ TEST(PipelineIntegrationTest, FaultStopsAdmissionAndPreservesError) {
     EXPECT_TRUE(p.Stop().ok());
 }
 TEST(PipelineIntegrationTest, RejectsDuplicateAndIncompatibleNodes) {
-    Pipeline p("invalid");
+    PipelineExecutor p("invalid");
     auto node = std::make_shared<Node>();
-    EXPECT_TRUE(p.BindWorkflow("x", node).ok());
-    EXPECT_FALSE(p.BindWorkflow("y", node).ok());
+    EXPECT_TRUE(p.BindCallbacks("x", node).ok());
+    EXPECT_FALSE(p.BindCallbacks("y", node).ok());
     EXPECT_TRUE(p.AddSink("out", node).ok());
     EXPECT_TRUE(p.Start().ok());
     EXPECT_TRUE(p.Stop().ok());
@@ -281,11 +282,11 @@ TEST(PipelineIntegrationTest, ReadableOneShotDispatchesOnWorker) {
     auto loop = CreatePlatformEventLoop();
     ASSERT_TRUE(loop->Start().ok());
     CapturedOutput output;
-    Pipeline p("fd");
+    PipelineExecutor p("fd");
     std::atomic<int> reads{0};
     auto node =
-        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind != WorkflowEventKind::kReadable)
+        std::make_shared<Node>([&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind != PipelineEventKind::kReadable)
                 return Status::Ok();
             char byte;
             if (read(fds[0], &byte, 1) != 1)
@@ -293,7 +294,7 @@ TEST(PipelineIntegrationTest, ReadableOneShotDispatchesOnWorker) {
             ++reads;
             return o.Emit(Batch());
         });
-    node->triggers = {{WorkflowEventKind::kReadable, 0ms, fds[0], 7}};
+    node->triggers = {{PipelineEventKind::kReadable, 0ms, fds[0], 7}};
     Assemble(p, node, output.Sink());
     p.SetEventLoop(loop.get());
     ASSERT_TRUE(p.Start().ok());
@@ -315,21 +316,21 @@ TEST(PipelineIntegrationTest, FdNotificationSurvivesFullInputQueue) {
     Gate gate;
     CapturedOutput output;
     std::atomic<int> reads{0};
-    Pipeline p("full-fd", 1);
+    PipelineExecutor p("full-fd", 1);
     auto node =
-        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kData) {
+        std::make_shared<Node>([&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kData) {
                 gate.Enter();
                 return o.Emit(e.MutableData());
             }
-            if (e.kind == WorkflowEventKind::kReadable) {
+            if (e.kind == PipelineEventKind::kReadable) {
                 char byte;
                 if (read(fds[0], &byte, 1) == 1)
                     ++reads;
             }
             return Status::Ok();
         });
-    node->triggers = {{WorkflowEventKind::kReadable, 0ms, fds[0], 3}};
+    node->triggers = {{PipelineEventKind::kReadable, 0ms, fds[0], 3}};
     Assemble(p, node, output.Sink());
     p.SetEventLoop(loop.get());
     ASSERT_TRUE(p.Start().ok());
@@ -355,17 +356,17 @@ TEST(PipelineIntegrationTest, FdNotificationSurvivesFullInputQueue) {
     close(fds[1]);
 }
 TEST(PipelineIntegrationTest, MetadataTracksProducerAndConfigurationRevision) {
-    Pipeline p("metadata");
+    PipelineExecutor p("metadata");
     auto node =
-        std::make_shared<Node>([](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kTimer)
+        std::make_shared<Node>([](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kTimer)
                 return o.Emit(Batch());
             return Status::Ok();
         });
     std::vector<uint32_t> revisions;
     auto sink = std::make_shared<Node>(
-        [&](const TestEvent& e, WorkflowOutput&) {
-            if (e.kind == WorkflowEventKind::kData) {
+        [&](const TestEvent& e, PipelineOutput&) {
+            if (e.kind == PipelineEventKind::kData) {
                 EXPECT_EQ(e.Data()->source_plugin_id(), "in");
                 EXPECT_EQ(e.Data()->producer_plugin_id(), "in");
                 revisions.push_back(e.Data()->source_config_revision());
@@ -373,25 +374,25 @@ TEST(PipelineIntegrationTest, MetadataTracksProducerAndConfigurationRevision) {
             return Status::Ok();
         },
         true);
-    ASSERT_TRUE(p.BindWorkflow("in", node, 8).ok());
+    ASSERT_TRUE(p.BindCallbacks("in", node, 8).ok());
     ASSERT_TRUE(p.AddSink("out", sink).ok());
     ASSERT_TRUE(p.Start().ok());
     ASSERT_TRUE(
-        p.Trigger("in", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+        p.Trigger("in", TestEvent::Signal(PipelineEventKind::kTimer)).ok());
     ASSERT_TRUE(p.Pause().ok());
     ASSERT_TRUE(p.Reconfigure("in", {}).ok());
     ASSERT_TRUE(p.Resume().ok());
     ASSERT_TRUE(
-        p.Trigger("in", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+        p.Trigger("in", TestEvent::Signal(PipelineEventKind::kTimer)).ok());
     ASSERT_TRUE(p.Stop().ok());
     EXPECT_EQ(revisions, (std::vector<uint32_t>{8, 9}));
 }
 TEST(PipelineIntegrationTest, TimerOutputsHaveIncreasingSequences) {
-    Pipeline p("source-sequences");
+    PipelineExecutor p("source-sequences");
     CapturedOutput output;
     auto node =
-        std::make_shared<Node>([](const TestEvent& e, WorkflowOutput& out) {
-            if (e.kind == WorkflowEventKind::kTimer) {
+        std::make_shared<Node>([](const TestEvent& e, PipelineOutput& out) {
+            if (e.kind == PipelineEventKind::kTimer) {
                 auto status = out.Emit(Batch());
                 if (!status.ok())
                     return status;
@@ -402,7 +403,7 @@ TEST(PipelineIntegrationTest, TimerOutputsHaveIncreasingSequences) {
     Assemble(p, node, output.Sink());
     ASSERT_TRUE(p.Start().ok());
     ASSERT_TRUE(
-        p.Trigger("input", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+        p.Trigger("input", TestEvent::Signal(PipelineEventKind::kTimer)).ok());
     ASSERT_TRUE(p.Stop().ok());
     EXPECT_EQ(output.sequence, (std::vector<uint64_t>{1, 2}));
 }

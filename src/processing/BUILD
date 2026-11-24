@@ -13,7 +13,7 @@ cc_library(
     deps = [
         "//src/core:common",
         "//src/core:data",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
         ":common_utils",
     ],
 )

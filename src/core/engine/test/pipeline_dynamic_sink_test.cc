@@ -1,6 +1,7 @@
+// 执行器与业务协议的回归验证：保护事件顺序、配置和资源边界。
 #include <gtest/gtest.h>
 #include <atomic>
-#include "src/core/engine/test/test_workflows.h"
+#include "src/core/engine/test/executor_test_support.h"
 namespace illuminator {
 namespace {
 using namespace test;
@@ -8,16 +9,16 @@ TEST(PipelineOutputTest, SlowSinkDoesNotBlockNextCollectionAndPreservesOrder) {
     Gate gate;
     CapturedOutput captured;
     std::atomic<int> collections{0};
-    Pipeline p("async");
+    PipelineExecutor p("async");
     auto step =
-        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kTimer)
+        std::make_shared<Node>([&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kTimer)
                 return o.Emit(Batch(++collections));
             return Status::Ok();
         });
     auto sink = std::make_shared<Node>(
-        [&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kData && e.Data()->sequence() == 1)
+        [&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kData && e.Data()->sequence() == 1)
                 gate.Enter();
             auto recorder = captured.Sink();
             return recorder->Execute(e, o);
@@ -26,10 +27,10 @@ TEST(PipelineOutputTest, SlowSinkDoesNotBlockNextCollectionAndPreservesOrder) {
     Assemble(p, step, sink);
     ASSERT_TRUE(p.Start().ok());
     EXPECT_TRUE(
-        p.Trigger("input", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+        p.Trigger("input", TestEvent::Signal(PipelineEventKind::kTimer)).ok());
     EXPECT_TRUE(gate.Wait());
     EXPECT_TRUE(
-        p.Trigger("input", TestEvent::Signal(WorkflowEventKind::kTimer)).ok());
+        p.Trigger("input", TestEvent::Signal(PipelineEventKind::kTimer)).ok());
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (collections.load() < 2 &&
            std::chrono::steady_clock::now() < deadline)
@@ -42,9 +43,9 @@ TEST(PipelineOutputTest, SlowSinkDoesNotBlockNextCollectionAndPreservesOrder) {
 }
 TEST(PipelineOutputTest, RemovingOutputDrainsAndClosesOnlyThatConnection) {
     CapturedOutput a, b;
-    Pipeline p("remove");
+    PipelineExecutor p("remove");
     auto node = std::make_shared<Node>();
-    ASSERT_TRUE(p.BindWorkflow("in", node).ok());
+    ASSERT_TRUE(p.BindCallbacks("in", node).ok());
     ASSERT_TRUE(p.AddSink("a", a.Sink()).ok());
     ASSERT_TRUE(p.AddSink("b", b.Sink()).ok());
     ASSERT_TRUE(p.Start().ok());
@@ -58,11 +59,11 @@ TEST(PipelineOutputTest, RemovingOutputDrainsAndClosesOnlyThatConnection) {
 }
 TEST(PipelineOutputTest, OutputBacklogIsBoundedAndDroppedIsReported) {
     Gate gate;
-    Pipeline p("bounded", 1);
+    PipelineExecutor p("bounded", 1);
     CapturedOutput output;
     auto sink = std::make_shared<Node>(
-        [&](const TestEvent& e, WorkflowOutput&) {
-            if (e.kind == WorkflowEventKind::kData) {
+        [&](const TestEvent& e, PipelineOutput&) {
+            if (e.kind == PipelineEventKind::kData) {
                 gate.Enter();
             }
             return Status::Ok();

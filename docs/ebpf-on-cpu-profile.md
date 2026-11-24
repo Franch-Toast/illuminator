@@ -1,7 +1,7 @@
 # eBPF on-CPU 采样
 
-[返回总览](../README.md)。本文说明 `on_cpu_profile` 模块的工作方式、权限要求、
-输出格式与验证方法。对应的指标模块见 [模块参考](module-reference.md)。
+[返回总览](../README.md)。本文说明 `on_cpu_profile` Pipeline 的工作方式、权限要求、
+输出格式与验证方法。对应的指标 Pipeline 见 [Pipeline 参考](pipeline-reference.md)。
 
 ## 1. 目标
 
@@ -82,8 +82,8 @@ docker run --rm \
 ## 5. 配置与输出
 
 ```yaml
-api_version: 3
-modules:
+api_version: 4
+pipelines:
   - id: on_cpu
     type: on_cpu_profile
     config:
@@ -155,11 +155,11 @@ attach 需要特权环境，故意不放进 GitHub 托管 runner。
 - 用户栈依赖 frame pointer 与可读 ELF，完全 stripped 的二进制只能看到地址；
 - 内核符号依赖 `/proc/kallsyms` 权限；
 - 本期不做 DWARF 内联展开、Java/Python 解释器栈展开；
-- 不对不可信模块做进程隔离。
+- 不对不可信业务做进程隔离。
 
-## 8. 模块内顺序与最后窗口
+## 8. Pipeline 内顺序与最后窗口
 
-On-CPU 模块拥有采样器和符号化器。工作流先读取累计计数并计算窗口增量，
+OnCpuProfilePipeline 子类以成员方式拥有采样器和符号化器。工作流先读取累计计数并计算窗口增量，
 保存批次作为续跑进度，再符号化并发布到输出 FIFO；下一个业务事件不能越过它。
 Stop 先等主流程结束，关闭采样 gate，再通过 EndInput 读取最终差分并符号化，
 输出 Flush 排在这些批次后，最后释放 perf/BPF 资源。

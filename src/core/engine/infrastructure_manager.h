@@ -1,5 +1,5 @@
 // 共享运行设施：只创建一个事件循环和两个数据池，不理解业务类型。
-// ModuleManager 必须先停止全部 Pipeline，再 Stop 本设施；这样 worker 中
+// PipelineManager 必须先停止全部 Pipeline，再 Stop 本设施；这样 worker 中
 // 的业务调用和输出资源不会因池/事件循环提前析构而失效。
 #pragma once
 #include <memory>

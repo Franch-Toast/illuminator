@@ -1,79 +1,76 @@
-# Illuminator 当前架构：业务模块与串行工作流
+# Illuminator 当前架构：业务 Pipeline 与共享执行设施
 
-本文是当前代码的设计入口。配置和动态模块 SDK 使用 **API 3**；录制文件继续使用 **ILR v1**。旧的通用 Plugin 节点链已移除。
+本文是当前代码的设计入口。**Pipeline 是完整业务流的基类，具体采集功能实现 Pipeline 子类，PipelineManager 直接管理它们。** 配置与动态扩展 SDK 使用 **API 4**；文件格式仍为 **ILR v1**。Module、ModuleManager 和公开 Workflow 回调对象已经移除。
 
 ## 设计出发点
 
-Illuminator 面向低开销的性能监控与性能分析：既有 `/proc` 周期指标，也有 eBPF 内核采样、增量窗口、符号化和离线录制。对这些业务而言，资源会话与数据顺序比任意组合一个处理图更重要。
+Illuminator 面向低开销的性能监控与性能分析，包含 `/proc` 周期指标、eBPF 内核采样、窗口差分、符号化和离线录制。一次采集需要按业务要求读取计数、计算增量、过滤、聚合，再提交最终输出。业务代码最清楚这些步骤的顺序与状态，因此每种业务直接继承 Pipeline，在 `OnEvent` 中组织普通函数调用。
 
-一次采集可以先读取累计计数，再计算窗口增量、解析堆栈、过滤和聚合。业务拥有这些步骤的顺序和状态。宿主只需要知道怎样创建、配置、启停和观察这个完整业务。因此，扩展和管理的基本单位是 **Module（业务模块）**；**Pipeline 是模块使用的执行设施**，而非业务基类。
-
-每个托管模块拥有一个 `Workflow`、一条 `Pipeline` 和自己的输出资源。`Workflow` 是一组捕获业务上下文的回调，不要求每个采集器、符号化器和聚合器实现统一基类。添加业务时可以直接编写普通 C++ 流程。
+Pipeline 基类负责统一控制契约，内部 `PipelineExecutor` 负责调度机制；它不是另一个需要业务注册、配置或继承的层。采集器和处理器是 Pipeline 的普通成员，保留 Collect、Process 等自然接口。输出使用独立 Output 接口，因为阻塞写出需要稳定的异步边界。
 
 ## 运行结构
 
 ```mermaid
 flowchart TD
-    Config[API 3 配置 / 控制请求] --> Manager[ModuleManager：一个管理线程]
-    Manager --> Module[托管业务模块：配置、工作流、输出资源]
-    Event[EventLoop：定时器 / fd 就绪] --> Queue[模块 Pipeline 有界事件 FIFO]
-    Manager -->|生命周期屏障 / 有序 Flush| Queue
-    Module --> Queue
+    Config[API 4 配置 / 控制请求] --> Manager[PipelineManager：一个管理线程]
+    Manager --> Business[具体 Pipeline 子类：资源、状态、完整业务]
+    Event[EventLoop：定时器 / fd 就绪] --> Queue[内部执行器：有界事件 FIFO]
+    Manager -->|统一生命周期屏障| Business
+    Business --> Queue
     Queue --> Pool[共享 ProcessPool]
-    Pool --> Flow[完整业务工作流：普通调用 / 显式续跑]
+    Pool --> Flow[Pipeline.OnEvent：采集、处理、业务聚合]
     Flow --> OutQueue[每输出连接的有界 FIFO]
     OutQueue --> Sink[共享 SinkPool：Write / Flush]
     Sink --> File[ILR / folded 文件]
 ```
 
-默认一个事件线程、一个管理线程、两个 ProcessPool worker、两个 SinkPool worker。模块和内部组件都不创建专属 ProcessThread。没有 CollectPool，也没有公开的 TimerWheel。Linux EventLoop 在内部使用 epoll、eventfd、timerfd 和定时器优先队列。
+默认一个事件线程、一个管理线程、两个 ProcessPool worker、两个 SinkPool worker。增加 Pipeline 实例不增加专属线程。没有 CollectPool、ProcessThread 或公开 TimerWheel；Linux EventLoop 内部使用 epoll、eventfd、timerfd 与定时器优先队列。
 
 ## 必须保持的语义
 
-1. 定时、fd 就绪、显式数据和 Flush 最终进入同一 Pipeline 顺序域。暂停、更新和停止采用管理线程上的生命周期屏障；不会要求一个“停止请求”先挤进已满业务队列。
-2. 同一 Pipeline 最多有一个已排队、等待池容量或执行中的主任务。一个事件的全部续跑段完成之前，后续事件不能越过它。
-3. worker 直接调用完整工作流。工作流内部普通函数调用不逐步骤提交线程池；长工作流可以保存业务游标，在安全边界返回。
-4. 一个 turn 默认最多 8 次回调、256 KiB 输入成本或 250 μs，然后保存当前事件和进度重新排队。时间预算是协作式检查，无法抢占一个长函数。
-5. 不同模块共享池并发运行。相同模块如果未来需要按 PID、CPU 或设备并行，应先明确分区状态和合并顺序，再设计多个独立实例或模块内部的专用异步边界。
-6. 发布后的批次只允许只读访问。每个输出 FIFO 独立串行，写盘慢不会立即阻塞下一次采集；积压达到上限后按配置丢弃并计数。
-7. 停止先拒绝新输入、撤销触发器、等待主工作流、静默采样资源，再执行 EndInput、最终业务输出和输出 Flush，最后关闭资源。
+1. 定时、fd 就绪、数据和 Flush 进入同一 Pipeline 顺序域。暂停、更新和停止走管理线程的生命周期屏障，停止不依赖业务队列腾出位置。
+2. 同一 Pipeline 最多有一个已排队、等待池容量或执行中的主任务；同一事件所有续跑结束后才处理下一事件。
+3. worker 直接进入 `OnEvent`，采集、处理、聚合直接调用，不逐组件提交线程池。
+4. 一个 turn 默认最多 8 次回调、256 KiB 成本或 250 μs，超预算保存进度并重新排队；预算是协作式检查，不能抢占长函数。
+5. 不同 Pipeline 可共享池并发。同一业务需要按 PID、CPU、设备并行时，应先明确分区状态与合并顺序，再创建多个实例或设计业务专有异步边界。
+6. 最终批次提交输出 FIFO 后主流程可以继续。每个输出单独保持 FIFO，不同输出可并行；积压达到上限按配置丢弃并计数。
+7. Stop 拒绝新输入、撤销触发器、等待主流程、静默采样，再执行 EndInput 最后窗口、输出 Flush/排空，最后释放资源。
+8. Pipeline 子类成员必须存活到排空完成。使用 `MakePipeline<T>` 在具体析构前执行 Stop；不能指望基类析构再调用子类钩子清理资源。
 
 ## 代码边界
 
-| 目录 | 责任 |
+| 路径 | 责任 |
 | --- | --- |
-| `src/core/engine` | 工作流协议、Pipeline 顺序和预算、输出协议、共享基础设施 |
-| `src/core/platform/linux` | epoll 后端与定时器实现 |
-| `src/modules/infra` | 完整业务工厂、管理面、SO 加载、内置业务编排 |
-| `src/modules/api` | API 3 模块级动态扩展 SDK |
-| `src/collectors` | 普通采集组件和 eBPF 资源封装，不参与宿主节点注册 |
-| `src/processing` | 普通处理工具，例如堆栈符号化 |
-| `src/outputs` | 独立异步输出：录制、折叠栈文本 |
-| `src/core/common` | DataBatch、配置、Status、ProcFs、序列化 |
-| `src/storage` | 存储后端；目前与 Pipeline 文件输出是独立能力 |
-| `src/cli` | 宿主示例、配置驱动运行和 profile 命令 |
+| `src/core/engine/pipeline.h`、`.cc` | 业务基类、final 控制方法、受保护业务钩子、所有权入口 |
+| `src/core/engine/pipeline_event.h` | 事件、业务进度、触发器、输出容器与执行快照 |
+| `src/core/engine/detail` | 私有执行设施：事件顺序、续跑、容量唤醒、输出排空 |
+| `src/core/engine/output.h` | 独立输出资源协议 |
+| `src/core/platform/linux` | epoll/eventfd/timerfd 后端 |
+| `src/pipelines` | 指标与 On-CPU 具体业务子类 |
+| `src/pipelines/infra` | PipelineManager、工厂注册、SO 加载与内置类型注册 |
+| `src/pipelines/api` | API 4 Pipeline 动态扩展 SDK |
+| `src/collectors`、`src/processing` | 普通采集组件与处理工具，不独立注册为业务 |
+| `src/outputs` | 录制与 folded 异步输出 |
+| `src/core/common`、`src/storage` | 数据、配置、序列化与独立存储后端 |
+| `src/cli` | 命令行宿主、配置驱动运行、profile 示例 |
 
-核心引擎不依赖 modules、collectors、processing 或 outputs 的具体实现。生产代码不再包含 `src/plugin`。
-
-## 为什么保留模块接口
-
-如果每条业务只是一段程序，直接写一个函数当然可行。模块接口解决的是宿主的统一扩展需求：按类型创建业务、实例配置、资源生命周期、运行状态、异步操作结果以及以后前后端控制。它不要求业务步骤统一接口，不支持从 UI 随意拆开采样器和符号化器启停。
-
-`Output` 保留窄接口，因为文件打开、批次写入、刷新和关闭是稳定且有独立阻塞特征的边界。普通内部组件保留自己的自然接口，例如 `Collect`、`Process` 和资源启停方法。
+核心不依赖具体 Pipeline、采集器或输出实现。业务开发只继承 Pipeline，不接触 detail 中的回调适配表。
 
 ## 取舍与边界
 
-同一模块串行会产生队头阻塞；ProcessPool 中的 `/proc`、ELF 读取和符号化也可能变慢。两个池只是隔离常见输出阻塞，不能保证所有主流程调用都不阻塞。异步输出采用有界丢弃，尚无 WAL、重试交付或持久化完成回执。当前输出执行错误使所属模块失败，其他模块继续运行。
+同一 Pipeline 串行存在队头阻塞；ProcessPool 内 `/proc`、ELF 读取和符号化可能变慢，两个池不能保证所有主流程调用都非阻塞。业务应在安全边界拆分长计算；未来如增加异步计算，必须同时设计结果排序、取消与停止屏障。
 
-会话快照记录进程内唯一编号、起止时间和运行时排空结果。`complete` 仅表示本执行设施已排空且没有记录到错误/队列丢弃，不等价于介质持久化、无内核采样丢失或业务结果完整。HTTP、WebSocket、前端编辑器、模块内并行、全局内存准入均未实现。
+当前输出采用有界丢弃，没有 WAL、重试交付或 fsync 级完成回执。输出执行错误会使所属 Pipeline 失败，其他 Pipeline 继续。`complete` 仅表示已排空且没有记录到运行时错误或队列丢弃，不证明介质持久性、内核采样无损或业务数据完整。
+
+当前支持管理快照与操作编号，适合以后接入前后端；HTTP、WebSocket、UI、任意拓扑编辑、Pipeline 内自动并行、全局内存准入均未实现。不可取消的永久阻塞调用仍可能使安全析构等待。
 
 ## 分篇阅读
 
 - [01 开源研究与设计取舍](core-architecture/01-research-and-current-state.md)
 - [02 调度、顺序与生命周期](core-architecture/02-runtime-and-scheduling.md)
-- [03 模块开发与平台边界](core-architecture/03-module-contract-and-platform.md)
+- [03 Pipeline 开发与平台边界](core-architecture/03-pipeline-contract-and-platform.md)
 - [04 配置与管理接口](core-architecture/04-control-config-hotplug.md)
 - [05 数据、预算与迁移](core-architecture/05-data-performance-and-migration.md)
-- [模块与输出参考](module-reference.md)
+- [Pipeline 与输出参考](pipeline-reference.md)
 - [实施状态](implementation-status.md)
 - [测试指南](testing.md)

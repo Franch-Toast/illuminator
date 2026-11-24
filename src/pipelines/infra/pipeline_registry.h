@@ -7,7 +7,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#include "core/engine/workflow.h"
+#include "core/engine/pipeline.h"
 #include "core/engine/output.h"
 namespace illuminator {
 template <typename T>
@@ -45,6 +45,6 @@ class FactoryRegistry {
     mutable std::mutex mutex_;
     std::unordered_map<std::string, Factory> factories_;
 };
-using ModuleRegistry = FactoryRegistry<Workflow>;
+using PipelineRegistry = FactoryRegistry<Pipeline>;
 using OutputRegistry = FactoryRegistry<Output>;
 }  // namespace illuminator

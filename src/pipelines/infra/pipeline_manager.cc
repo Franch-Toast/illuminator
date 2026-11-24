@@ -1,6 +1,6 @@
-// 完整业务模块的管理实现。管理队列串行化变更，数据执行只进入共享业务池。
+// 完整业务 Pipeline 的管理实现。管理队列串行化变更，数据执行只进入共享业务池。
 // 全量配置先在局部验证再发布，运行期操作以编号查询终态，慢资源调用在锁外。
-#include "modules/infra/module_manager.h"
+#include "pipelines/infra/pipeline_manager.h"
 #include <algorithm>
 #include <filesystem>
 #include <future>
@@ -23,7 +23,7 @@ Status Invoke(const std::function<Status()>& fn) {
     }
 }
 }  // namespace
-ModuleManager::ModuleManager() {
+PipelineManager::PipelineManager() {
     // 先构造共享基础设施，确保进程退出时管理器先销毁并排空业务。
     (void)InfrastructureManager::Instance();
     ThreadPool::Options o;
@@ -32,12 +32,12 @@ ModuleManager::ModuleManager() {
     o.max_queue_items = 256;
     management_ = std::make_unique<ThreadPool>(o);
 }
-ModuleManager::~ModuleManager() {
+PipelineManager::~PipelineManager() {
     Sync([this] { return StopAll(); });
     management_->DrainAndStop();
 }
-// 同步宿主操作仍通过管理队列执行，保持与异步模块操作的全局顺序。
-Status ModuleManager::Sync(std::function<Status()> operation) {
+// 同步宿主操作仍通过管理队列执行，保持与异步 Pipeline 操作的全局顺序。
+Status PipelineManager::Sync(std::function<Status()> operation) {
     auto promise = std::make_shared<std::promise<Status>>();
     auto future = promise->get_future();
     auto submitted =
@@ -49,7 +49,7 @@ Status ModuleManager::Sync(std::function<Status()> operation) {
                              "management queue unavailable");
     return future.get();
 }
-Status ModuleManager::LoadModulesFromDirs(
+Status PipelineManager::LoadPipelinesFromDirs(
     const std::vector<std::string>& dirs) {
     return Sync([this, dirs] {
         so_loader_.SetAllowedDirs(dirs);
@@ -61,7 +61,7 @@ Status ModuleManager::LoadModulesFromDirs(
             for (const auto& entry : std::filesystem::directory_iterator(dir)) {
                 if (entry.path().extension() != ".so")
                     continue;
-                auto status = so_loader_.LoadModule(entry.path().string());
+                auto status = so_loader_.LoadPipeline(entry.path().string());
                 if (!status.ok())
                     return status;
             }
@@ -70,90 +70,87 @@ Status ModuleManager::LoadModulesFromDirs(
         for (size_t i = before; i < descriptors.size(); ++i) {
             const auto* desc = descriptors[i];
             auto library = so_loader_.Library(i);
-            ModuleRegistry::Instance().Register(desc->name, [desc, library] {
-                auto* raw = static_cast<Workflow*>(desc->create());
-                return std::shared_ptr<Workflow>(
-                    raw, [desc, library](Workflow* p) { desc->destroy(p); });
+            PipelineRegistry::Instance().Register(desc->name, [desc, library] {
+                auto* raw = static_cast<Pipeline*>(desc->create());
+                if (!raw)
+                    return std::shared_ptr<Pipeline>{};
+                return std::shared_ptr<Pipeline>(
+                    raw, [desc, library](Pipeline* p) {
+                        // 动态库代码及子类成员必须存活到所有虚调用排空后。
+                        if (!p->Stop(std::chrono::milliseconds::max()).ok())
+                            std::terminate();
+                        desc->destroy(p);
+                    });
             });
         }
         return Status::Ok();
     });
 }
-void ModuleManager::PrintRegisteredModules() const {
-    for (const auto& name : ModuleRegistry::Instance().List())
-        IL_INFO("Module: {}", name);
+void PipelineManager::PrintRegisteredPipelines() const {
+    for (const auto& name : PipelineRegistry::Instance().List())
+        IL_INFO("Pipeline: {}", name);
 }
-Status ModuleManager::ApplyConfig(const RuntimeConfig& config) {
+Status PipelineManager::ApplyConfig(const RuntimeConfig& config) {
     return Sync([this, config] { return Build(config); });
 }
-Status ModuleManager::Start() {
+Status PipelineManager::Start() {
     return Sync([this] { return StartAll(); });
 }
-Status ModuleManager::Stop() {
+Status PipelineManager::Stop() {
     return Sync([this] { return StopAll(); });
 }
-bool ModuleManager::IsRunning() const {
+bool PipelineManager::IsRunning() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return running_;
 }
-bool ModuleManager::HasAppliedConfig() const {
+bool PipelineManager::HasAppliedConfig() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return !instances_.empty();
 }
 // 先在局部构造全部资源，完整校验后再发布；失败不替换上一份有效配置。
-Status ModuleManager::Build(const RuntimeConfig& config) {
+Status PipelineManager::Build(const RuntimeConfig& config) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (running_)
             return Status::Error(StatusCode::kConflict,
                                  "stop before replacing configuration");
     }
-    if (config.api_version != 3)
-        return Invalid("api_version must be 3; use modules/outputs");
+    if (config.api_version != 4)
+        return Invalid("api_version must be 4; use pipelines/outputs");
     auto engine_status = ValidateEngineConfig(config.engine);
     if (!engine_status.ok())
         return engine_status;
-    if (config.engine.max_module_instances &&
-        config.modules.size() > config.engine.max_module_instances)
+    if (config.engine.max_pipeline_instances &&
+        config.pipelines.size() > config.engine.max_pipeline_instances)
         return Status::Error(StatusCode::kResourceExhausted,
-                             "too many modules");
+                             "too many pipelines");
     std::unordered_map<std::string, ManagedInstance> instances;
-    std::unordered_set<Workflow*> workflows;
+    std::unordered_set<Pipeline*> objects;
     std::unordered_set<Output*> outputs;
     std::vector<std::shared_ptr<Pipeline>> pipelines;
-    for (const auto& spec : config.modules) {
+    for (const auto& spec : config.pipelines) {
         if (spec.id.empty() || spec.type.empty() || instances.count(spec.id) ||
             !spec.config_revision || spec.outputs.empty())
             return Invalid(
-                "module requires unique id, type, positive revision and "
+                "pipeline requires unique id, type, positive revision and "
                 "outputs");
         if (spec.desired_state != "running" && spec.desired_state != "paused" &&
             spec.desired_state != "stopped")
             return Invalid("invalid desired_state");
-        auto workflow = ModuleRegistry::Instance().Create(spec.type);
-        if (!workflow)
+        auto pipeline = PipelineRegistry::Instance().Create(spec.type);
+        if (!pipeline)
             return Status::Error(StatusCode::kNotFound,
-                                 "unknown module type " + spec.type);
-        if (!workflows.insert(workflow.get()).second)
+                                 "unknown pipeline type " + spec.type);
+        if (!objects.insert(pipeline.get()).second)
             return Invalid(
-                "module factories must create independent workflows");
-        auto st = Invoke([&] {
-            return workflow->init ? workflow->init(spec.config) : Status::Ok();
-        });
+                "pipeline factories must create independent pipelines");
+        auto st = pipeline->Init(spec.id, spec.config, config.engine,
+                                 spec.config_revision);
         if (!st.ok())
             return st;
         ManagedInstance instance;
         instance.spec = spec;
-        instance.workflow = workflow;
-        instance.pipeline = std::make_shared<Pipeline>(
-            spec.id, ResolveChannelCapacity(config.engine.channel.size),
-            ResolveDropPolicy(config.engine.channel.drop_policy),
-            config.engine.channel.backpressure_high,
-            config.engine.channel.backpressure_low);
-        st = instance.pipeline->BindWorkflow(spec.id, workflow,
-                                             spec.config_revision);
-        if (!st.ok())
-            return st;
+        instance.pipeline = std::move(pipeline);
         std::unordered_set<std::string> names;
         for (const auto& out : spec.outputs) {
             if (out.id.empty() || !names.insert(out.id).second)
@@ -167,7 +164,7 @@ Status ModuleManager::Build(const RuntimeConfig& config) {
                     "output factories must create independent resources");
             st = Invoke([&] { return output->Init(out.config); });
             if (st.ok())
-                st = instance.pipeline->AddSink(out.id, output);
+                st = instance.pipeline->AddOutput(out.id, output);
             if (!st.ok())
                 return st;
             instance.outputs.push_back(std::move(output));
@@ -175,7 +172,7 @@ Status ModuleManager::Build(const RuntimeConfig& config) {
         auto& snap = instance.snapshot;
         snap.id = spec.id;
         snap.type = spec.type;
-        snap.description = workflow->description;
+        snap.description = instance.pipeline->Describe().description;
         snap.desired_state = spec.desired_state;
         snap.applied_state = "stopped";
         snap.applied_revision = snap.desired_revision = spec.config_revision;
@@ -190,8 +187,8 @@ Status ModuleManager::Build(const RuntimeConfig& config) {
     }
     return Status::Ok();
 }
-// 宿主先启用共享设施，再按每个模块的期望状态启动。失败时回滚已启用资源。
-Status ModuleManager::StartAll() {
+// 宿主先启用共享设施，再按每个 Pipeline 的期望状态启动。失败时回滚已启用资源。
+Status PipelineManager::StartAll() {
     EngineConfig engine;
     std::vector<std::shared_ptr<Pipeline>> pipelines;
     {
@@ -251,8 +248,9 @@ Status ModuleManager::StartAll() {
     running_ = true;
     return Status::Ok();
 }
-// 先逐模块排空再停共享池；任何模块超时/清理失败都不能提前释放基础设施。
-Status ModuleManager::StopAll() {
+// 先逐 Pipeline 排空再停共享池；任何 Pipeline
+// 超时/清理失败都不能提前释放基础设施。
+Status PipelineManager::StopAll() {
     std::vector<std::shared_ptr<Pipeline>> pipelines;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -272,8 +270,7 @@ Status ModuleManager::StopAll() {
             for (const auto& item : instances_)
                 if (item.second.pipeline == *it) {
                     auto& values = info[item.first];
-                    if (item.second.workflow->resource_info)
-                        values = item.second.workflow->resource_info();
+                    values = item.second.pipeline->ResourceInfo();
                     for (size_t i = 0; i < item.second.outputs.size(); ++i)
                         for (const auto& value :
                              item.second.outputs[i]->ResourceInfo())
@@ -299,31 +296,31 @@ Status ModuleManager::StopAll() {
     running_ = false;
     return result;
 }
-StatusOr<uint64_t> ModuleManager::StartModule(const std::string& id) {
+StatusOr<uint64_t> PipelineManager::StartPipeline(const std::string& id) {
     return Request("start", id);
 }
-StatusOr<uint64_t> ModuleManager::StopModule(const std::string& id) {
+StatusOr<uint64_t> PipelineManager::StopPipeline(const std::string& id) {
     return Request("stop", id);
 }
-StatusOr<uint64_t> ModuleManager::Pause(const std::string& id) {
+StatusOr<uint64_t> PipelineManager::Pause(const std::string& id) {
     return Request("pause", id);
 }
-StatusOr<uint64_t> ModuleManager::Resume(const std::string& id) {
+StatusOr<uint64_t> PipelineManager::Resume(const std::string& id) {
     return Request("resume", id);
 }
-StatusOr<uint64_t> ModuleManager::RemoveModule(const std::string& id) {
+StatusOr<uint64_t> PipelineManager::RemovePipeline(const std::string& id) {
     return Request("remove", id);
 }
-StatusOr<uint64_t> ModuleManager::Reconfigure(const std::string& id,
-                                              const ConfigValue& c,
-                                              uint32_t revision) {
+StatusOr<uint64_t> PipelineManager::Reconfigure(const std::string& id,
+                                                const ConfigValue& c,
+                                                uint32_t revision) {
     return Request("reconfigure", id, c, revision);
 }
 // 先校验请求并返回 operation id；管理 worker 取任务后仍须二次校验版本。
-StatusOr<uint64_t> ModuleManager::Request(const std::string& kind,
-                                          const std::string& id,
-                                          ConfigValue config,
-                                          uint32_t expected) {
+StatusOr<uint64_t> PipelineManager::Request(const std::string& kind,
+                                            const std::string& id,
+                                            ConfigValue config,
+                                            uint32_t expected) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = instances_.find(id);
     if (it == instances_.end())
@@ -352,9 +349,9 @@ StatusOr<uint64_t> ModuleManager::Request(const std::string& kind,
     return operation;
 }
 // 不持 mutex_ 调用业务或等待 Pipeline，避免慢生命周期方法阻塞状态读取。
-void ModuleManager::Operate(uint64_t operation, std::string kind,
-                            std::string id, ConfigValue config,
-                            uint32_t expected) {
+void PipelineManager::Operate(uint64_t operation, std::string kind,
+                              std::string id, ConfigValue config,
+                              uint32_t expected) {
     ManagedInstance instance;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -402,7 +399,7 @@ void ModuleManager::Operate(uint64_t operation, std::string kind,
         auto st = resume ? instance.pipeline->Pause() : Status::Ok();
         if (!st.ok())
             return st;
-        st = instance.pipeline->Reconfigure(id, config);
+        st = instance.pipeline->Reconfigure(config);
         configured = st.ok();
         if (resume) {
             auto resumed = instance.pipeline->Resume();
@@ -449,7 +446,7 @@ void ModuleManager::Operate(uint64_t operation, std::string kind,
     it->second.snapshot.last_error.clear();
     op.revision = it->second.snapshot.applied_revision;
 }
-StatusOr<OperationResult> ModuleManager::GetOperation(uint64_t id) const {
+StatusOr<OperationResult> PipelineManager::GetOperation(uint64_t id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = operations_.find(id);
     if (it == operations_.end())
@@ -457,9 +454,9 @@ StatusOr<OperationResult> ModuleManager::GetOperation(uint64_t id) const {
     return it->second;
 }
 // 只复制缓存与 Pipeline 快照，不执行 ResourceInfo 或用户回调。
-StatusOr<ModuleSnapshot> ModuleManager::GetSnapshot(
+StatusOr<PipelineSnapshot> PipelineManager::GetSnapshot(
     const std::string& id) const {
-    ModuleSnapshot snapshot;
+    PipelineSnapshot snapshot;
     std::shared_ptr<Pipeline> pipeline;
     {
         std::lock_guard<std::mutex> lock(mutex_);

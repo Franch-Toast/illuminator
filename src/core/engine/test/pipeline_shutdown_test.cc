@@ -1,6 +1,7 @@
+// 执行器与业务协议的回归验证：保护事件顺序、配置和资源边界。
 #include <gtest/gtest.h>
 #include <future>
-#include "src/core/engine/test/test_workflows.h"
+#include "src/core/engine/test/executor_test_support.h"
 namespace illuminator {
 namespace {
 using namespace test;
@@ -8,10 +9,10 @@ TEST(PipelineShutdownTest, TimeoutRetainsResourcesUntilExecuteReturns) {
     Gate gate;
     std::atomic<bool> stopped{false};
     CapturedOutput output;
-    Pipeline p("timeout");
+    PipelineExecutor p("timeout");
     auto node =
-        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kData) {
+        std::make_shared<Node>([&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kData) {
                 gate.Enter();
                 return o.Emit(e.MutableData());
             }
@@ -35,10 +36,10 @@ TEST(PipelineShutdownTest, TimeoutRetainsResourcesUntilExecuteReturns) {
 TEST(PipelineShutdownTest, DataQueueFullDoesNotPreventStop) {
     Gate gate;
     CapturedOutput output;
-    Pipeline p("full", 1);
+    PipelineExecutor p("full", 1);
     auto node =
-        std::make_shared<Node>([&](const TestEvent& e, WorkflowOutput& o) {
-            if (e.kind == WorkflowEventKind::kData) {
+        std::make_shared<Node>([&](const TestEvent& e, PipelineOutput& o) {
+            if (e.kind == PipelineEventKind::kData) {
                 gate.Enter();
                 return o.Emit(e.MutableData());
             }
@@ -59,7 +60,7 @@ TEST(PipelineShutdownTest, DataQueueFullDoesNotPreventStop) {
     EXPECT_EQ(output.sequence.size() + p.GetSnapshot().output_dropped, 2u);
 }
 TEST(PipelineShutdownTest, IncompletePauseCannotReportSuccessfulResume) {
-    Pipeline p("pause-failure");
+    PipelineExecutor p("pause-failure");
     CapturedOutput output;
     auto input = std::make_shared<Node>();
     input->pause = [] {
@@ -77,7 +78,7 @@ TEST(PipelineShutdownTest, IncompletePauseCannotReportSuccessfulResume) {
 }
 TEST(PipelineShutdownTest, StartFailureRollsBackInReverseOrder) {
     std::vector<int> trace;
-    Pipeline p("rollback");
+    PipelineExecutor p("rollback");
     auto input = std::make_shared<Node>();
     auto output = std::make_shared<Node>(Node::Fn{}, true);
     input->start = [&] {
@@ -102,7 +103,7 @@ TEST(PipelineShutdownTest, StartFailureRollsBackInReverseOrder) {
 }
 // Start 部分成功后清理也失败，仍必须阻止替换并保留资源以供 Stop 重试。
 TEST(PipelineShutdownTest, FailedStartRetainsResourceWhenRollbackFails) {
-    Pipeline p("partial-start");
+    PipelineExecutor p("partial-start");
     CapturedOutput captured;
     auto input = std::make_shared<Node>();
     int closes = 0;
@@ -124,7 +125,7 @@ TEST(PipelineShutdownTest, FailedStartRetainsResourceWhenRollbackFails) {
 }
 TEST(PipelineShutdownTest, CleanupFailureIsRetryable) {
     CapturedOutput output;
-    Pipeline p("cleanup");
+    PipelineExecutor p("cleanup");
     int attempts = 0;
     auto input = std::make_shared<Node>();
     input->stop = [&] {

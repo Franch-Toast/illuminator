@@ -16,7 +16,7 @@ bpf_skeleton(
 # /proc 指标采集组件
 # ============================================================================
 # 五个组件都是 header-only 实现（解析与采集逻辑内联），由
-# modules/infra/builtin_modules.cc 统一注册。公共的配置校验、批次构造、
+# Pipeline 子类持有，宿主只注册完整业务。公共的配置校验、批次构造、
 # 基线/暂停逻辑放在 :source_common，避免复制。
 # ============================================================================
 
@@ -32,7 +32,7 @@ cc_library(
     deps = [
         "//src/core:common",
         "//src/core:data",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
     ],
 )
 

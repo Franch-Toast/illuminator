@@ -1,10 +1,12 @@
+// 执行器与业务协议的回归验证：保护事件顺序、配置和资源边界。
 #pragma once
 #include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <vector>
-#include "core/engine/pipeline.h"
+#include "core/engine/detail/pipeline_executor.h"
 namespace illuminator::test {
+using detail::PipelineExecutor;
 using namespace std::chrono_literals;
 inline DataBatchPtr Batch(uint64_t sequence = 1) {
     auto batch = std::make_shared<DataBatch>(DataBatch::Type::kMetrics);
@@ -36,60 +38,60 @@ class Gate {
     bool entered_ = false, open_ = false;
 };
 // 测试事件可包装输出端只读视图；生产工作流无需了解输出执行协议。
-struct TestEvent : WorkflowEvent {
-    TestEvent(const WorkflowEvent& e) : WorkflowEvent(e) {}
+struct TestEvent : PipelineEvent {
+    TestEvent(const PipelineEvent& e) : PipelineEvent(e) {}
     ConstDataBatchPtr published;
     ConstDataBatchPtr Data() const { return published ? published : batch; }
     static TestEvent ReadOnly(ConstDataBatchPtr b) {
-        TestEvent e(WorkflowEvent::Signal(WorkflowEventKind::kData));
+        TestEvent e(PipelineEvent::Signal(PipelineEventKind::kData));
         e.published = std::move(b);
         return e;
     }
 };
 // 单个测试对象同时提供工作流与输出适配器，只用于复用并发故障注入代码。
-class Node : public Workflow, public illuminator::Output {
+class Node : public detail::ExecutorCallbacks, public illuminator::Output {
    public:
-    using Fn = std::function<Status(const TestEvent&, WorkflowOutput&)>;
+    using Fn = std::function<Status(const TestEvent&, PipelineOutput&)>;
     explicit Node(Fn fn = {}, bool terminal = false)
         : fn(std::move(fn)), terminal(terminal) {
         name = "test_workflow";
-        run = [this](const WorkflowEvent& e, WorkflowProgress& p,
-                     WorkflowOutput& o) {
+        run = [this](const PipelineEvent& e, PipelineProgress& p,
+                     PipelineOutput& o) {
             return continuation ? continuation(e, p, o)
                                 : Execute(TestEvent(e), o);
         };
-        Workflow::triggers = [this] { return triggers; };
-        Workflow::start = [this] { return Start(); };
-        Workflow::stop = [this] { return Stop(); };
-        Workflow::pause = [this] { return Pause(); };
-        Workflow::resume = [this] { return Resume(); };
-        Workflow::reconfigure = [this](const ConfigValue& c) {
+        detail::ExecutorCallbacks::triggers = [this] { return triggers; };
+        detail::ExecutorCallbacks::start = [this] { return Start(); };
+        detail::ExecutorCallbacks::stop = [this] { return Stop(); };
+        detail::ExecutorCallbacks::pause = [this] { return Pause(); };
+        detail::ExecutorCallbacks::resume = [this] { return Resume(); };
+        detail::ExecutorCallbacks::reconfigure = [this](const ConfigValue& c) {
             return reconfigure ? reconfigure(c) : Status::Ok();
         };
     }
     const char* Name() const override { return "test_output"; }
     const char* Version() const override { return "3"; }
-    Status Execute(const TestEvent& e, WorkflowOutput& out) {
+    Status Execute(const TestEvent& e, PipelineOutput& out) {
         if (fn)
             return fn(e, out);
-        if (e.kind == WorkflowEventKind::kData && !terminal)
+        if (e.kind == PipelineEventKind::kData && !terminal)
             return out.Emit(e.MutableData());
         return Status::Ok();
     }
     Status Write(ConstDataBatchPtr b) override {
-        WorkflowOutput o;
+        PipelineOutput o;
         return Execute(TestEvent::ReadOnly(std::move(b)), o);
     }
     Status Flush() override {
-        WorkflowOutput o;
+        PipelineOutput o;
         return Execute(
-            TestEvent(WorkflowEvent::Signal(WorkflowEventKind::kFlush)), o);
+            TestEvent(PipelineEvent::Signal(PipelineEventKind::kFlush)), o);
     }
     Status Start() override { return start ? start() : Status::Ok(); }
     Status Stop() override {
-        WorkflowOutput o;
-        auto s = terminal ? Execute(TestEvent(WorkflowEvent::Signal(
-                                        WorkflowEventKind::kEndInput)),
+        PipelineOutput o;
+        auto s = terminal ? Execute(TestEvent(PipelineEvent::Signal(
+                                        PipelineEventKind::kEndInput)),
                                     o)
                           : Status::Ok();
         return s.ok() && stop ? stop() : s;
@@ -98,11 +100,11 @@ class Node : public Workflow, public illuminator::Output {
     Status Resume() override { return resume ? resume() : Status::Ok(); }
     Fn fn;
     bool terminal;
-    std::vector<WorkflowTrigger> triggers;
+    std::vector<PipelineTrigger> triggers;
     std::function<Status()> start, stop, pause, resume;
     std::function<Status(const ConfigValue&)> reconfigure;
-    std::function<Status(const WorkflowEvent&, WorkflowProgress&,
-                         WorkflowOutput&)>
+    std::function<Status(const PipelineEvent&, PipelineProgress&,
+                         PipelineOutput&)>
         continuation;
 };
 struct CapturedOutput {
@@ -112,24 +114,25 @@ struct CapturedOutput {
     size_t flushes = 0, ends = 0;
     std::shared_ptr<Node> Sink() {
         return std::make_shared<Node>(
-            [this](const TestEvent& e, WorkflowOutput&) {
+            [this](const TestEvent& e, PipelineOutput&) {
                 std::lock_guard<std::mutex> lock(mutex);
-                if (e.kind == WorkflowEventKind::kData) {
+                if (e.kind == PipelineEventKind::kData) {
                     read_only &= !e.MutableData();
                     sequence.push_back(e.Data()->sequence());
                 }
-                if (e.kind == WorkflowEventKind::kFlush)
+                if (e.kind == PipelineEventKind::kFlush)
                     ++flushes;
-                if (e.kind == WorkflowEventKind::kEndInput)
+                if (e.kind == PipelineEventKind::kEndInput)
                     ++ends;
                 return Status::Ok();
             },
             true);
     }
 };
-inline void Assemble(Pipeline& p, std::shared_ptr<Workflow> step,
+inline void Assemble(PipelineExecutor& p,
+                     std::shared_ptr<detail::ExecutorCallbacks> step,
                      std::shared_ptr<illuminator::Output> sink) {
-    if (!p.BindWorkflow("input", step).ok() || !p.AddSink("out", sink).ok())
+    if (!p.BindCallbacks("input", step).ok() || !p.AddSink("out", sink).ok())
         throw std::runtime_error("test assembly failed");
 }
 }  // namespace illuminator::test

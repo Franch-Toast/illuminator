@@ -10,7 +10,7 @@ cc_library(
     deps = [
         "//src/core:common",
         "//src/core:serialization",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
         "@nlohmann_json//:json",
     ],
 )
@@ -24,7 +24,7 @@ cc_library(
     deps = [
         "//src/core:common",
         "//src/core:data",
-        "//src/core:workflow",
+        "//src/core:pipeline_protocol",
     ],
 )
 
