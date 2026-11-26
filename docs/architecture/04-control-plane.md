@@ -9,7 +9,7 @@
 | 项 | 决策 |
 |----|------|
 | 库 | Boost.Beast（HTTP/WebSocket）+ Boost.Asio，BCR `boost.beast` 1.90.0 |
-| io_context | **单例**，HTTP 与 WS 共用；`server.server_threads`（默认 2）个线程跑 `io_context.run()` |
+| io_context | **单例**，HTTP 与 WS 共用；`runtime.server_threads`（默认 2）个线程跑 `io_context.run()` |
 | HTTP 版本 | HTTP/1.1，`Connection: keep-alive`；不做 HTTP/2 |
 | WS | RFC 6455，二进制帧；每个连接一个 writer 线程 + 有界发送队列 |
 | 写队列 | 自管：每连接 `deque<Frame>`，受 `ws_queue_bytes` / `ws_queue_frames` 双限额约束 |
@@ -25,7 +25,7 @@
 
 ## 2. REST 资源表
 
-Base：`http://127.0.0.1:8090/api/v1`（`server.listen` 可配）。
+Base：`http://127.0.0.1:8090/api/v1`（顶层 `listen` 可配）。
 
 ### 2.1 健康与元信息
 
@@ -174,37 +174,108 @@ body.revision 与 If-Match 不一致 → 400 invalid_argument
 
 ### 5.1 配置文件
 
-源码真相是 `illuminator.yaml`（示例见仓库根 `illuminator.yaml.example`）。运行时变更默认只在内存生效；`--persist` 时原子写回（临时文件 + `rename` + 保留 `.bak`）。
+**本章是配置 schema 的唯一真相**；其他文档只引用本节，不重复定义字段。源码真相是 `illuminator.yaml`（示例见仓库根 `illuminator.yaml.example`，两份内容一致）。运行时变更默认只在内存生效；`--persist` 时原子写回（临时文件 + `rename` + 保留 `.bak`）。
 
 ```yaml
+# HTTP 与 WS 共用监听地址（顶层键，不在 server: 下）
 listen: 127.0.0.1:8090
+
+# 插件目录：按顺序扫描 *.so，符号链接按 realpath 去重
 plugin_dirs:
   - ./plugins
   - /usr/lib/illuminator/plugins
+plugin_glob: "*.so"            # 目录扫描匹配模式，默认 *.so
+
+# 线程池规模：与插件实例数量无关
 runtime:
-  compute_threads: 2
-  blocking_threads: 2
-  server_threads: 2
+  compute_threads: 2           # 执行非阻塞 step
+  blocking_threads: 2          # 只执行声明了 IL_CAP_BLOCKING_STEP 的插件
+  server_threads: 2            # HTTP 处理；每个 WS 连接另有一个 writer
+
+# 调度器：协作式预算与超时巡检
 scheduler:
   step_budget_us: 300
   step_budget_bytes: 65536
   step_timeout_ms: 3000
-  misfire_policy: fire_once
+  misfire_policy: fire_once    # fire_once | skip | backfill
+  stall_limit: 3               # 连续超时次数达到即请求 stop
+  quarantine_after: 6          # 连续超时次数达到即请求 quarantine
+
+# 背压：三级限额（记录数 / 单实例字节 / 进程全局字节）
+backpressure:
+  max_records: 20000
+  max_bytes: 4194304           # 4 MiB，单实例未消费批次
+  max_global_bytes: 67108864   # 64 MiB，进程内所有实例共享
+
+# 插件库装载策略
 plugins:
-  unload_policy: auto
+  unload_policy: auto          # auto | quarantine | strict
   unload_grace_ms: 5000
   max_quarantined: 32
+
+# 数据：基数保护与保留
 data:
   max_series_per_instance: 20000
   max_series_total: 200000
   retention_points: 600
   rollup_windows: [1, 10, 60]
+
+# 服务端发送队列与操作语义
 server:
   ws_queue_bytes: 4194304
   ws_queue_frames: 2000
   idempotency_ttl_s: 60
   max_pending_ops: 64
+
+# 日志：stderr 始终开启，file 为可选附加 sink
+logging:
+  level: info
+  file: /var/log/illuminator/illuminator.log   # 省略则只写 stderr；16 MiB 轮转，保留 5 份
+
+# 启动时自动创建的实例（也可全部通过 REST 创建）
+instances:
+  - id: cpu-proc               # 用户可见的字符串实例 ID
+    plugin: cpu_proc           # 对应 GET /plugins 的 id，语义同 REST 的 plugin_id
+    desired_state: running     # running | paused
+    priority: normal           # control | realtime | normal | background，默认 normal
+    config:
+      interval_ms: 1000
+      per_cpu: true
 ```
+
+字段说明（只列容易误读的部分）：
+
+| 字段 | 语义 |
+|------|------|
+| `listen` | 顶层键，HTTP 与 WS 共用；不是 `server.listen` |
+| `runtime.server_threads` | 跑 `io_context.run()` 的线程数；不在 `server:` 段下 |
+| `plugin_glob` | 目录扫描的匹配模式，默认 `*.so`；未配置时按默认值 |
+| `backpressure.*` | 三级限额。`max_bytes` 是单实例未消费批次的总字节，`max_global_bytes` 是进程级共享上限 |
+| `logging.file` | 可选文件 sink；未配置时只有 stderr。按 16 MiB 轮转、保留 5 份 |
+| `instances[].plugin` | 插件 ID，与 REST 请求体的 `plugin_id` 是同一语义，只是拼写不同 |
+| `instances[].id` | 字符串实例 ID，即 REST 路径里的 `{id}`；省略时由宿主生成（见 §5.2） |
+
+- **实例可自动创建**：`instances:` 中的条目在启动时按 `desired_state` 创建；与 REST 创建的实例走同一 `instance_create` operation 路径，失败互不影响；
+- **示例与文档必须同步**：`illuminator.yaml` 与 `illuminator.yaml.example` 保持逐字节一致，字段改动同时更新本节。
+
+### 5.2 实例 ID 与 `stream_id` 的映射
+
+REST 与 WS 用两套标识，必须显式映射，不能靠隐式推断：
+
+| 面 | 标识 | 类型 | 说明 |
+|----|------|------|------|
+| REST | `id` | string | 用户可见、可读、在进程内唯一；路径与请求体都用它 |
+| WS | `stream_id` | u32 | 帧内字段（`EVENT.instance_id`、`SUBSCRIBE.instance_ids`）；固定宽度，避免每帧带字符串 |
+| REST 快照 | `GET /instances` 的 `stream_id` | u32 | 宿主把映射暴露在实例条目上，前端据此把两条通道对上 |
+
+分配规则：
+
+1. `instances:` 或 `POST /instances` 显式给出纯十进制且落在 `1..2^32-1` 的 `id` 时，`stream_id` 取该数值（便于人读日志）；
+2. 其余情况由宿主从实例 ID 池分配，保证**进程生命周期内不复用**（实例删除后其 `stream_id` 不复发给新实例，避免前端把旧 series 绑到新实例）；
+3. `0` 保留给「全局事件」，不作为任何实例的 `stream_id`；
+4. 前端订阅前必须先从 `GET /instances` 拿到 `stream_id`；拿不到时按上述第 1 条回退解析数字 ID（`web/src/state/view.ts` 的 `streamId()` 已按此实现），仍拿不到则该实例不可订阅。
+
+服务端尚未实现（`src/server` 不存在），本节为待实现的契约。
 
 ## 6. 插件目录扫描与清单
 
@@ -222,7 +293,7 @@ server:
 - **可选**旁挂 `foo.plugin.json` 只提供展示信息（`display_name` 覆盖、图标、排序权重、分组），**不参与**加载判定；文件缺失不影响加载，文件非法只告警；
 - 不允许「manifest 声明 A、二进制实际是 B」的情况：所有身份信息只信二进制。
 
-### 6.3 三态与索引
+### 6.3 四态与索引
 
 索引键：`(plugin_id, abi_major, version)`。同 id 多版本可共存，实例创建时绑定具体版本。
 
@@ -255,3 +326,48 @@ server:
 - **V9（待验证）**：`server_threads=2` 时 HTTP 与 WS 在同一 `io_context` 上的尾延迟表现，需要 M4 用 50 个 WS 连接 + 1 kHz 数据实测；若不满足，提升到 4 线程或拆分为两个 `io_context`（接口已预留）。
 - 未覆盖：鉴权与多用户（一期假设本机可信环境，监听默认 `127.0.0.1`）。
 - 未覆盖：`/metrics` 的跨实例聚合查询语法（一期按 instance 分组返回）。
+
+## 实现状态（2026-11-26）
+
+> 口径：**`src/server` 不存在**，本文定义的全部 HTTP/WS 服务端能力都未实现；`src/cli` 也不存在，没有可执行入口，配置文件没有任何解析代码（`src/` 内无 `yaml-cpp` 使用）。已实现的部分全部落在插件层（`src/plugin`）：目录清单的四态、描述符校验、加载事务与卸载策略。
+
+### 已实现
+
+| 文档章节 | 实现 | 位置 / 目标 |
+|----------|------|-------------|
+| §5 校验的一部分 | 手写 JSON 解析器 + `metric_schema_json` 解析（**不是** JSON Schema 2020-12 校验器） | `src/plugin/schema.h:10-11`、`src/plugin/schema.cc`；`//src/plugin:plugin` |
+| §5.1 配置 schema（文档侧） | 本节字段清单已按仓库 `illuminator.yaml` 补齐并统一 | 本文 §5.1；`illuminator.yaml` |
+| §5.2 实例 ID 映射（文档侧） | `id`（string）↔ `stream_id`（u32）的分配规则 | 本文 §5.2；前端 `web/src/state/view.ts` 的 `streamId()` |
+| §6.2 清单来源 | 身份信息只信 `il_plugin_entry()` 内嵌描述符；旁挂 JSON 未实现（也因此不存在「manifest 与二进制不一致」问题） | `src/plugin/loader.cc:86-160` |
+| §6.3 四态 | `CatalogState{kAvailable, kLoaded, kIncompatible, kFailed}` + 失败原因字符串；索引键 `(plugin_id, abi_major, version)` | `src/plugin/catalog_iface.h:26`、`:30-47`；`src/plugin/catalog.cc` |
+| §6 单文件发现 | `Loader::discover(path)` 把路径登记进清单（不 `stat`、不 `dlopen`） | `src/plugin/loader.cc:163-174` |
+| §4.2 应用版本追踪（部分） | 实例侧 `applied_revision`：`configure(dry_run=0)` 成功才推进 | `src/plugin/lifecycle.h:33-35`、`src/plugin/lifecycle.cc:119-123` |
+
+### 未实现
+
+| 条目 | 归属 | 阻塞原因 |
+|------|------|----------|
+| §1 传输栈（Beast + Asio、单 `io_context`、每连接写队列） | 待 M5 | `src/server` 不存在；`MODULE.bazel` 已声明 `boost.asio`/`boost.beast` 1.90.0，但没有任何目标依赖它们 |
+| §2 全部 REST 资源（`/health`、`/plugins`、`/instances`、`/operations`、`/metrics`、`/catalog/series`、`/config`、`/shutdown`） | 待 M5 | 同上 |
+| §2.4/2.5 `problem+json` 与错误码表 | 待 M5 | 同上 |
+| §3 operation 状态机与保留 200 条 | 待 M5 | 同上；`Catalog` 侧只有快照 `revision`，没有 operation 记录 |
+| §4.1 Idempotency-Key | 待 M5 | 同上 |
+| §4.2 `desired_revision` 与双版本比较 | 待 M5 | 只有 `applied_revision`；`desired_revision` 属控制面状态，需 server + management 接线 |
+| §4.3 412/409 冲突响应与 JSON diff | 待 M5 | 同上 |
+| §5 三处一致中的「前端表单」「REST 入口」两处 | 待 M5 | 前端表单已实现（05 §9），但 REST 入口不存在，无法真正一致 |
+| §6.1 目录扫描（同步首扫 + inotify 增量 + 500 ms 去抖 + `plugin_glob` + 1 000 条上限） | 待 M4 | 全仓无目录遍历与 `inotify` 使用；`plugin_glob` 只存在于本文与文档，`illuminator.yaml` 里也没有该键 |
+| §6.4 目录变更语义（`file_missing`、`update_available`、同版本覆盖） | 待 M4 | 依赖 §6.1 的扫描结果；`CatalogEntry` 目前没有 `mtime` 字段 |
+| §7 WS 服务端（握手、订阅、心跳、关闭码） | 待 M5 | `src/server` 不存在 |
+| §5.1 配置文件解析与 `--persist` | 待 M5 | 无 `src/cli`；无 YAML 解析代码 |
+| **V9（HTTP/WS 尾延迟）** | 未实测 | 需服务端先存在 |
+| **V1（Beast 编译成本）** | 未实测 | 见 README §9 |
+
+### 与文档不一致的实现选择
+
+| 项 | 文档 | 实现 | 收口方 |
+|----|------|------|--------|
+| 配置键来源 | 本文原为「与 `illuminator.yaml.example` 并列」 | 已裁定为唯一真相：本文 §5.1 定义字段，仓库 `illuminator.yaml` 是实现侧副本。两者当前仍有差异：`illuminator.yaml` 缺 `plugin_glob`、`backpressure:`、`logging:` 三段，`scheduler:` 缺 `stall_limit`/`quarantine_after` | 主 Agent 维护 yaml；本次未改 yaml |
+| 校验器能力 | §5「用 JSON Schema 2020-12」 | 只有字面 JSON 合法性检查 + metric schema 解析；`config_schema_json` 的根本没被用来校验实例配置 | plugin 层（M4 引入 JSON Schema 实现或改设计） |
+| 清单的「可用」态 | §6.3 判定「磁盘上有 `.so`，未加载，**校验通过**」 | `CatalogState::kAvailable` 在校验通过后立刻被置成 `kLoaded`（同一事务内），外部几乎观察不到 `available`；`Loader::discover` 发布的条目则不带校验信息 | plugin 层；需在 M4 的扫描器里重新定义 `available` 的语义 |
+| 实例 status 的 `stalled` | §2.2 实例快照含 `stats.stalled_count` | 前端还额外使用 `stalled` 作为实例状态点（`web/src/state/view.ts`），它不是 `InstanceState` 取值 | 05 与 01 §8 口径对齐 |
+| `scheduler.band_reserve` | 01 §5.2 属于可配项 | 代码里是 `Scheduler` 构造参数（`src/core/scheduler.h:50`），配置文件无对应键 | 04 本节未收录；接线时决定是否暴露 |

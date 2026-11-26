@@ -9,8 +9,8 @@
 | 项 | 值 | 说明 |
 |----|----|------|
 | Bazel | 7.6.1 + bzlmod | `.bazelversion` 固定；BCR 拉三方依赖 |
-| C++ 标准 | C++17 | 本机默认 gcc 9.4，不支持 `std::span`/`std::jthread`/`std::atomic_ref` |
-| 编译器 | gcc 9.4（默认）、clang-17（`/usr/bin/clang-17`，用于 ASAN/TSAN 与 BPF） | CI 固定同一容器镜像 |
+| C++ 标准 | C++17 | `std::span`/`std::jthread`/`std::atomic_ref` 不可用（受 gcc 9.4 约束） |
+| 编译器 | **CI 容器 `ubuntu:20.04`（gcc 9.4）为准**；本地开发机可能更高（本机实测 gcc 13.3），不作为基线 | CI 与本地编译器版本不一致时以 CI 结果判定；clang-17（`/usr/bin/clang-17`）仅用于 ASAN/TSAN 与 BPF |
 | 插件 ABI | C99 | `src/abi` 用 `-std=c99` 编译一份做兼容性检查 |
 | 前端 | Node 22（CI）、pnpm 10 | Node 20 已 EOL，CI 不使用 |
 | 日志 | spdlog 1.17（BCR） | 允许作为三方依赖 |
@@ -78,7 +78,8 @@ cc_library(
     name = "core",
     srcs = glob(["*.cc"]),
     hdrs = glob(["*.h"]),
-    deps = ["//src/abi:il_plugin", "@boost.asio//:asio", "@spdlog//:spdlog"],
+    # core 只用 spdlog 与 //src/abi；Boost.Asio 归 //src/server，不在此层出现。
+    deps = ["//src/abi:il_plugin", "@spdlog"],
     visibility = ["//visibility:public"],
 )
 
@@ -145,8 +146,11 @@ plugin_so(
 - CI 检查导出符号：
 
 ```bash
-nm -D --defined-only bazel-bin/src/plugins/cpu_proc/cpu_proc.so | grep ' T ' \
-  | grep -v ' il_plugin_entry$' && echo "UNEXPECTED EXPORT" && exit 1
+# 导出符号判据（与 02 §9 K1 同一条命令）：--defined-only 覆盖全部段（T/D/R/B/W），
+# 不只 grep ' T '；按符号名去重后必须恰好只有 il_plugin_entry。
+nm -D --defined-only bazel-bin/src/plugins/cpu_proc/cpu_proc.so \
+  | awk 'NF >= 3 { print $3 }' | sort -u \
+  | diff - <(echo il_plugin_entry)
 ```
 
 ## 4. eBPF 条件构建
@@ -220,75 +224,103 @@ cc_library(
 5. 浏览器打开 `http://127.0.0.1:8090` 能看到 `cpu_proc` 的实时曲线，改配置后曲线参数变化在 2 s 内生效；
 6. 非 root 下 `cpu_ebpf` 明确显示「权限不足」，不伪报成功。
 
-## 6. CI 四个 job
+## 6. CI 五个 job
 
-工作流文件 `.github/workflows/ci.yml`。镜像用 `ubuntu:20.04` 容器（GitHub 托管 runner 已无 20.04 镜像），固定 digest。
+工作流文件 `.github/workflows/ci.yml`，共 **5 个 job**：`build-test`、`sanitizers`、`lint`、`deps-policy`、`frontend`。eBPF 条件构建与发布各自是**独立工作流**（`ebpf.yml`、`release.yml`），不在 `ci.yml` 里。镜像用 `ubuntu:20.04` 容器（`lint` 用 `ubuntu:22.04` 以拿到 `clang-format`），digest 待固定。
 
 ### job 1：`build-test`
 
 ```yaml
 build-test:
   runs-on: ubuntu-latest
-  container: { image: "<registry>/illuminator-ci:20.04-<digest>" }
+  container: ubuntu:20.04
   steps:
     - uses: actions/checkout@v4
-    - name: build
-      run: bazel build //src/... //web:dist --config=ci
-    - name: unit + integration
-      run: bazel test //src/... --test_output=errors --config=ci
-    - name: tsan
-      run: bazel test //src/core/... //src/data/... --config=tsan
-    - name: asan (含卸载回归)
-      run: bazel test //src/abi/... //src/plugin/... --config=asan --test_arg=--iterations=10000
-    - name: plugin deps policy
-      run: ./scripts/check_plugin_deps.sh
+    - name: install toolchain      # build-essential、gcc、g++、libelf-dev，装 bazelisk
+    - name: Build
+      run: bazel build //src/... --config=ci
+    - name: Test
+      run: bazel test //src/... --config=ci --test_output=errors
+    - name: Upload test logs on failure
+      if: failure()
+      uses: actions/upload-artifact@v4
 ```
 
-稳定性测试（ASAN 10 000 次、100 实例 × 10 min）复用同一 job，通过 `schedule`（夜间）触发并传 `--test_arg`，不新增第五个 job。
+> 现状：`//web:dist` **不在**这个 job 里（genrule 需要网络）。`--test_arg=--iterations=10000` 的 ASAN 卸载回归也没有对应目标，见下方「实现状态」。
 
-### job 2：`lint`
+### job 2：`sanitizers`
+
+矩阵 `[asan, tsan]`，`fail-fast: false`；同一 job 内装 clang-17（APT LLVM 仓库），分别跑 `--config=asan` 与 `--config=tsan`。
+
+```yaml
+sanitizers:
+  strategy: { fail-fast: false, matrix: { sanitizer: [asan, tsan] } }
+  steps:
+    - name: Install LLVM 17
+    - run: bazel test //src/... --config=${{ matrix.sanitizer }}
+```
+
+### job 3：`lint`
 
 ```yaml
 lint:
+  container: ubuntu:22.04
   steps:
-    - run: clang-format --dry-run --Werror $(git ls-files 'src/**/*.cc' 'src/**/*.h')
-    - run: bazel run //tools:clang_tidy   # 内部用 aquery 生成 compile_commands
-    - run: ./scripts/check_abi_boundary.sh   # src/abi 不得 include STL 容器
+    - name: buildifier (BUILD / MODULE.bazel 格式)
+      run: buildifier --mode=check --lint=warn MODULE.bazel BUILD web/BUILD $(find src -name BUILD -o -name '*.bzl' | sort)
+    - name: clang-format (C++ 格式)
+      run: scripts/check_format.sh
 ```
 
-`check_abi_boundary.sh`：扫描 `src/abi/*.h`，出现 `<string>`、`<vector>`、`<memory>`、`<functional>`、`<exception>` 即 fail。
+现状：`//tools:clang_tidy` 与 `scripts/check_abi_boundary.sh` 都**没有**接入（目标与脚本均不存在）；`scripts/check_format.sh` 在找不到 `clang-format` 时 `exit 0`，CI 容器内装有 `clang-format` 所以生效。
 
-### job 3：`frontend`
+### job 4：`deps-policy`
+
+```yaml
+deps-policy:
+  container: ubuntu:20.04
+  steps:
+    - name: Check plugin dependencies
+      run: scripts/check_plugin_deps.sh
+```
+
+脚本在 `//src/plugins/...` 为空时打印「跳过」并 `exit 0`；等 `src/plugins` 落地后自动开始拦截。
+
+### job 5：`frontend`
 
 ```yaml
 frontend:
+  defaults: { run: { working-directory: web } }
   steps:
     - uses: pnpm/action-setup@v4   # pnpm 10
-    - run: pnpm --dir web install --frozen-lockfile
-    - run: pnpm --dir web lint
-    - run: pnpm --dir web test     # vitest
-    - run: pnpm --dir web build
+    - uses: actions/setup-node@v4  # node 22，缓存 pnpm
+    - run: pnpm install --frozen-lockfile
+    - run: pnpm build              # tsc --noEmit && vite build
+    - run: pnpm test               # vitest
+    - uses: actions/upload-artifact@v4   # web/dist
 ```
 
-（此 job 不经过 Bazel；`//web:dist` 在 `build-test` 里另跑一次，用于验证 genrule 链路。）
-
-### job 4：`ebpf`
+### 独立工作流：`ebpf.yml` 与 `release.yml`
 
 ```yaml
+# ebpf.yml
 ebpf:
-  if: github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'ebpf')
-  steps:
-    - run: bazel build //src/plugins/cpu_ebpf --config=ebpf
-    - run: sudo -E bazel test //src/plugins/cpu_ebpf/... --config=ebpf --test_tag_filters=requires-root
+  on: { push: { paths: ["src/**/BUILD", ".bazelrc", "MODULE.bazel"] }, pull_request: ..., workflow_dispatch: }
+  continue-on-error: true          # eBPF 是可选能力，失败不阻塞主 CI
+  steps: [install llvm+clang+libbpf-dev, bazel build --config=ebpf]
 ```
 
-四个 job 的职责互不重叠：`build-test` 保证正确性，`lint` 保证风格与边界，`frontend` 保证前端可构建可测，`ebpf` 保证特权路径。eBPF 的真实 attach 只在带标签的 PR 或夜间跑，普通 PR 由 `cpu_ebpf_unavailable` 路径覆盖。
+- `ebpf.yml` 现在只做**编译与骨架生成校验**，不做真实 attach（托管 runner 无 `CAP_BPF`）；
+- 触发条件是路径过滤 + `workflow_dispatch`，**不是** PR label；
+- `release.yml` 在打 tag 或手动触发时构建并装配发布包，见「实现状态」里的空包风险。
+
+五个 job 的职责互不重叠：`build-test` 保证正确性，`sanitizers` 保证内存与并发安全，`lint` 保证风格，`deps-policy` 保证依赖边界，`frontend` 保证前端可构建可测。eBPF 的真实 attach 仍然只在具备权限的环境手工跑（`scripts/ebpf_smoke.sh`）。
 
 ## 7. 代码风格
 
 | 项 | 规定 |
 |----|------|
-| 格式化 | `.clang-format`（Google 风格，2 空格，100 列）——仓库已有，不另行修改 |
+| 格式化 | `.clang-format`（基于 Google 风格，但 **`IndentWidth: 4`、`ColumnLimit: 80`**，非 2 空格 100 列）——仓库已有，不另行修改；本地无 `clang-format` 时 `scripts/check_format.sh` 会跳过检查，以 CI 为准 |
 | 静态检查 | `.clang-tidy`：`bugprone-*`、`performance-*`、`readability-braces-around-statements`；`modernize-*` 只开 C++17 可用的子集 |
 | 命名 | 类型 `CamelCase`，函数/变量 `snake_case`，成员 `trailing_underscore_`，常量 `kCamelCase`；ABI 边界一律 `il_` 前缀 |
 | 头文件 | `#ifndef ILLUMINATOR_<PATH>_H_`；`src/abi` 用 `.h`（C 兼容），其余 `src/` 内部用 `.h` 保持一致 |
@@ -377,3 +409,56 @@ bazel build //src/cli:illuminator
 - **V10（待验证）**：`--config=ebpf` 下 `bpftool` 与 `clang-17` 通过 Bazel 外部仓库提供（而非系统安装）的可行性；当前环境 `bpftool` 是系统包，可能需要 `third_party` 封装。
 - 未覆盖：发布流水线与制品签名、容器镜像构建。
 - 未覆盖：性能基准的持续跟踪（只在 M5 做一次性压测）。
+
+## 实现状态（2026-11-26）
+
+> 口径：仓库当前有 24 个 `cc_*` 目标（`//src/{abi,core,data,plugin,testkit}` 与 `//web:dist`），13 个 `cc_test` 目标、49 个测试用例。**不存在的目录**：`src/server`、`src/cli`、`src/plugins`、`build/`；**不存在的目标**：`//src/server:*`、`//web:web_assets`、`//tools:clang_tidy`、任何 `plugin_so`。
+
+### 已实现
+
+| 文档章节 | 实现 | 位置 / 目标 |
+|----------|------|-------------|
+| §1 工具链 | `.bazelversion` 固定 7.6.1；bzlmod 依赖：`rules_cc`、`platforms`、`nlohmann_json` 3.12、`yaml-cpp` 0.9、`spdlog` 1.17、`googletest` 1.15.2、`boost.asio`/`boost.beast` 1.90.0.bcr.1 | `MODULE.bazel`、`.bazelversion` |
+| §1 C++17 与警告 | `-std=c++17`、`-Wall -Wextra`、`-fno-omit-frame-pointer`、`--strip=never`、`--stamp` + `workspace_status_command` | `.bazelrc`、`tools/workspace_status.sh` |
+| §1 sanitizer 配置 | `--config=asan`、`--config=tsan`、`--config=opt`、`--config=dbg`、`--config=ci`、`--config=ebpf` | `.bazelrc` |
+| §2 目标划分 | `//src/abi:il_plugin`、`//src/core:core`、`//src/core/platform/posix:posix`、`//src/core/platform/null:null`、`//src/data:data`、`//src/plugin:{catalog_iface,lifecycle_iface,plugin}`、`//src/testkit:testkit` + 3 个 fixture `.so` | 各 `BUILD` |
+| §2 abi 依赖边界 | `//src/abi:il_plugin` 无 `deps`，`hdrs` 只有 `il_plugin.h` | `src/abi/BUILD` |
+| §2.1 core / data 边界 | `//src/core` 只依赖 `//src/abi` + `@spdlog`；`//src/data` 依赖 `//src/abi` + `//src/core` | `src/core/BUILD`、`src/data/BUILD` |
+| §2.1 依赖白名单脚本 | `scripts/check_plugin_deps.sh`（`bazel query` + `except //src/abi/...`） | `scripts/check_plugin_deps.sh` |
+| §5 单测层 | 13 个 `cc_test`、49 个用例：core 7 个目标、plugin 2 个、data 1 个、abi 2 个（语法编译）、testkit 1 个 | `//src/**/*_test` |
+| §7 格式化 | `.clang-format`（Google 基线 + `IndentWidth: 4`、`ColumnLimit: 80`）+ `scripts/check_format.sh`（缺 `clang-format` 时跳过） | `.clang-format`、`scripts/check_format.sh` |
+| §7 静态检查配置 | `.clang-tidy` 规则集已落地（`bugprone-*`、`performance-*` 等），但**没有驱动目标** | `.clang-tidy` |
+| §8 错误处理 | ABI 边界 `il_status`；内部 `core::Status`/`StatusCode`；唯一映射点 `to_abi`/`from_abi` | `src/core/status.h`、`src/data/status_map.h` |
+| §8.2 日志宏 | `IL_LOG_*` 宏，默认 spdlog stderr | `src/core/logging.h:14-24` |
+| §6 CI 的 lint 与 deps 部分 | `lint` job（buildifier + `scripts/check_format.sh`）、`deps-policy` job、`frontend` job（pnpm install/build/test） | `.github/workflows/ci.yml:116-218` |
+| §4 eBPF 冒烟脚本 | 特权冒烟脚本（托管 CI 不跑） | `scripts/ebpf_smoke.sh` |
+
+### 未实现
+
+| 条目 | 归属 | 阻塞原因 |
+|------|------|----------|
+| §3 `plugin_so` 宏 | 待 M4 | `build/` 目录不存在；`src/plugins` 也不存在，无消费者 |
+| §2 `//src/server`、`//src/cli:illuminator` | 待 M5 | 目录不存在 |
+| §2 `//web:web_assets` | 待 M5 | `web/BUILD` 只有 `:dist` genrule（产出 `web_dist.tar`），没有把 tar 转成 `cc_library` 的目标 |
+| §4 `bpf_skeleton` genrule 与 `--config=ebpf` 的实际构建 | 待 M4 | `build/ebpf.bzl` 不存在；`MODULE.bazel` 没有 `@llvm_toolchain`、`@bpftool` 外部仓库 |
+| §5 契约层（conformance K1–K17） | 待 M4 | 无 `conformance_test` 目标 |
+| §5 集成层（`//src/server:integration_test`、`//src/plugin:hotplug_test`） | 待 M5 | 无 server；`hotplug_test` 目标名不存在（`plugin_test` 覆盖了部分语义） |
+| §5 端到端层（真实 `cpu_proc`/`cpu_ebpf`） | 待 M5 | 无插件 |
+| §5 稳定性层（10 000 次卸载、100 实例 × 10 min soak） | 待 M4/M5 | 无对应目标；现有最长回归是 1 000 次 `kStrict` 卸载循环 |
+| §7 `//tools:clang_tidy` | 待 M4 | `tools/BUILD` 只有 `exports_files(["workspace_status.sh"])` |
+| §7 `scripts/check_abi_boundary.sh` | 待 M4 | 脚本不存在；`lint` job 也未调用 |
+| §9 常用命令中的 `//src/plugins/...`、`//src/cli:illuminator` | 待 M5 | 目标不存在，照抄会失败 |
+| **V1、V2、V10** | 未实测 | 见 §10 |
+
+### 与文档不一致的实现选择
+
+| 项 | 文档 | 实现 | 收口方 |
+|----|------|------|--------|
+| CI job 数量 | §6「四个 job」 | `ci.yml` 实际 **5 个**：`build-test`、`sanitizers`、`lint`、`deps-policy`、`frontend`；此外 `ebpf.yml`、`release.yml` 是独立工作流 | 已按实现改写本节标题与描述 |
+| `build-test` 的构建面 | §6 job 1 `bazel build //src/... //web:dist` | 实际只有 `bazel build //src/...`；`//web:dist` 未进该 job | 待 M5 补；`//web:dist` 需网络 |
+| ASAN 迭代次数 | §6 job 1 `--iterations=10000` | 没有对应测试目标，参数无处可用 | 待 M4 |
+| eBPF 触发方式 | §6 job 4 用 `schedule` + PR label `ebpf` | `ebpf.yml` 用 `push`/`pull_request`/`workflow_dispatch`，不带 label 条件 | 已按实现改写；是否需要 label 门控待确认 |
+| `check_plugin_deps.sh` 的拦截力 | §2.1 声称 CI 强制 | 脚本在 `//src/plugins/...` 为空时打印「跳过」并 `exit 0`，当前实际不拦截任何东西 | 待 M4 与 `src/plugins` 一起生效 |
+| `check_format.sh` 的严格性 | §6 job 2 `clang-format --dry-run --Werror` | 脚本在找不到 `clang-format` 时 `exit 0`（本机即如此），格式检查可能无声通过 | CI 镜像装了 `clang-format`，所以 CI 内有效；本地不保证 |
+| 发布流程 | §10「未覆盖：发布流水线」 | `.github/workflows/release.yml` 已存在，但二进制目标不存在时会打警告并继续，「装配产物」仍会产出只含 yaml/docs 的空包 | 待 M5；本次未改 workflow |
+| clang-tidy 的执行方式 | §7 由 `//tools:clang_tidy` 通过 aquery 生成 `compile_commands` | 无该目标；`.clang-tidy` 目前只在本地手工运行 | 待 M4 |

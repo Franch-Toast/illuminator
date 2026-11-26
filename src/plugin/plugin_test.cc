@@ -220,9 +220,8 @@ TEST_F(PluginTest, LifecycleStepPauseResumeReconfigureAndFinalSample) {
     ASSERT_TRUE(instance->configure("{}", false, 3, 1s).ok());
     EXPECT_EQ(instance->applied_revision(), 3);
     ASSERT_TRUE(loader.remove(5, 1s).ok());
-    ASSERT_TRUE(loader.collect().ok());
     EXPECT_EQ(instance->state(), InstanceState::kStopped);
-    EXPECT_FALSE(mapped(path));
+    EXPECT_TRUE(mapped(path));
     ASSERT_EQ(batches.size(), 2);
     EXPECT_EQ(batches[0].data()[24], 0);
     EXPECT_EQ(batches[1].data()[24], data::kBatchFinal);
@@ -236,6 +235,8 @@ TEST_F(PluginTest, LifecycleStepPauseResumeReconfigureAndFinalSample) {
     EXPECT_EQ(pool.checked_out(), 2);
     batches.clear();
     EXPECT_EQ(pool.checked_out(), 0);
+    ASSERT_TRUE(loader.collect().ok());
+    EXPECT_FALSE(mapped(path));
     ASSERT_TRUE(loader.load(path, options, &instance).ok());
     ASSERT_TRUE(loader.remove(5, 1s).ok());
 }
@@ -374,6 +375,62 @@ TEST_F(PluginTest, StrictLoadUnloadThousandTimesReleasesAllHandlesAndSlabs) {
         ASSERT_FALSE(mapped(stress_path)) << i;
     }
     std::filesystem::remove(temp);
+}
+
+TEST_F(PluginTest, RetainedArenasQuarantineAfterGraceAndRetryAfterRelease) {
+    const auto temp = std::filesystem::path(std::getenv("TEST_TMPDIR")) / "fixture-arena-leak.so";
+    std::filesystem::copy_file(path, temp, std::filesystem::copy_options::overwrite_existing);
+    std::vector<data::BatchPool::Batch> batches;
+    Loader loader(catalog, clock, registry, pool, {UnloadMode::kAuto, 10, 32});
+    Loader::InstanceOptions options;
+    options.id = 12;
+    options.config = "\"sample\"";
+    options.hooks.host.batch = [&](data::BatchPool::Batch batch) { batches.push_back(std::move(batch)); };
+    std::shared_ptr<Lifecycle> instance;
+    ASSERT_TRUE(loader.load(temp.string(), options, &instance).ok());
+    ASSERT_TRUE(instance->step(instance->generation(), {}).status.ok());
+    ASSERT_TRUE(loader.remove(12, 1s).ok());
+    ASSERT_TRUE(loader.collect().ok());
+    EXPECT_EQ(loader.quarantined(), 0u);
+    EXPECT_TRUE(mapped(temp.string()));
+    clock.Advance(10000000);
+    ASSERT_TRUE(loader.collect().ok());
+    EXPECT_EQ(loader.handle_count(), 1u);
+    EXPECT_EQ(loader.quarantined(), 1u);
+    EXPECT_EQ(loader.arena_leak_unloads(), 1u);
+    const auto entry = catalog.snapshot()->paths.at(temp.string());
+    EXPECT_EQ(entry.quarantine_reason, kArena);
+    EXPECT_EQ(entry.reason, "quarantined: arena_leak");
+    batches.clear();
+    ASSERT_TRUE(loader.collect().ok());
+    EXPECT_FALSE(mapped(temp.string()));
+    EXPECT_EQ(loader.handle_count(), 0u);
+    EXPECT_EQ(loader.quarantined(), 0u);
+    EXPECT_EQ(loader.arena_leak_unloads(), 1u);  // Historical counter never resets.
+    EXPECT_EQ(catalog.snapshot()->paths.at(temp.string()).quarantine_reason, 0u);
+    std::filesystem::remove(temp);
+}
+
+TEST_F(PluginTest, ArenasReleasedDuringGraceAllowCloseWithLifecycleHandleRetained) {
+    std::vector<data::BatchPool::Batch> batches;
+    Loader loader(catalog, clock, registry, pool, {UnloadMode::kAuto, 10, 32});
+    Loader::InstanceOptions options;
+    options.id = 13;
+    options.config = "\"sample\"";
+    options.hooks.host.batch = [&](data::BatchPool::Batch batch) { batches.push_back(std::move(batch)); };
+    std::shared_ptr<Lifecycle> instance;
+    ASSERT_TRUE(loader.load(path, options, &instance).ok());
+    ASSERT_TRUE(instance->step(instance->generation(), {}).status.ok());
+    ASSERT_TRUE(loader.remove(13, 1s).ok());
+    ASSERT_TRUE(loader.collect().ok());
+    EXPECT_TRUE(mapped(path));
+    batches.clear();
+    clock.Advance(10000000);
+    ASSERT_TRUE(loader.collect().ok());
+    EXPECT_EQ(loader.handle_count(), 0u);
+    EXPECT_EQ(loader.arena_leak_unloads(), 0u);
+    EXPECT_FALSE(mapped(path));
+    EXPECT_EQ(instance->state(), InstanceState::kStopped);
 }
 
 }  // namespace

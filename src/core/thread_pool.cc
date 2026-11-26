@@ -1,5 +1,7 @@
 #include "src/core/thread_pool.h"
 
+#include "src/abi/il_plugin.h"
+
 namespace illuminator::core {
 
 ThreadPool::ThreadPool(size_t thread_count, size_t queue_capacity, PoolKind kind)
@@ -72,6 +74,18 @@ void ThreadPool::WorkerLoop() noexcept {
     }
     task.callback(task.context);
   }
+}
+
+PoolKind PoolForCapabilities(uint64_t capabilities) noexcept {
+  return (capabilities & IL_CAP_BLOCKING_STEP) ? PoolKind::kBlocking : PoolKind::kCompute;
+}
+
+Status RouteStep(uint64_t capabilities, PoolTask task, ThreadPool& compute,
+                 ThreadPool& blocking) noexcept {
+  if (compute.kind() != PoolKind::kCompute || blocking.kind() != PoolKind::kBlocking)
+    return Status::Error(StatusCode::kInvalidArgument, "incorrect pool roles");
+  return PoolForCapabilities(capabilities) == PoolKind::kBlocking
+      ? blocking.Submit(task) : compute.Submit(task);
 }
 
 }  // namespace illuminator::core

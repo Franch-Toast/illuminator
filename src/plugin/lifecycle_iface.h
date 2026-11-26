@@ -6,6 +6,9 @@
 
 namespace illuminator::plugin {
 
+// Per-created-instance execution state (nine states). Library discovery,
+// ABI compatibility and dlopen availability belong to CatalogState; unloading
+// or quarantining a DSO is not another executable instance state.
 enum class InstanceState : uint8_t {
     kDiscovered,
     kLoaded,

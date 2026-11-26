@@ -19,9 +19,9 @@
 
 ## 2. 线程模型：四类车道
 
-共 4 类车道。`blocking` 是 `compute` 车道的子池（同一抽象、独立线程池），这样既满足「只有 4 类」的分类，又让阻塞插件互不干扰。
+共 4 类车道。下表有 5 行 = 4 类车道 + `compute` 的 1 个子池：`blocking` 与 `compute` 是同一抽象下的两个独立线程池，既保持「4 类」的分类，又让阻塞插件互不干扰。
 
-| 车道 | 默认线程数 | 运行什么 | 明确禁止 |
+| 车道 / 子池 | 默认线程数 | 运行什么 | 明确禁止 |
 |------|-----------|----------|----------|
 | **Reactor** | 1 | `epoll_wait`、timerfd 到期、eventfd 投递、inotify（插件目录） | 采集、序列化、阻塞 syscall、堆分配 |
 | **compute**（子池 `compute`） | 2（`compute_threads`，1..N） | `step()`（普通插件）、L1 聚合、WS 帧编码 | 阻塞 syscall（read `/proc` 大文件、sleep） |
@@ -130,14 +130,24 @@ struct InstanceExec {
 调度结构是**每个 band 一个侵入式 FIFO**，worker 从 `Control` 到 `Background` 依次取：
 
 ```
-for band in [Control, Realtime, Normal, Background]:
-    if go == stop: break
-    node = band_queues[band].pop_front()
-    if node: band_queues[band].push_back(node_marker)  // 取到后放回队尾 = 天然轮转
-             run(node)
+TryTake():                                  # worker 调用；从 next_band_ 起按 band 轮转
+  for attempt in bands:
+    while slot = bands[cur].pop_front():
+      if slot 已不可派发（未占用 / 不在队列 / 无任务）: continue
+      if !slot.in_flight.CAS(false, true): continue       # 该实例已有在途任务，跳过
+      slot.queued = false
+      取出 slot.task_head 处的任务；pending_tick = false（若是定时任务）
+      return (slot, task)                                  # 出队即执行，不回队
+    切换到下一个 band，清零 band_used_
+
+Complete(slot):                             # 任务返回后由 worker 调用
+  slot.in_flight = false
+  if slot.task_count != 0: bands[slot.band].push_back(slot)  # 唯一重新入队点
 ```
 
-- **取到即放回队尾**：同一 band 内严格轮转（round-robin），不需要额外的时间片计数。
+- **出队不回队**：轮转靠 band 队列自身的 FIFO 顺序，不靠在途实例回队；唯一重新入队点是 `Complete`，因此 `pop_front` 之后同一实例不会在下一轮被再次取出，直接满足 §1 的「同时在途 ≤ 1」（`src/core/scheduler.cc:171-184`）。
+- **单在途的第二道闸**：worker 取到 slot 后做 `in_flight` 的 CAS，失败即跳过——即使同一 slot 被重复入队也不会并发执行。
+- **band 前进点**：每个 band 连续派发 `band_reserve` 次后切到下一个 band；所有 band 都取不到时才返回 false（`src/core/scheduler.cc:157`）。
 - **公平上界**：设同 band 活跃实例数为 `A`、单步预算 `B`，则任一 ready 实例等待上界 ≈ `A × B`。默认 `B = 300 µs`，`A = 100` 时上界 ≈ 30 ms——对 1 Hz 采集完全够用。
 - **band 分类规则**：生命周期操作 → `Control`；`IL_CAP_PULL_STEP` 且周期 < 100 ms → `Realtime`；其余 → `Normal`；可延迟的聚合/维护任务 → `Background`。band 由实例配置的 `priority` 决定，默认 `Normal`。
 - **饥饿保护**：`scheduler.band_reserve`（默认 1）表示每个 band 至少保留 1 个 worker 的执行配额；高 band 洪泛时，低 band 仍每轮至少得到 1 次执行机会。
@@ -171,7 +181,7 @@ for band in [Control, Realtime, Normal, Background]:
 |----|------|------|--------|
 | 记录数 | 待处理任务/批次的记录条数 | 20 000 | `backpressure.max_records` |
 | 字节数 | 单实例未消费批次总字节 | 4 MiB | `backpressure.max_bytes` |
-| 全局 | 所有实例未消费批次总字节（按实例份额 + 弹性借用） | RAM 的 5%，下限 64 MiB | `backpressure.max_in_flight_bytes` |
+| 全局 | 所有实例未消费批次总字节（按实例份额 + 弹性借用） | RAM 的 5%，下限 64 MiB | `backpressure.max_global_bytes` |
 
 状态机：`Normal → (≥ high_watermark 0.8) → Pressured → (≤ low_watermark 0.5) → Normal`。
 
@@ -198,72 +208,76 @@ for band in [Control, Realtime, Normal, Background]:
 
 ## 8. 生命周期状态机
 
+状态分两层，**不要把两层混成一张图**：
+
+- **实例态**（`InstanceState`，9 种）：一个 `.so` 被 `create()` 出的一份运行对象所处的阶段，由 management 线程推进，数据面只读 `std::atomic`。
+- **库态**（`CatalogState`，4 种）：一个 `(plugin_id, abi_major, version)` 的库文件在 Catalog 中的状态，由加载期校验决定，与实例数量无关。
+
+`Unloaded` 与 `Quarantined` **不是实例态**：它们是卸载流程的**结果**，记在库侧（`quarantine_reason` 位掩码与 Loader 的 quarantine 计数），见 [02 §6](02-plugin-abi.md)。
+
+| 层 | 枚举 | 取值 | 代码位置 |
+|----|------|------|----------|
+| 实例 | `InstanceState` | `Discovered`、`Loaded`、`Created`、`Configured`、`Running`、`Paused`、`Stopping`、`Stopped`、`Failed` | `src/plugin/lifecycle_iface.h:12-22` |
+| 库 | `CatalogState` | `available`、`loaded`、`incompatible`、`failed` | `src/plugin/catalog_iface.h:26` |
+
 ### 8.1 状态图
 
 ```
-                         ┌──────────────┐
-                         │  Discovered  │  (目录扫描发现 .so，未 dlopen)
-                         └──────┬───────┘
-                     load       │         abi_major/struct_size 不符
-                                │        ┌───────────────────────┐
-                                ▼        ▼                       │
-                         ┌──────────────┐                        │
-                         │    Loaded    │                        │
-                         └──────┬───────┘                        │
-                      create()  │                                │
-                                ▼                                │
-                         ┌──────────────┐                        │
-                         │   Created    │                        │
-                         └──────┬───────┘                        │
-               configure(dry)   │                                │
-                                ▼                                │
-                         ┌──────────────┐   configure 失败        │
-                         │  Configured  │────────────────────────┤
-                         └──────┬───────┘                        │
-                         start  │                                │
-                                ▼                                ▼
-                    ┌──────────────────────┐            ┌──────────────┐
-                    │       Running        │            │  Incompatible│
-                    └───┬──────────────┬───┘            │  (ABI 不符)  │
-              pause     │              │  stop          └──────────────┘
-                        ▼              ▼
-                 ┌────────────┐  ┌────────────┐          ┌──────────────┐
-                 │   Paused   │  │  Stopping  │─────────▶│    Failed    │
-                 └─────┬──────┘  └─────┬──────┘  超时    │  (任何一步    │
-                  resume │             │ destroy         │   失败)      │
-                         └─────────────┤                 └──────┬───────┘
-                                       ▼                        │
-                                ┌────────────┐                  │
-                                │   Stopped  │                  │
-                                └─────┬──────┘                  │
-                            unref=0   │                         │
-                                      ▼                         ▼
-                                ┌────────────┐          ┌──────────────┐
-                                │  Unloaded  │          │ Quarantined  │
-                                │ (句柄按策略)│          │ (句柄驻留)   │
-                                └────────────┘          └──────────────┘
+实例级（9 态）
+  Discovered ─load─▶ Loaded ─create─▶ Created ─configure(dry=0)─▶ Configured
+                                                                      │
+                                          ┌──────── start ───────────┘
+                                          ▼
+                                       Running ──pause──▶ Paused ──resume──▶ Running
+                                          │                  │
+                                          └───── stop ───────┴──▶ Stopping ──destroy──▶ Stopped
+                                          │
+                                          └─ start/stop 失败、超时、权限不足 ──▶ Failed
+
+库级（4 态，与实例态正交）
+  Available ─dlopen + 校验通过─▶ Loaded
+  Available ─校验失败（abi_major / struct_size / schema / 必需函数）─▶ Incompatible
+  Loaded    ─create/configure/start 失败─▶ Failed
+
+注：configure 失败不迁移实例态，也不改变库态（保持原 applied_revision）。
 ```
+
+关键点：
+
+- `Incompatible` 只由**加载期校验**产生，不由运行期 `configure` 产生；
+- 一个库可同时有多个实例，因此库态 `Loaded` 与实例态 `Running` 是两条独立推进的轴；
+- `Failed` 是实例态的终点也是可重试点：管理操作可以在清洗资源后重新 `start`。
 
 ### 8.2 迁移表
 
+实例态迁移（全部在 management 线程执行）：
+
 | From | 事件 | To | 约束 |
 |------|------|----|------|
-| Discovered | `load` | Loaded | `dlopen` 成功；校验 `struct_size`、`abi_major`、必需函数非空、三个 JSON schema 可解析 |
-| Discovered | `load`（校验失败） | Incompatible | 保留失败原因（`abi_major_mismatch: plugin=2 host=1`），前端展示而非静默消失 |
+| Discovered | `load` | Loaded | `dlopen` 成功、校验通过，随后 `create` 才建立实例对象 |
 | Loaded | `create` | Created | `create(host, config_json, &inst)` 返回 `IL_OK` 且 `inst != nullptr` |
 | Created | `configure(dry_run=1)` | Configured | 无副作用校验通过；失败不得污染既有配置 |
+| Created / Configured / Paused | `configure(dry_run=0)` | 不变；`Created` 首次成功时 → Configured | 成功才把 `applied_revision` 推进到新版本；失败保持原 revision 与原状态 |
+| Running | `configure(dry_run=0)` | 不变 | 仅当插件置位 `IL_CAP_HOT_RECONFIGURE` 且 `dry_run=0`：撤销触发源 → 等 `in_flight==0` → 调用 → 恢复 |
 | Configured | `start` | Running | `start()` 返回后允许被调度 |
+| Paused | `start`（resume） | Running | 从当前 deadline 重新起算，不补跑 |
 | Running | `pause` | Paused | 撤销定时触发；不再 `step()`；`in_flight` 归零 |
-| Paused | `resume` | Running | 从当前 deadline 重新起算，不补跑 |
 | Running / Paused | `stop` | Stopping | 拒绝新输入 → 撤销触发源 → 等 `in_flight==0`（超时 `step_timeout_ms`）→ 最终 flush |
 | Stopping | `destroy` | Stopped | `destroy(inst)` 返回；此后宿主不再持有任何插件指针 |
-| Stopped | `unref==0` | Unloaded | 按 `unload_policy` 决定 `dlclose` / quarantine（见 02 §6） |
-| Running / Paused | 超时未收敛 | Failed | 上报 `IL_ERR_TIMEOUT`，句柄进 quarantine |
-| 任意 | 崩溃 | Quarantined（进程重启后） | 崩溃转储 + supervisor 重启 |
+| Created / Configured / Running / Paused / Stopping | `start`/`stop` 失败、超时、权限不足 | Failed | 上报错误码；资源由宿主回收 |
 
-- 所有迁移**只在 management 线程**执行；数据面只读 `std::atomic<AppliedState>`。
+库态迁移（由 `src/plugin/loader` 在加载事务中推进，见 02 §7）：
+
+| From | 事件 | To | 约束 |
+|------|------|----|------|
+| Available | `dlopen` + 校验通过 | Loaded | 校验 `struct_size`、`abi_major`、必需函数非空、三个 JSON schema 可解析 |
+| Available / Loaded | 校验失败 | Incompatible | 保留失败原因（`abi_major_mismatch: plugin=2 host=1`），前端展示而非静默消失 |
+| Loaded | `create`/`configure`/`start` 失败 | Failed | 句柄按 `unload_policy` 处理，可在宽限期后重试 |
+
+- **`configure(dry_run=0)` 失败不迁移实例态**：保持原 `applied_revision` 与当前状态，向调用方返回 `IL_ERR_CONFIG` 与消息；回滚点是上一个 `applied_revision`（`src/plugin/lifecycle.cc:98-129`）。
+- **库级 `Incompatible` 只由加载期校验产生**：运行期配置错误一律表达为实例 `Failed` 或 operation `failed{config}`，不会把库标成不兼容。
 - 每次迁移产生一条 Event：`{id, kind, from, to, revision, error, ts}`，推给 WS EVENT 与 operation。
-- `Configured` 是可回滚点：`configure(dry_run=1)` 通过但实际 `configure(dry_run=0)` 失败时，回到上一个 `applied_revision` 的配置，不迁移状态。
+- 卸载（`unref==0` 后的 `dlclose` / quarantine）不是状态迁移：按 `unload_policy` 执行后只更新库侧记录（见 02 §6.3）。
 
 ## 9. 启动与关闭顺序
 
@@ -323,3 +337,52 @@ for band in [Control, Realtime, Normal, Background]:
 - 优先级带的具体阈值（100 ms 分界）为初始取值，需按真实插件周期分布调整。
 - `band_reserve` 在极端洪泛下的效果未建模，只有定性保证。
 - 进程内无法抢占同步调用（已知边界，不在本期解决）。
+
+## 实现状态（2026-11-26）
+
+> 口径：`//src/core` 与 `//src/core/platform/*` 已实现且有单测；`src/server`、`src/cli`、`src/plugins` 不存在，凡依赖它们的条目均未接线。标「工作区未提交」的条目属于 `fix-core` 正在进行的改动，`HEAD` 上尚无。
+
+### 已实现
+
+| 文档章节 | 实现 | 位置 / 目标 |
+|----------|------|-------------|
+| §2 线程模型 | `ThreadPool` 分 `PoolKind{kCompute, kBlocking}` 两种池；按 `IL_CAP_BLOCKING_STEP` 选择池的 `PoolForCapabilities`/`RouteStep` | `src/core/thread_pool.h:17`、`:55-56`；`//src/core:core` |
+| §2 server / management 车道 | 无独立线程对象；management 车道以「创建线程 == 当前线程」断言表达 | `src/plugin/catalog.h:17`、`src/plugin/loader.h:86-88` |
+| §3 Reactor | `Watch/Rearm/Unwatch/Post/NowNs/Run/Stop`；one-shot + 显式 rearm | `src/core/reactor.h:45-58`、`src/core/platform/posix/posix_reactor.cc:127`；`//src/core/platform/posix:posix` |
+| §3 非 Linux 桩 | 接口先行，返回未实现 | `src/core/platform/null/null_platform.cc`；`//src/core/platform/null:null` |
+| §4.1 定时器 | timerfd + 最小堆，绝对 deadline + period 推进 | `src/core/timer_service.h:22-52`、`src/core/platform/posix/posix_timer_fd.cc` |
+| §4.2 misfire | `fire_once` / `skip` / `backfill` 三策略，`kMaxBackfill = 8` | `src/core/timer_service.h:20`、`:52`；`src/core/timer_service.cc:108-110` |
+| §4.3 tick 合并 | 一次 `DispatchDue` 只发一次 `EnqueueBatch`；单实例同 tick 去重 | `src/core/timer_service.cc:132-136`、`src/core/scheduler.cc:123-129`（工作区未提交） |
+| §5.1 执行上下文 | `Band` 枚举、per-slot 任务 FIFO（`kTasksPerInstance = 64`）、`in_flight` 原子闸 | `src/core/scheduler.h:73-91` |
+| §5.2 轮转与公平 | 出队在 `Complete` 后重新入队；`band_reserve` 已生效 | `src/core/scheduler.cc:139-170`、`:157`（工作区未提交） |
+| §5.3 预算 | `Budget{max_step_us=300, max_bytes=64 KiB}`；超预算与预算耗尽分别计数 | `src/core/budget.h:11-14`、`src/core/scheduler.cc:179-180` |
+| §5.3 `IL_STEP_MORE` | 置位时计 `step_more_ignored` 并按「本步已完成」处理 | `src/plugin/lifecycle.h:38-40`、`src/plugin/lifecycle.cc:264` |
+| §6 背压 | 记录数 / 字节 / 全局三级限额 + 0.8↑ 0.5↓ 滞回；全局量为进程级原子量 | `src/core/backpressure.h:12-19`、`src/core/backpressure.cc:10-19`、`:36-77` |
+| §7.1 watchdog | 1 s 周期巡检、`stall_limit`/`quarantine_after` 双阈值、`request_stop`/`request_quarantine` 两个独立钩子 | `src/core/watchdog.h:29-60`、`src/core/watchdog.cc:51-90` |
+| §8 状态分层 | 实例 9 态 + 库 4 态（见 §8.1） | `src/plugin/lifecycle_iface.h:12-22`、`src/plugin/catalog_iface.h:26` |
+| §10 验收 | `scheduler_test`（单在途/轮转/band_reserve/tick 去重）、`timer_service_test`（合并与 misfire）、`backpressure_test`（滞回）、`watchdog_test` | `//src/core:*_test`，共 7 个测试目标 |
+
+### 未实现
+
+| 条目 | 归属 | 阻塞原因 |
+|------|------|----------|
+| inotify 目录热发现（§3、§4.3 的插件目录事件） | 待 M4 | 全仓无 `inotify` 使用；需同时补 Catalog 侧 rescan 与 500 ms 去抖 |
+| band 分类规则（`priority` → `Band`，§5.2） | 待 M4 | 全仓无 `Scheduler::Register` 的生产调用方，分类逻辑无处落地；当前 band 只由测试直接指定 |
+| blocking 子池路由接线 | 待 M4 | `RouteStep` 已提供但无调用方；插件实例尚未接入调度器 |
+| watchdog → 生命周期动作 | 待 M4 | 钩子已提供，`request_stop`/`request_quarantine` 无生产实现；没有 management 线程可投递 |
+| §7.2 崩溃处理器（`crash-*.txt`、`backtrace_symbols_fd`） | 待 M4/M5 | 无 `main()`，`src/cli` 不存在 |
+| §9 启动 / 关闭顺序 | 待 M5 | 依赖 `src/cli` 与 `src/server`，两者均不存在 |
+| §2 server 车道、每连接 WS writer | 待 M5 | `src/server` 不存在 |
+| §6 全局限额击穿后的「丢最旧 + RESYNC」 | 待 M5 | 依赖 WS 层 |
+| §10 的 `scheduler_serial_test`、`scheduler_fairness_test`、`timer_merge_test`、`shutdown_order_test` 等**名字** | — | 用例语义已被覆盖，但目标名不存在；以实际目标名为准（见上表），不为对齐文档另建空目标 |
+| 单 Reactor 1000 实例压测（V3） | 待 M4 | 未实测 |
+
+### 与文档不一致的实现选择
+
+| 项 | 文档 | 实现 | 收口方 |
+|----|------|------|--------|
+| 实例状态数量 | §8 画 12 个状态（含 Incompatible / Unloaded / Quarantined） | 实例态 9 种；`incompatible` 属库态，`unloaded`/`quarantined` 记为卸载结果而非状态 | 文档已按实现改写（§8），plugin 层后续无需改枚举 |
+| 背压全局限额键名 | `backpressure.max_global_bytes`（§6，已对齐） | `BackpressureLimits::max_global_bytes` | 已收敛：§6 与 04 §5.1、`illuminator.yaml` 三处同名 |
+| 背压限额的落地范围 | §6 描述为「每实例 inbox + 批次通道」 | 实现只有批次通道（`BatchPool::Account`），任务队列容量是编译期常量 `kTasksPerInstance` | 待 M4 接线调度器时确认是否需要可配置 |
+| `Discovered` 态 | §8.1 作为独立的「目录扫描发现」阶段 | `Lifecycle` 构造时即置 `kDiscovered`，`Loader::load` 在 `dlopen` 成功后立刻迁到 `kLoaded`，该态只在校验—发布路径内短暂出现 | plugin 层；当前行为可接受 |
+| watchdog 的动作语义 | §7.1 `on_stall: stop\|quarantine` 单一开关 | 实现是两个独立钩子 + 两个阈值（`stall_limit` 触发 stop，`quarantine_after` 触发 quarantine） | 已收敛：§7.1 与 04 §5.1 改为 `stall_limit` + `quarantine_after` 两个键 |

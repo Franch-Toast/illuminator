@@ -24,6 +24,8 @@ jobs:
   release:
     name: build & package
     runs-on: ubuntu-latest
+    # Digest pending: registry-1.docker.io DNS is unavailable in the repair sandbox.
+    # Pin ubuntu:20.04@sha256:<verified manifest digest> when registry access returns.
     container: ubuntu:20.04
     timeout-minutes: 60
     steps:
@@ -54,20 +56,28 @@ jobs:
           restore-keys: |
             bazel-release-${{ runner.os }}-7.6.1-
 
-      - name: Build daemon
+      - name: Build release binaries
         run: |
-          if bazel query //src/cli:illuminator >/dev/null 2>&1; then
-            bazel build //src/cli:illuminator --config=opt --config=ci
-          else
-            echo "::warning:://src/cli:illuminator 尚未实现，跳过二进制打包"
+          set -eu
+          daemon=$(bazel query 'filter("src/cli:illuminator$", //src/...)' --output=label)
+          plugins=$(bazel query 'kind("cc_binary", filter("src/plugins[/:]", //src/...))' --output=label)
+          if [ -z "$daemon" ] || [ -z "$plugins" ]; then
+            echo "::error::缺少 daemon 或插件构建目标：当前阶段不发布 Release"
+            exit 1
           fi
+          bazel build "$daemon" $plugins --config=opt --config=ci
 
-      - name: Build plugins
+      - name: Validate release artifacts
         run: |
-          if bazel query "kind('.*', //src/plugins/...)" >/dev/null 2>&1; then
-            bazel build //src/plugins/... --config=opt --config=ci
-          else
-            echo "::warning::插件目标尚未实现，跳过"
+          set -eu
+          if [ ! -f bazel-bin/src/cli/illuminator ]; then
+            echo "::error::缺少 bazel-bin/src/cli/illuminator：当前阶段不发布 Release"
+            exit 1
+          fi
+          plugins=$(find -L bazel-bin/src/plugins -type f -name '*.so' -print 2>/dev/null) || plugins=""
+          if [ -z "$plugins" ]; then
+            echo "::error::缺少插件 .so：当前阶段不发布 Release"
+            exit 1
           fi
 
       - name: Assemble package
@@ -79,10 +89,8 @@ jobs:
           stage="illuminator-${version}"
           mkdir -p "dist/${stage}/bin" "dist/${stage}/plugins" "dist/${stage}/docs"
 
-          if [ -f bazel-bin/src/cli/illuminator ]; then
-            cp bazel-bin/src/cli/illuminator "dist/${stage}/bin/"
-          fi
-          find bazel-bin/src/plugins -name '*.so' -type f -exec cp {} "dist/${stage}/plugins/" \; 2>/dev/null || true
+          cp bazel-bin/src/cli/illuminator "dist/${stage}/bin/"
+          find -L bazel-bin/src/plugins -name '*.so' -type f -exec cp {} "dist/${stage}/plugins/" \;
           cp illuminator.yaml.example "dist/${stage}/"
           cp -r docs/architecture "dist/${stage}/docs/" 2>/dev/null || true
           cp LICENSE README.md "dist/${stage}/" 2>/dev/null || true

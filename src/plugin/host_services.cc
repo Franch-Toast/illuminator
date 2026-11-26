@@ -11,6 +11,7 @@ HostServices::HostServices(
     : clock_(clock),
       id_(series->id()),
       hooks_(std::move(hooks)),
+      arena_lifetime_(series),
       builder_(pool, std::move(series), std::move(hooks_.batch)) {
     abi_.struct_size = sizeof(abi_);
     abi_.abi_minor = IL_ABI_MINOR;
@@ -27,7 +28,7 @@ HostServices::HostServices(
     };
     data::BatchBuilder::install<get_builder>(abi_);
     abi_.now_ns = [](void* ctx) noexcept { return self(ctx).clock_.NowNs(); };
-    abi_.wakeup = [](void*, void*) noexcept {};
+    abi_.wakeup = [](void* ctx, void* instance) noexcept { self(ctx).wakeup(instance); };
     abi_.cancel_all = [](void* ctx, void* instance) noexcept {
         auto& host = self(ctx);
         if (instance && host.instance_.load() == instance)
@@ -39,6 +40,35 @@ HostServices::HostServices(
         if (instance && host.instance_.load() == instance)
             host.notify(severity, code, message);
     };
+}
+
+void HostServices::wakeup(void* instance) noexcept {
+    const std::lock_guard<std::mutex> lock(wakeup_mutex_);
+    if (!instance || instance_.load() != instance || wakeups_closed_) {
+        ++dropped_wakeups_;
+        return;
+    }
+    try {
+        if (!hooks_.wakeup) {
+            ++dropped_wakeups_;
+            return;
+        }
+        hooks_.wakeup(id_);
+        ++wakeup_requests_;
+    } catch (...) {
+        ++dropped_wakeups_;
+    }
+}
+
+uint64_t HostServices::arenas_in_use() const noexcept {
+    const auto references = arena_lifetime_.use_count();
+    const long owned = series_attached_.load() ? 1 : 0;
+    return references > owned ? static_cast<uint64_t>(references - owned) : 0;
+}
+
+void HostServices::detach_series() noexcept {
+    builder_.detach_series();
+    series_attached_.store(false);
 }
 
 void HostServices::notify(int32_t severity, il_str code,
@@ -73,6 +103,13 @@ void HostServices::suspend() noexcept {
 
 bool HostServices::cancel_all() noexcept {
     const std::lock_guard<std::mutex> lock(cancel_mutex_);
+    {
+        const std::lock_guard<std::mutex> wakeup_lock(wakeup_mutex_);
+        wakeups_closed_ = true;
+    }
+    // Do not hold wakeup_mutex_ while fencing: an already-posted callback may
+    // attempt another wakeup, which must be rejected rather than deadlock.
+
     if (cancelled())
         return true;
     try {

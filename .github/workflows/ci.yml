@@ -20,6 +20,8 @@ jobs:
   build-test:
     name: build & test (gcc)
     runs-on: ubuntu-latest
+    # Digest pending: registry-1.docker.io DNS is unavailable in the repair sandbox.
+    # Pin ubuntu:20.04@sha256:<verified manifest digest> when registry access returns.
     container: ubuntu:20.04
     timeout-minutes: 45
     steps:
@@ -71,6 +73,8 @@ jobs:
   sanitizers:
     name: sanitizers (${{ matrix.sanitizer }})
     runs-on: ubuntu-latest
+    # Digest pending: registry-1.docker.io DNS is unavailable in the repair sandbox.
+    # Pin ubuntu:20.04@sha256:<verified manifest digest> when registry access returns.
     container: ubuntu:20.04
     timeout-minutes: 45
     strategy:
@@ -87,6 +91,20 @@ jobs:
           rm -rf /var/lib/apt/lists/*
 
       - uses: actions/checkout@v4
+
+      - name: Install LLVM 17 (Ubuntu 20.04 LLVM apt repository)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gnupg
+          curl --fail --silent --show-error --location https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/focal/ llvm-toolchain-focal-17 main' \
+            > /etc/apt/sources.list.d/llvm-17.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            clang-17 libclang-rt-17-dev
+          /usr/bin/clang-17 --version
+          rm -rf /var/lib/apt/lists/*
 
       - name: Install bazelisk
         run: |
@@ -107,7 +125,7 @@ jobs:
 
       - name: Test with ${{ matrix.sanitizer }}
         run: |
-          bazel test //src/... --config=${{ matrix.sanitizer }} \
+          bazel test //src/... --config=${{ matrix.sanitizer }} --config=clang \
             --test_output=errors --test_tag_filters=-requires-root
 
   # ---------------------------------------------------------------------------
@@ -116,15 +134,28 @@ jobs:
   lint:
     name: lint & format
     runs-on: ubuntu-latest
-    container: ubuntu:22.04
+    # Digest pending: registry-1.docker.io DNS is unavailable in the repair sandbox.
+    # Pin ubuntu:20.04@sha256:<verified manifest digest> when registry access returns.
+    container: ubuntu:20.04
     timeout-minutes: 30
     steps:
       - name: Install tools
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            ca-certificates curl git clang-format python3
+            ca-certificates curl git gnupg build-essential python3 python3-yaml
+          curl --fail --silent --show-error --location https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/focal/ llvm-toolchain-focal-17 main' \
+            > /etc/apt/sources.list.d/llvm-17.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang-format-17
+          clang-format-17 --version
           rm -rf /var/lib/apt/lists/*
+          curl --fail --silent --show-error --location \
+            --output /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
+          chmod +x /usr/local/bin/bazel
           curl --fail --silent --show-error --location \
             --output /usr/local/bin/buildifier \
             "https://github.com/bazelbuild/buildtools/releases/download/v7.3.1/buildifier-linux-amd64"
@@ -139,8 +170,13 @@ jobs:
             web/BUILD \
             $(find src -name BUILD -o -name '*.bzl' | sort)
 
-      - name: clang-format (C++ 格式)
+      - name: clang-format 17 (C++ 格式)
+        env:
+          CLANG_FORMAT: clang-format-17
         run: scripts/check_format.sh
+
+      - name: Check workflow targets and scripts
+        run: scripts/check_ci_targets.sh
 
   # ---------------------------------------------------------------------------
   # 依赖边界：插件只允许依赖 //src/abi
@@ -148,6 +184,8 @@ jobs:
   deps-policy:
     name: dependency policy
     runs-on: ubuntu-latest
+    # Digest pending: registry-1.docker.io DNS is unavailable in the repair sandbox.
+    # Pin ubuntu:20.04@sha256:<verified manifest digest> when registry access returns.
     container: ubuntu:20.04
     timeout-minutes: 20
     steps:
@@ -191,13 +229,31 @@ jobs:
           cache-dependency-path: web/pnpm-lock.yaml
 
       - name: Install
-        run: pnpm install --frozen-lockfile
+        run: npm_config_registry=https://registry.npmjs.org pnpm install --frozen-lockfile
 
-      - name: Typecheck & build
+      # No lint script is currently defined; tsc is the available static check.
+      - name: Typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Build
         run: pnpm build
 
       - name: Test
         run: pnpm test
+
+      - name: Install bazelisk
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl --fail --silent --show-error --location \
+            --output "$HOME/.local/bin/bazel" \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
+          chmod +x "$HOME/.local/bin/bazel"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # //web:dist currently requires-network: pnpm installs into a temporary tree.
+      - name: Build Bazel frontend archive (requires-network)
+        working-directory: .
+        run: bazel build //web:dist --config=ci
 
       - name: Upload dist
         uses: actions/upload-artifact@v4

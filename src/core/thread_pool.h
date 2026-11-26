@@ -50,6 +50,12 @@ class ThreadPool {
   std::condition_variable ready_;
 };
 
+// Runtime routing uses the ABI capability bit; a blocking task never falls
+// back to compute when the blocking queue is full or stopped.
+PoolKind PoolForCapabilities(uint64_t capabilities) noexcept;
+[[nodiscard]] Status RouteStep(uint64_t capabilities, PoolTask task,
+                                ThreadPool& compute, ThreadPool& blocking) noexcept;
+
 }  // namespace illuminator::core
 
 #endif  // ILLUMINATOR_SRC_CORE_THREAD_POOL_H_

@@ -3,7 +3,8 @@ import { useQuery } from '@tanstack/react-query'
 import type { Instance, PanelSpec, Plugin } from '../api/types'
 import { Button, Card, Status } from '../components/ui/primitives'
 import { instanceStatus, useView, streamId } from '../state/view'
-import { mergePanels, normalizeUiSchema } from '../panels/model'
+import { loadLayout, saveLayout } from '../state/layout'
+import { normalizeUiSchema } from '../panels/model'
 import { resolvePanel } from '../panels/registry'
 import { PanelBoundary } from '../panels/PanelBoundary'
 import { pluginQuery, stream } from './queries'
@@ -50,7 +51,7 @@ function InstanceDashboard({ instance, plugin, removed, openDetails }: {
   const theme = useView((state) => state.theme)
   const raw = query.data?.ui_schema ?? instance.ui_schema
   const schema = useMemo(() => normalizeUiSchema(raw), [raw])
-  const [panels, setPanels] = useState<PanelSpec[]>(schema?.panels ?? [])
+  const [panels, setPanels] = useState<PanelSpec[]>(() => loadLayout(instance.id, schema?.panels ?? []))
   const [gap, setGap] = useState(false)
   const [hasPoints, setHasPoints] = useState(false)
   const [capped, setCapped] = useState(false)
@@ -58,8 +59,21 @@ function InstanceDashboard({ instance, plugin, removed, openDetails }: {
   const frozen = removed || instance.state !== 'running'
   useEffect(() => {
     if (!schema) return
-    setPanels((current) => mergePanels(current, schema.panels))
-  }, [schema])
+    const next = loadLayout(instance.id, schema.panels)
+    setPanels(next)
+    saveLayout(instance.id, next)
+  }, [instance.id, schema])
+  const updateLayout = (next: PanelSpec[]) => {
+    setPanels(next)
+    saveLayout(instance.id, next)
+  }
+  const movePanel = (index: number, offset: number) => {
+    const next = [...panels]
+    const destination = index + offset
+    if (destination < 0 || destination >= next.length) return
+    ;[next[index], next[destination]] = [next[destination], next[index]]
+    updateLayout(next)
+  }
   useEffect(() => {
     if (!schema || streamNumber === undefined) {
       stream.subscribe()
@@ -106,11 +120,19 @@ function InstanceDashboard({ instance, plugin, removed, openDetails }: {
     </Card>}
     {schema && panels.length === 0 && <Card className="empty-page"><p>插件暂无面板</p></Card>}
     {schema && <div className="panels">
-      {panels.map((panel) => {
+      {panels.map((panel, index) => {
         const Panel = resolvePanel(panel.type)
         return <Card key={panel.id} className={`panel panel-${panel.type === 'stat' ? 'stat' : 'regular'}`}
           style={{ '--span': panel.span } as CSSProperties}>
           <div className="panel-head"><h2>{panel.title}</h2>{panel.unit && <span className="panel-unit">{panel.unit === 'percent' ? '%' : panel.unit}</span>}</div>
+          <div className="panel-layout-controls" role="group" aria-label={`${panel.title} 布局`}>
+            <Button variant="outline" disabled={index === 0 || removed} onClick={() => movePanel(index, -1)} aria-label={`${panel.title} 前移`}>前移</Button>
+            <Button variant="outline" disabled={index === panels.length - 1 || removed} onClick={() => movePanel(index, 1)} aria-label={`${panel.title} 后移`}>后移</Button>
+            <label>面板宽度 <select aria-label={`${panel.title} 面板宽度`} value={panel.span} disabled={removed}
+              onChange={(event) => updateLayout(panels.map((item) => item.id === panel.id ? { ...item, span: Number(event.target.value) } : item))}>
+              {Array.from({ length: 12 }, (_, i) => <option key={i + 1} value={i + 1}>{i + 1}/12</option>)}
+            </select></label>
+          </div>
           <PanelBoundary key={panel.type}>
             <Panel {...{ panel, timeRange: range, instanceId: instance.id, points: stream.points, theme, frozen }} />
           </PanelBoundary>

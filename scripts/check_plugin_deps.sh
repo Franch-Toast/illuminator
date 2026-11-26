@@ -3,7 +3,7 @@
 #
 # 依据：docs/architecture/06-engineering.md §2.1
 # 在 CI lint/deps-policy job 中执行；本地也可直接运行。
-set -uo pipefail
+set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
@@ -12,22 +12,20 @@ if ! command -v bazel >/dev/null 2>&1; then
   exit 2
 fi
 
-# 收集插件目录下的所有可编译目标
-mapfile -t targets < <(
-  bazel query 'kind("cc_.*", //src/plugins/...)' --output=label 2>/dev/null | sort
-)
-
-if [ "${#targets[@]}" -eq 0 ]; then
+# 从现有源目标中发现可选插件；查询错误必须失败，不能与尚无插件混淆。
+target_labels=$(bazel query 'kind("cc_.*", filter("^//src/plugins[/:]", //src/...))' --output=label)
+if [ -z "$target_labels" ]; then
   echo "check_plugin_deps: 未发现 //src/plugins/... 目标，跳过（一期尚未落地插件）"
   exit 0
 fi
+mapfile -t targets < <(sort <<<"$target_labels")
 
 failed=0
 for target in "${targets[@]}"; do
   # deps() 会包含外部仓库与工具链；只关心项目内部目标
   violations=$(
     bazel query "deps(${target}) intersect //src/... except //src/abi/... except //src/plugins/..." \
-      --output=label 2>/dev/null | sort
+      --output=label | sort
   )
   if [ -n "${violations}" ]; then
     echo "DEP VIOLATION: ${target} 依赖了禁用的项目内目标："

@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# C++ 与前端源码格式检查（只检查，不修改）。
-# 找不到 clang-format 时给出告警并以 0 退出，避免本地环境缺失阻断 CI 的其他 job。
-set -uo pipefail
+# C++ 源码格式检查（只检查，不修改）；本地可显式允许缺少工具。
+set -euo pipefail
+
+allow_missing=0
+case "${1:-}" in
+  --allow-missing-tool) allow_missing=1; shift ;;
+esac
+if [ "$#" -ne 0 ]; then
+  echo "usage: $0 [--allow-missing-tool]" >&2
+  exit 2
+fi
 
 cd "$(dirname "$0")/.."
 
-if ! command -v clang-format >/dev/null 2>&1; then
-  echo "check_format: 未安装 clang-format，跳过 C++ 格式检查" >&2
-  exit 0
+formatter=${CLANG_FORMAT:-clang-format}
+if ! command -v "$formatter" >/dev/null 2>&1; then
+  if [ "$allow_missing" -eq 1 ]; then
+    echo "check_format: 未安装 $formatter，按 --allow-missing-tool 跳过" >&2
+    exit 0
+  fi
+  echo "check_format: 未安装 $formatter；请安装工具，本地可显式使用 --allow-missing-tool" >&2
+  exit 1
 fi
 
 mapfile -t files < <(
@@ -19,12 +32,12 @@ if [ "${#files[@]}" -eq 0 ]; then
   exit 0
 fi
 
-if ! clang-format --dry-run --Werror "${files[@]}" 2>/tmp/clang-format.$$.log; then
+format_log=$(mktemp)
+trap 'rm -f "$format_log"' EXIT
+if ! "$formatter" --dry-run --Werror "${files[@]}" 2>"$format_log"; then
   echo "check_format: 以下文件不符合 .clang-format："
-  sed -n 's/^\(.*\):[0-9]*:[0-9]*: error:.*/\1/p' "/tmp/clang-format.$$.log" | sort -u
-  rm -f "/tmp/clang-format.$$.log"
+  cat "$format_log" >&2
   exit 1
 fi
-rm -f "/tmp/clang-format.$$.log"
 
 echo "check_format: ${#files[@]} 个源文件格式检查通过"

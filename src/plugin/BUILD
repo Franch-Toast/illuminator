@@ -60,3 +60,13 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "host_services_test",
+    srcs = ["host_services_test.cc"],
+    deps = [
+        ":plugin",
+        "//src/testkit",
+        "@googletest//:gtest_main",
+    ],
+)

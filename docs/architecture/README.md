@@ -2,7 +2,7 @@
 
 > 读者：实现 illuminator 的 C++ / 前端工程师、架构评审者、后续维护者。
 > 前置：熟悉 Linux 系统编程（epoll/timerfd/dlopen）、C ABI、Bazel bzlmod、React。
-> 状态：设计已定稿，代码尚未开始编写。文中标「待验证」的条目需在 M0 阶段用 spike 或读源码确认。
+> 状态：设计已定稿；`src/{abi,core,data,plugin,testkit}` 与 `web/` 已有实现，`src/{server,cli,plugins}`、`build/` 尚未实现——每篇文档末尾的「实现状态（2026-11-26）」小节是当前唯一准确的口径。文中标「待验证」的条目仍需 spike 或实测确认。
 
 ## 1. 问题陈述
 
@@ -26,7 +26,7 @@
 3. **热插拔**：实例级装载/卸载/重配在运行中完成；库级卸载按 `unload_policy` 决定是否真正 `dlclose`。
 4. **调度内核可控**：固定线程数、与插件数量解耦；每实例单在途、轮转公平、协作式预算、错过 tick 合并；慢插件不形成无界积压。
 5. **自带前后端**：REST 控制面 + WebSocket 二进制数据面；React 前端按插件声明的 `ui_schema` 动态渲染面板，布局支持插件持续新增。
-6. **现代工程标准**：Bazel 7.6.1 + bzlmod、C++17、四层测试、CI 四类 job、clang-format/clang-tidy、ASAN/TSAN 回归。
+6. **现代工程标准**：Bazel 7.6.1 + bzlmod、C++17、四层测试、CI 五个 job（`build-test`/`sanitizers`/`lint`/`deps-policy`/`frontend`，eBPF 与发布为独立工作流）、clang-format/clang-tidy、ASAN/TSAN 回归。
 
 ### 2.2 非目标（一期明确不做）
 
@@ -140,7 +140,7 @@ management    ──▶ create/configure/start/stop/destroy、operation 推进
 ├── MODULE.bazel              # bzlmod：boost.beast/asio、nlohmann_json、yaml-cpp、spdlog
 ├── .bazelrc                  # 已有 asan/tsan/ebpf config，本期扩展
 ├── src/
-│   ├── abi/                  # 纯 C99：il_plugin.h、error.h；零依赖，public
+│   ├── abi/                  # 纯 C99：il_plugin.h（错误码 il_plugin.h:21-33 内联）；零依赖，public
 │   ├── core/                 # reactor、timer、scheduler、pools、budget、backpressure、watchdog
 │   │   ├── platform/posix/   # epoll/timerfd/eventfd、/proc 访问、dlopen 封装
 │   │   └── platform/null/    # 非 Linux 桩：返回 kUnimplemented
@@ -152,7 +152,7 @@ management    ──▶ create/configure/start/stop/destroy、operation 推进
 │   │   └── cpu_ebpf/         # eBPF ring 采样插件 → cpu_ebpf.so（条件构建）
 │   ├── cli/                  # illuminator 可执行文件（serve/ctl 子命令）
 │   └── testkit/              # FakeHost、ManualClock、ScriptedReactor、conformance 套件
-├── web/                      # React + Vite + Tailwind + shadcn/ui（pnpm 独立构建）
+├── web/                      # React + Vite + Tailwind v4 + 手写 UI 基元（pnpm 独立构建）
 │   ├── src/
 │   ├── package.json
 │   ├── pnpm-lock.yaml

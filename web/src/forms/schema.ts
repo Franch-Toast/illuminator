@@ -17,6 +17,8 @@ export interface Field {
 
 export function readConfigSchema(raw: unknown): ConfigSchema | undefined {
   try {
+    const json = typeof raw === 'string' ? raw : JSON.stringify(raw)
+    if (!json || new TextEncoder().encode(json).byteLength > 64 * 1024) return
     const schema = (typeof raw === 'string' ? JSON.parse(raw) : raw) as ConfigSchema | undefined
     if (schema?.type !== 'object' || (schema.properties !== undefined &&
       (!schema.properties || Array.isArray(schema.properties) || typeof schema.properties !== 'object'))) return

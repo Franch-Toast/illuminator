@@ -1,5 +1,6 @@
 #include "src/plugin/loader.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -280,6 +281,9 @@ Status Loader::load(std::string path, InstanceOptions options,
     auto pending = std::shared_ptr<Lifecycle>(
         new Lifecycle(options.id, library->entry, library->descriptor, clock_,
                       pool_, std::move(series), std::move(options.hooks)));
+    library->arenas.erase(std::remove_if(library->arenas.begin(), library->arenas.end(),
+        [](const auto& arena) { return arena.expired(); }), library->arenas.end());
+    library->arenas.push_back(pending->host_.arena_lifetime());
     instances_.emplace(options.id, Active{pending, library});
     ++library->facts.references;
     pending->transition(InstanceState::kLoaded);
@@ -321,6 +325,7 @@ void Loader::unref(Library& library, const Lifecycle& instance) {
     facts.callbacks_cancelled =
         facts.callbacks_cancelled && instance.host_.cancelled();
     facts.stopped_cleanly = facts.stopped_cleanly && instance.stopped_cleanly_;
+    facts.arenas_released = facts.arenas_released && instance.host_.arenas_in_use() == 0;
     if (--facts.references == 0)
         library.last_unref_ns = clock_.NowNs();
     library.entry.references = facts.references;
@@ -341,7 +346,7 @@ Status Loader::remove(uint32_t id, std::chrono::milliseconds timeout) {
         return status;
     }
     unref(*library, *instance);
-    instance->host_.builder().detach_series();
+    instance->host_.detach_series();
     if (instance->published_ && library->entry.state == CatalogState::kLoaded) {
         catalog_.publish(library->entry);
     }
@@ -354,6 +359,12 @@ UnloadDecision Loader::unload(Library& library, uint64_t now, bool shutdown) {
     facts.grace_elapsed = shutdown || (now >= library.last_unref_ns &&
                                        now - library.last_unref_ns >=
                                            options_.unload_grace_ms * kNsPerMs);
+    // Re-evaluate at the grace deadline: consumers may have released batches
+    // since unref. No instance can create new batches after references reaches 0.
+    if (facts.references == 0) {
+        facts.arenas_released = std::all_of(library.arenas.begin(), library.arenas.end(),
+                                          [](const auto& arena) { return arena.expired(); });
+    }
     facts.quarantine_full =
         quarantined_ && quarantined_ >= options_.max_quarantined;
     auto decision = policy_.decide(facts);
@@ -375,9 +386,22 @@ Status Loader::collect(bool shutdown) {
     bool failed = false;
     for (auto it = libraries_.begin(); it != libraries_.end();) {
         auto& library = it->second;
-        if (library.quarantined || library.unload_failed) {
+        if (library.unload_failed) {
             ++it;
             continue;
+        }
+        if (library.quarantined) {
+            // A management collect may retry an arena-only quarantine after
+            // all consumers release their references. Unsafe callbacks/threads,
+            // explicit quarantine and mixed failure reasons remain resident.
+            if (library.entry.quarantine_reason != kArena ||
+                !std::all_of(library.arenas.begin(), library.arenas.end(),
+                             [](const auto& arena) { return arena.expired(); })) {
+                ++it;
+                continue;
+            }
+            library.quarantined = false;
+            --quarantined_;
         }
         const auto decision = unload(library, now, shutdown);
         auto entry = library.entry;
@@ -387,6 +411,8 @@ Status Loader::collect(bool shutdown) {
             case UnloadAction::kClose:
                 if (entry.state == CatalogState::kLoaded) {
                     entry.state = CatalogState::kAvailable;
+                    entry.quarantine_reason = 0;
+                    entry.reason.clear();
                     catalog_.publish(entry);
                 }
                 it = libraries_.erase(it);
@@ -396,6 +422,11 @@ Status Loader::collect(bool shutdown) {
                 ++quarantined_;
                 entry.quarantine_reason = decision.reason;
                 entry.reason = "quarantined";
+                if (decision.reason & kArena) {
+                    ++arena_leak_unloads_;
+                    entry.reason = "quarantined: arena_leak";
+                }
+                library.entry = entry;
                 catalog_.publish(entry);
                 break;
             case UnloadAction::kFail:

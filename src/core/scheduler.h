@@ -2,6 +2,8 @@
 #define ILLUMINATOR_SRC_CORE_SCHEDULER_H_
 
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -32,13 +34,20 @@ struct ScheduledWork {
   Budget budget;
 };
 
+struct ScheduledRequest {
+  InstanceHandle instance;
+  ScheduledTask task;
+  uint64_t deadline_ns = 0;
+};
+
 class Scheduler {
  public:
-  // All methods are serialized by the reactor lane. Workers report completion through Post.
+  // Public operations are thread safe. The mutex protects queues and slot lifetime;
+  // the atomic in-flight gate enforces one worker per instance.
   static constexpr size_t kMaxInstances = 256;
   static constexpr size_t kTasksPerInstance = 64;
 
-  explicit Scheduler(size_t max_instances = kMaxInstances);
+  explicit Scheduler(size_t max_instances = kMaxInstances, size_t band_reserve = 1);
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
 
@@ -46,6 +55,13 @@ class Scheduler {
                                 InstanceHandle* out_handle) noexcept;
   [[nodiscard]] Status Unregister(InstanceHandle handle) noexcept;
   [[nodiscard]] Status Enqueue(InstanceHandle handle, ScheduledTask task) noexcept;
+  // One timer tick per instance; tick is a monotonically increasing Reactor epoch.
+  // Repeated or stale epochs coalesce, even after completion.
+  // Ordinary Enqueue calls retain their FIFO semantics. Admission is per instance;
+  // a failing batch can still admit other instances, and counts rejected tasks.
+  [[nodiscard]] Status EnqueueBatch(const ScheduledRequest* requests, size_t count,
+                                    uint64_t tick) noexcept;
+  uint64_t dropped_tasks() const noexcept;
   [[nodiscard]] bool TryTake(ScheduledWork* out_work) noexcept;
   [[nodiscard]] Status Complete(InstanceHandle handle, uint32_t elapsed_us,
                                 uint32_t bytes_written) noexcept;
@@ -64,7 +80,11 @@ class Scheduler {
     size_t task_count = 0;
     bool occupied = false;
     bool queued = false;
-    bool in_flight = false;
+    std::atomic<bool> in_flight{false};
+    std::array<bool, kTasksPerInstance> timer_tasks{};
+    bool pending_tick = false;
+    bool has_tick = false;
+    uint64_t last_tick = 0;
     uint64_t over_budget_steps = 0;
     uint64_t budget_exhausted_steps = 0;
   };
@@ -75,6 +95,7 @@ class Scheduler {
     size_t count = 0;
   };
 
+  Status EnqueueLocked(InstanceHandle handle, ScheduledTask task, bool timer) noexcept;
   bool Resolve(InstanceHandle handle, Slot** out_slot) noexcept;
   bool Resolve(InstanceHandle handle, const Slot** out_slot) const noexcept;
   void QueueSlot(size_t slot_index, Slot& slot) noexcept;
@@ -83,7 +104,11 @@ class Scheduler {
   size_t max_instances_;
   std::unique_ptr<Slot[]> slots_;
   std::array<BandQueue, 4> bands_{};
-  uint8_t next_band_ = 3;
+  uint8_t next_band_ = 0;
+  const size_t band_reserve_;
+  size_t band_used_ = 0;
+  uint64_t dropped_tasks_ = 0;
+  mutable std::mutex mutex_;
 };
 
 }  // namespace illuminator::core

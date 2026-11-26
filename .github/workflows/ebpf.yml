@@ -7,14 +7,14 @@ on:
   push:
     branches: [main, architecture_optimize]
     paths:
-      - "src/plugins/cpu_ebpf/**"
-      - "src/ebpf/**"
+      - "src/**/BUILD"
+      - ".bazelrc"
       - "MODULE.bazel"
       - ".github/workflows/ebpf.yml"
   pull_request:
     paths:
-      - "src/plugins/cpu_ebpf/**"
-      - "src/ebpf/**"
+      - "src/**/BUILD"
+      - ".bazelrc"
       - "MODULE.bazel"
       - ".github/workflows/ebpf.yml"
   workflow_dispatch:
@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     # 条件构建失败不阻塞主 CI：eBPF 是可选能力，默认构建始终可用
     continue-on-error: true
+    # Digest pending: registry-1.docker.io DNS is unavailable in the repair sandbox.
+    # Pin ubuntu:20.04@sha256:<verified manifest digest> when registry access returns.
     container: ubuntu:20.04
     timeout-minutes: 30
     steps:
@@ -57,16 +59,20 @@ jobs:
           restore-keys: |
             bazel-ebpf-${{ runner.os }}-7.6.1-
 
-      - name: Build eBPF plugin
-        run: bazel build //src/plugins/cpu_ebpf/... --config=ebpf --config=ci
-
-      - name: Verify skeleton artifacts
+      - name: Build and test available eBPF targets
         run: |
-          bazel build //src/plugins/cpu_ebpf/... --config=ebpf --config=ci \
-            --output_groups=+_validation 2>/dev/null || true
-          echo "note: 无 root 环境不执行真实 attach，加载路径由 fake backend 契约测试覆盖"
-
-      - name: Run non-privileged eBPF tests
-        run: |
-          bazel test //src/plugins/cpu_ebpf/... --config=ebpf --config=ci \
+          set -eu
+          targets=$(bazel query 'filter("src/plugins/cpu_ebpf/|src/plugins/cpu_ebpf:", //src/...)' --output=label)
+          if [ -z "$targets" ]; then
+            echo "::notice::cpu_ebpf 构建目标尚未实现，跳过 eBPF 编译与测试"
+            exit 0
+          fi
+          bazel build $targets --config=ebpf --config=ci
+          # No root attach on hosted runners; run only actual non-privileged tests.
+          tests=$(bazel query 'kind(".*_test", filter("src/plugins/cpu_ebpf/|src/plugins/cpu_ebpf:", //src/...))' --output=label)
+          if [ -z "$tests" ]; then
+            echo "::notice::没有可运行的 eBPF 单测，已完成实际目标编译"
+            exit 0
+          fi
+          bazel test $tests --config=ebpf --config=ci \
             --test_tag_filters=-requires-root --test_output=errors

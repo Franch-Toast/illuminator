@@ -43,12 +43,15 @@ class Loader {
                                     std::shared_ptr<Lifecycle>* instance);
     [[nodiscard]] core::Status remove(uint32_t instance,
                                       std::chrono::milliseconds timeout);
+    // Also retries a quarantine caused solely by arenas once all references
+    // have been released. Other quarantine reasons are permanent.
     [[nodiscard]] core::Status collect();
 
     // Arm a management-lane collect at this steady-clock deadline.
     std::optional<uint64_t> next_deadline_ns() const;
     size_t handle_count() const noexcept { return libraries_.size(); }
     size_t quarantined() const noexcept { return quarantined_; }
+    uint64_t arena_leak_unloads() const noexcept { return arena_leak_unloads_; }
 
     // Does not read any function field unless struct_size covers the v1.0 tail.
     static CatalogEntry validate(const il_plugin_v1* descriptor,
@@ -62,6 +65,9 @@ class Loader {
         void* handle = nullptr;
         uint64_t last_unref_ns = 0;
         UnloadFacts facts;
+        // Weak refs keep no arena alive. Once builders detach, their use_count
+        // is the exact number of unconsumed batches belonging to this library.
+        std::vector<std::weak_ptr<data::SeriesRegistry::Instance>> arenas;
         bool quarantined = false;
         bool accepting_instances = true;
         bool unload_failed = false;
@@ -89,6 +95,7 @@ class Loader {
     std::map<PluginKey, Library> libraries_;
     std::map<uint32_t, Active> instances_;
     size_t quarantined_ = 0;
+    uint64_t arena_leak_unloads_ = 0;
 };
 
 }  // namespace illuminator::plugin

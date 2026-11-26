@@ -60,6 +60,7 @@ cc_test(
     srcs = ["watchdog_test.cc"],
     deps = [
         ":core",
+        "//src/testkit",
         "@googletest//:gtest_main",
     ],
 )

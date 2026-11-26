@@ -1,6 +1,9 @@
 #include "src/core/scheduler.h"
 
 #include <array>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -52,6 +55,102 @@ TEST(SchedulerTest, QueuedWorkForRunningInstanceWaitsForCompletion) {
   ASSERT_TRUE(scheduler.TryTake(&second));
   EXPECT_EQ(second.instance_id, 10u);
   EXPECT_TRUE(scheduler.Complete(instance, 100, 10).ok());
+}
+
+TEST(SchedulerTest, ConcurrentProducersAndWorkersPreserveEveryTaskAndSingleInflight) {
+  constexpr size_t instances = 8, per_instance = 500;
+  Scheduler scheduler(instances);
+  std::array<InstanceHandle, instances> handles{};
+  std::array<std::atomic<int>, instances> active{};
+  std::array<size_t, instances> completions{};  // Deliberately non-atomic: TSan checks serialization.
+  std::atomic<size_t> completed{0};
+  for (size_t i = 0; i < instances; ++i) {
+    active[i].store(0);
+    ASSERT_TRUE(scheduler.Register(i + 1, static_cast<Band>(i % 4), {}, &handles[i]).ok());
+  }
+  std::vector<std::thread> workers;
+  for (size_t i = 0; i < 8; ++i) workers.emplace_back([&] {
+    while (completed.load() < instances * per_instance) {
+      ScheduledWork work;
+      if (!scheduler.TryTake(&work)) { std::this_thread::yield(); continue; }
+      const size_t id = work.instance_id - 1;
+      EXPECT_EQ(active[id].fetch_add(1), 0);
+      std::this_thread::yield();
+      ++completions[id];
+      EXPECT_EQ(active[id].fetch_sub(1), 1);
+      EXPECT_TRUE(scheduler.Complete(work.instance, 1, 1).ok());
+      ++completed;
+    }
+  });
+  std::vector<std::thread> producers;
+  for (size_t id = 0; id < instances; ++id) producers.emplace_back([&, id] {
+    for (size_t i = 0; i < per_instance; ++i) {
+      while (!scheduler.Enqueue(handles[id], {&Noop, nullptr}).ok()) std::this_thread::yield();
+    }
+  });
+  for (auto& producer : producers) producer.join();
+  for (auto& worker : workers) worker.join();
+  for (size_t id = 0; id < instances; ++id) {
+    EXPECT_EQ(completions[id], per_instance);
+    EXPECT_TRUE(scheduler.Unregister(handles[id]).ok());
+  }
+}
+
+TEST(SchedulerTest, TimerTickCoalescesEvenAfterCompletionAndWhilePending) {
+  Scheduler scheduler(1);
+  InstanceHandle instance;
+  ASSERT_TRUE(scheduler.Register(1, Band::kNormal, {}, &instance).ok());
+  const ScheduledRequest request{instance, {&Noop, nullptr}, 10};
+  ASSERT_TRUE(scheduler.EnqueueBatch(&request, 1, 1).ok());
+  ASSERT_TRUE(scheduler.EnqueueBatch(&request, 1, 2).ok());
+  ScheduledWork work;
+  ASSERT_TRUE(scheduler.TryTake(&work));
+  ASSERT_TRUE(scheduler.Complete(instance, 1, 1).ok());
+  ASSERT_TRUE(scheduler.EnqueueBatch(&request, 1, 1).ok());
+  EXPECT_FALSE(scheduler.TryTake(&work));
+  ASSERT_TRUE(scheduler.EnqueueBatch(&request, 1, 3).ok());
+  ASSERT_TRUE(scheduler.TryTake(&work));
+  EXPECT_TRUE(scheduler.Complete(instance, 1, 1).ok());
+}
+
+TEST(SchedulerTest, BandReserveBoundsBackgroundWaitUnderControlFlood) {
+  for (size_t reserve : {1u, 3u}) {
+    Scheduler scheduler(4, reserve);
+    std::array<InstanceHandle, 4> instances{};
+    for (size_t i = 0; i < instances.size(); ++i) {
+      ASSERT_TRUE(scheduler.Register(i + 1, static_cast<Band>(i), {}, &instances[i]).ok());
+      ASSERT_TRUE(scheduler.Enqueue(instances[i], {&Noop, nullptr}).ok());
+    }
+    size_t background = 0, wait = 0;
+    for (size_t i = 0; i < 240; ++i) {
+      ScheduledWork work;
+      ASSERT_TRUE(scheduler.TryTake(&work));
+      ++wait;
+      if (work.instance_id == 4) { EXPECT_LE(wait, 3 * reserve + 1); wait = 0; ++background; }
+      ASSERT_TRUE(scheduler.Complete(work.instance, 1, 1).ok());
+      ASSERT_TRUE(scheduler.Enqueue(work.instance, {&Noop, nullptr}).ok());
+    }
+    EXPECT_EQ(background, 60u);
+  }
+}
+
+TEST(SchedulerTest, BatchOrdersDeadlinesAndCountsRejectedAdmission) {
+  Scheduler scheduler(2);
+  InstanceHandle a, b;
+  ASSERT_TRUE(scheduler.Register(1, Band::kNormal, {}, &a).ok());
+  ASSERT_TRUE(scheduler.Register(2, Band::kNormal, {}, &b).ok());
+  const ScheduledRequest requests[] = {{a, {&Noop, nullptr}, 20}, {b, {&Noop, nullptr}, 10}};
+  ASSERT_TRUE(scheduler.EnqueueBatch(requests, 2, 1).ok());
+  ScheduledWork work;
+  ASSERT_TRUE(scheduler.TryTake(&work));
+  EXPECT_EQ(work.instance_id, 2u);
+  ASSERT_TRUE(scheduler.Complete(work.instance, 1, 1).ok());
+  ASSERT_TRUE(scheduler.TryTake(&work));
+  ASSERT_TRUE(scheduler.Complete(work.instance, 1, 1).ok());
+  for (size_t i = 0; i < Scheduler::kTasksPerInstance; ++i)
+    ASSERT_TRUE(scheduler.Enqueue(a, {&Noop, nullptr}).ok());
+  EXPECT_EQ(scheduler.EnqueueBatch(requests, 2, 2).code(), StatusCode::kBackpressure);
+  EXPECT_EQ(scheduler.dropped_tasks(), 1u);
 }
 
 }  // namespace illuminator::core

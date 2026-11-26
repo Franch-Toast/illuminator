@@ -110,6 +110,8 @@ else:
 | 24 | `u32` | `flags` | bit0 = 本批含丢弃样本；bit1 = 本批为最终批（实例停止） |
 | 28 | `u32` | `reserved` | 0 |
 
+**两处 `flags` 的关系**：`BatchHeader.flags`（偏移 24）属于**批次语义**，由数据面在 `batch_commit` 时置位；WS `FrameHeader.flags`（§6.1，偏移 12）属于**WS 传输层**（丢弃、最终批、降采样等帧级标记）。二者独立定义、同一帧内可以不同值：服务端把批次置位**映射**到帧置位后下发，接收方只按帧头 flags 决策，不回头解析 `BatchHeader.flags` 做控制；反之修改帧置位不改变批内容。前端实现按此约定只读帧头 `flags`（`web/src/ws/protocol.ts:104`）。
+
 ### 4.2 ChunkHeader（16 B）+ 负载
 
 | 偏移 | 类型 | 字段 | 说明 |
@@ -133,7 +135,7 @@ padding：chunk 末尾补 0 到 8 字节边界；chunk_bytes 含 padding
 
 - 定周期 counter 的典型开销：`16 B` 头摊薄到 N 点 + `4 B` delta + `8 B` value ≈ **12 B/点**（N ≥ 8 时）。对比旧 `DataBatch` 每点一个哈希节点 + `variant`，降低一个数量级。
 - 同一 chunk 内时间必须非递减；跨 chunk 允许交错（不同 series 的采样时刻不同）。
-- `delta_u32_us` 溢出上限 ≈ 4294 s，批次跨度不可能达到，因此不需要回退到绝对编码；若插件写入的 `ts_ns` 早于 `base_ts_ns`，`batch_commit` 返回 `IL_ERR_INVALID_ARG`。
+- `delta_u32_us` 的表示上限约 4294 s（`2^32 µs`），该上限只在**单批跨度**内比较，与批的总字节数无关：一期 `batch_begin` 的 `max_bytes` 受 `scheduler.step_budget_bytes`（默认 64 KiB）约束，一批只承载单个 `step()` 的采样，跨度是采样周期量级，达不到 4294 s。若二期允许跨 step 合并批次或把 `max_bytes` 放大到 `backpressure.max_bytes`（4 MiB），必须先复核「单批时间跨度 ≤ 4294 s」这条前提，否则要回退到 `abs_u64_ns` 编码。若插件写入的 `ts_ns` 早于 `base_ts_ns`，`batch_commit` 返回 `IL_ERR_INVALID_ARG`。
 
 ### 4.3 容量与预算换算
 
@@ -304,3 +306,48 @@ server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  �
 - 未覆盖：L2 的时序对齐策略（不同实例采样相位不同）——一期按各自时间戳返回，不做重采样。
 - 未覆盖：event 的 interned 字符串表（一期事件量极低，直接传 UTF-8）。
 - profile 的符号化链路完全未设计（一期不做）。
+
+## 实现状态（2026-11-26）
+
+> 口径：`//src/data` 已实现并有单测（`//src/data:data_test`，8 个用例）；WS 服务端与查询接口属 `src/server`，不存在，因此本文第 6–8 章只有协议定义与前端解析侧实现。
+
+### 已实现
+
+| 文档章节 | 实现 | 位置 / 目标 |
+|----------|------|-------------|
+| §2.1 Series 字典 | `SeriesRegistry` + per-instance `Instance`；`(metric, sorted(labels))` 唯一化、`snapshot()` 不可变字典快照 | `src/data/series_registry.h:35-70` |
+| §2.2 基数保护 | `Limits{max_series_per_instance=20000, max_series_total=200000}`；超限返回 `IL_ERR_QUOTA` 并计 `series_overflow` | `src/data/series_registry.h:39-41`、`:63`；`src/data/batch_builder.cc`（`series()` 内计数） |
+| §3 counter | 差分 + 回退即重置（`CounterRate{rate, reset}`） | `src/data/aggregator.h:12-15`、`:77` |
+| §3 gauge | L1 保留 last + 窗口 `min/max/avg/sum/last` | `src/data/aggregator.h:17-32` |
+| §3 histogram | 桶计数合并（累计桶） | `src/data/aggregator.h:43`、`codec.cc` 的 `valid_value` |
+| §4 Batch 布局 | 32 B `BatchHeader` + 16 B `ChunkHeader`，小端、8 字节对齐、`delta_u32_us` / `abs_u64_ns` 两种时间编码，`encode`/`decode` 双向 | `src/data/codec.h:12-24`、`src/data/codec.cc` |
+| §4.3 容量换算 | 单步预算 64 KiB、实例未消费批次上限 4 MiB、retention 600 点、rollup 窗口 `[1, 10, 60]` | `src/core/budget.h:11-14`、`src/core/backpressure.h:15`、`src/data/retention.h:16`、`src/data/aggregator.h:51` |
+| §5 L1 环形缓冲 | `Retention<Point>` 单写者环形缓冲，按 `ts` 区间读 | `src/data/retention.h:12-40` |
+| §5 L1 聚合入口 | `Aggregator::consume(batch)` / `advance(now)` / `rollups(...)` | `src/data/aggregator.h:61-73` |
+| §5 L2 降采样 | `Downsampler::sample(points, from, to, step_ns, max_points=2000)` 按桶输出 | `src/data/downsampler.h:9-15` |
+| §6 WS 帧协议 | 16 B 帧头 + 8 种帧类型的**解析与编码**（前端侧） | `web/src/ws/protocol.ts`、`web/src/ws/sequence.ts` |
+| §7.3 缺口检测 | 前端 `Sequence` 类：期望 seq、gap 判定、RESYNC 后重设基线 | `web/src/ws/sequence.ts:1-24` |
+
+### 未实现
+
+| 条目 | 归属 | 阻塞原因 |
+|------|------|----------|
+| §3.4 event 的 chunk 编码 | 待 M5 / 一期非目标 | Codec 只编码 `kind=1`（metrics）；诊断事件目前走 `notify()` → `HostServices::notify` → 宿主 Hook，不进数据面（`src/plugin/host_services.cc:74-90`） |
+| §3.5 profile 编码 | 一期非目标 | 无 `batch_append_profile`，`IL_CAP_PROFILE` 置位只告警（`src/plugin/loader.cc` 内 `IL_LOG_WARN`） |
+| §5 L3 持久化 | 一期非目标 | 无 sink 实现 |
+| §5.1 窗口对齐与 retention 写入路径 | 待 M4 | `Aggregator` 具备 `consume`/`advance`/`rollups`，但没有生产调用方把 `batch_commit` 接到它（无 server/cli 接线） |
+| §5.1 断线 `since_ns` 回补 | 待 M5 | 依赖 WS 服务端 |
+| §6 WS 服务端封帧（DICT/DATA/EVENT/RESYNC 发送） | 待 M5 | `src/server` 不存在 |
+| §7.1–7.2 订阅、发送队列、慢订阅者淘汰 | 待 M5 | 同上 |
+| §8 `GET /metrics` 与多实例合并 | 待 M5 | `src/server` 不存在；分桶能力由 `Downsampler` 提供 |
+| **V7（峰值内存）** | 未实测 | 需在 `batch_begin` + `batch_series` + 事件混写场景下测量 |
+| **V8（交接成本）** | 未实测 | 需 100 实例 × 1 Hz 实测 |
+
+### 与文档不一致的实现选择
+
+| 项 | 文档 | 实现 | 收口方 |
+|----|------|------|--------|
+| 提交路径的复制 | §1「零拷贝：数据写在宿主预分配 arena，提交时只转移指针」 | slab 内先有**暂存列**（`timestamps`/`values`/`chunks`），`commit` 时由 `Codec::encode` 编码进 slab 的 `wire` 区——写入期存在一次「暂存列 → wire 区」的复制，零拷贝只在提交后成立 | data 层；若后续要消除复制，需要改成边写边编码 |
+| BatchHeader `kind` | §4.1 定义 `1=metrics 2=events 3=profiles` | 编码固定写 `kMetrics=1`，解码也要求等于 1，其他值被拒 | 与上一条同因；event 走 notify 路径后暂不需要 |
+| 五种值类型的编码覆盖 | §3 表列出 counter/gauge/histogram/event/profile 五种编码 | `Codec` 只支持 counter/gauge/histogram 三类 chunk（`valid_value`）；event 与 profile 无 chunk 编码 | 同上 |
+| 背压限额唯一来源 | §4.3 用 `backpressure.max_bytes` | `BackpressureLimits::max_bytes` 默认 4 MiB，与文档一致；但全局键名为 `max_global_bytes`（文档 §6 章在 01 中叫 `max_in_flight_bytes`） | 配置 schema 以 04 §5.1 为准 |
