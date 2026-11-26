@@ -2,343 +2,206 @@ name: CI
 
 on:
   push:
-    branches: [main, master, infra_optimize, architecture_optimize]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
+    branches: [main, architecture_optimize]
   pull_request:
-    branches: [main, master]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
   workflow_dispatch:
-    inputs:
-      docker_tag:
-        description: 'Docker image tag (留空则使用 git SHA short)'
-        required: false
-        type: string
-        default: ''
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  BAZEL_CACHE_DIR: ~/.cache/bazel
+  BAZEL_VERSION: "7.6.1"
 
 jobs:
-  # ===========================================================
-  # Layer 1 — Fast Gate (every push, < 5 min)
-  # ===========================================================
-
-  backend-build:
-    name: "C++ Core Build"
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
+  # ---------------------------------------------------------------------------
+  # 构建 + 单元测试（容器固定为 ubuntu:20.04，与设计文档工具链基线一致）
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: build & test (gcc)
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}
-          repository-cache: true
-
       - name: Install system dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential gcc g++ python3 \
+            zlib1g-dev libelf-dev
+          rm -rf /var/lib/apt/lists/*
 
-      - name: Build all targets
-        run: bazel build //src/...
-
-  backend-test:
-    name: "C++ Unit Tests"
-    needs: backend-build
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}
-          repository-cache: true
-
-      - name: Install system dependencies
+      - name: Install bazelisk
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
+          curl --fail --silent --show-error --location \
+            --output /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
+          chmod +x /usr/local/bin/bazel
+          bazel version
 
-      - name: Run all tests
-        run: bazel test //src/... --test_output=errors --test_summary=detailed
+      - name: Cache bazel repository & action cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel
+            ~/.cache/bazelisk
+          key: bazel-${{ runner.os }}-${{ env.BAZEL_VERSION }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc') }}
+          restore-keys: |
+            bazel-${{ runner.os }}-${{ env.BAZEL_VERSION }}-
+
+      - name: Build
+        run: bazel build //src/... --config=ci
+
+      - name: Test
+        run: bazel test //src/... --config=ci --test_output=errors
 
       - name: Upload test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: bazel-test-logs
+          name: bazel-testlogs
+          path: bazel-testlogs/
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Sanitizer：ASan 覆盖内存/卸载回归，TSan 覆盖并发
+  # ---------------------------------------------------------------------------
+  sanitizers:
+    name: sanitizers (${{ matrix.sanitizer }})
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan]
+    steps:
+      - name: Install system dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential gcc g++ python3 \
+            zlib1g-dev libelf-dev
+          rm -rf /var/lib/apt/lists/*
+
+      - uses: actions/checkout@v4
+
+      - name: Install bazelisk
+        run: |
+          curl --fail --silent --show-error --location \
+            --output /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
+          chmod +x /usr/local/bin/bazel
+
+      - name: Cache bazel repository & action cache
+        uses: actions/cache@v4
+        with:
           path: |
-            bazel-testlogs/**/test.log
-            bazel-testlogs/**/test.xml
-          retention-days: 7
+            ~/.cache/bazel
+            ~/.cache/bazelisk
+          key: bazel-${{ runner.os }}-${{ env.BAZEL_VERSION }}-${{ matrix.sanitizer }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc') }}
+          restore-keys: |
+            bazel-${{ runner.os }}-${{ env.BAZEL_VERSION }}-${{ matrix.sanitizer }}-
 
-  cli-smoke:
-    name: "CLI Smoke"
-    needs: backend-build
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}
-          repository-cache: true
-
-      - name: Install system dependencies
+      - name: Test with ${{ matrix.sanitizer }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
+          bazel test //src/... --config=${{ matrix.sanitizer }} \
+            --test_output=errors --test_tag_filters=-requires-root
 
-      - name: Run demo pipeline
-        run: bazel run //src/cli:illuminator -- demo --duration 1
-
-      - name: Run config-driven pipelines for 2s
-        run: |
-          bazel run //src/cli:illuminator -- \
-            run --config "$PWD/illuminator.yaml.example" --duration 2
-
-  ebpf-build:
-    name: "eBPF Skeleton Build (no attach)"
-    needs: backend-build
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-ebpf
-          repository-cache: true
-
-      - name: Install eBPF toolchain
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev \
-            clang llvm linux-tools-common linux-tools-generic python3
-          BPFTOOL="$(find /usr/lib/linux-tools -name bpftool -type f | head -n1)"
-          if [ -z "$BPFTOOL" ]; then
-            echo "::error::bpftool not found"; exit 1
-          fi
-          sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
-          bpftool version
-
-      - name: Build BPF probe and skeleton
-        run: |
-          bazel build //src/collectors:on_cpu_profile --config=ebpf \
-            --action_env=BPF_BPFTOOL=/usr/local/bin/bpftool
-
-  # ===========================================================
-  # Layer 2 — Deep Checks (PR only)
-  # ===========================================================
-
-  sanitizer-asan:
-    name: "AddressSanitizer"
-    if: github.event_name == 'pull_request'
-    needs: backend-test
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-asan
-          repository-cache: true
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
-
-      - name: Run tests with AddressSanitizer
-        run: bazel test //src/... --config=asan --test_output=errors
-        env:
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-
-      - name: Upload ASAN logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: asan-logs
-          path: bazel-testlogs/**/test.log
-          retention-days: 7
-
-  sanitizer-tsan:
-    name: "ThreadSanitizer"
-    if: github.event_name == 'pull_request'
-    needs: backend-test
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-tsan
-          repository-cache: true
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev clang python3
-
-      # 新内核默认 mmap_rnd_bits=32，GCC TSAN 运行时会报
-      # "unexpected memory mapping"；降到 28 是上游推荐的工作区。
-      - name: Relax ASLR entropy for TSan
-        run: sudo sysctl -w vm.mmap_rnd_bits=28
-
-      - name: Run tests with ThreadSanitizer
-        run: bazel test //src/... --config=tsan --test_output=errors
-        env:
-          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
-
-      - name: Upload TSAN logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tsan-logs
-          path: bazel-testlogs/**/test.log
-          retention-days: 7
-
-  # ===========================================================
-  # Gate — All checks must pass before merge
-  # ===========================================================
-
-  ci-gate:
-    name: "CI Gate"
-    if: always()
-    needs:
-      - backend-build
-      - backend-test
-      - cli-smoke
-      - ebpf-build
-      - sanitizer-asan
-      - sanitizer-tsan
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Check all required jobs
-        run: |
-          echo "=== Job Results ==="
-          echo "backend-build:  ${{ needs.backend-build.result }}"
-          echo "backend-test:   ${{ needs.backend-test.result }}"
-          echo "cli-smoke:      ${{ needs.cli-smoke.result }}"
-          echo "ebpf-build:     ${{ needs.ebpf-build.result }}"
-          echo "sanitizer-asan: ${{ needs.sanitizer-asan.result }}"
-          echo "sanitizer-tsan: ${{ needs.sanitizer-tsan.result }}"
-
-          # Layer-1 jobs must succeed
-          if [[ "${{ needs.backend-build.result }}" != "success" ]] || \
-             [[ "${{ needs.backend-test.result }}" != "success" ]] || \
-             [[ "${{ needs.cli-smoke.result }}" != "success" ]] || \
-             [[ "${{ needs.ebpf-build.result }}" != "success" ]]; then
-            echo "::error::One or more Layer-1 CI jobs failed"
-            exit 1
-          fi
-
-          # Layer-2 jobs: must succeed or be skipped (non-PR events skip them)
-          ASAN_RESULT="${{ needs.sanitizer-asan.result }}"
-          TSAN_RESULT="${{ needs.sanitizer-tsan.result }}"
-          if [[ "$ASAN_RESULT" != "success" && "$ASAN_RESULT" != "skipped" ]]; then
-            echo "::error::sanitizer-asan failed: $ASAN_RESULT"
-            exit 1
-          fi
-          if [[ "$TSAN_RESULT" != "success" && "$TSAN_RESULT" != "skipped" ]]; then
-            echo "::error::sanitizer-tsan failed: $TSAN_RESULT"
-            exit 1
-          fi
-
-          echo "All CI checks passed ✓"
-
-  # ===========================================================
-  # Layer 3 — Docker Image Build (workflow_dispatch only)
-  # ===========================================================
-  # 触发方式: GitHub → Actions → CI → Run workflow
-  # 仅在手动触发时执行，push/PR 事件自动跳过此 job
-
-  docker-build:
-    name: "Docker Image Build"
-    if: github.event_name == 'workflow_dispatch'
-    needs: ci-gate
-    runs-on: ubuntu-22.04
+  # ---------------------------------------------------------------------------
+  # 格式与静态检查
+  # ---------------------------------------------------------------------------
+  lint:
+    name: lint & format
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
     timeout-minutes: 30
     steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git clang-format python3
+          rm -rf /var/lib/apt/lists/*
+          curl --fail --silent --show-error --location \
+            --output /usr/local/bin/buildifier \
+            "https://github.com/bazelbuild/buildtools/releases/download/v7.3.1/buildifier-linux-amd64"
+          chmod +x /usr/local/bin/buildifier
+
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Determine version info
-        id: tag
+      - name: buildifier (BUILD / MODULE.bazel 格式)
         run: |
-          TAG="${{ inputs.docker_tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="$(git describe --tags --always 2>/dev/null || git rev-parse --short HEAD)"
-          fi
-          TAG="${TAG#v}"
-          COMMIT="$(git rev-parse HEAD)"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "::notice::Building image with tag: $TAG (commit: ${COMMIT:0:8})"
+          buildifier --mode=check --lint=warn \
+            MODULE.bazel BUILD \
+            web/BUILD \
+            $(find src -name BUILD -o -name '*.bzl' | sort)
 
-      - name: Build Docker image (no push)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: false
-          load: true
-          tags: illuminator:${{ steps.tag.outputs.tag }}
-          build-args: |
-            GIT_VERSION=${{ steps.tag.outputs.tag }}
-            GIT_COMMIT=${{ steps.tag.outputs.commit }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: clang-format (C++ 格式)
+        run: scripts/check_format.sh
 
-      - name: Image info
+  # ---------------------------------------------------------------------------
+  # 依赖边界：插件只允许依赖 //src/abi
+  # ---------------------------------------------------------------------------
+  deps-policy:
+    name: dependency policy
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 20
+    steps:
+      - name: Install bazelisk
         run: |
-          echo "=== Docker Image Built ==="
-          docker images illuminator:${{ steps.tag.outputs.tag }} \
-            --format "table {{.Repository}}\t{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}"
-          echo ""
-          echo "Run locally:"
-          echo "  docker run --rm illuminator:${{ steps.tag.outputs.tag }}"
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git
+          rm -rf /var/lib/apt/lists/*
+          curl --fail --silent --show-error --location \
+            --output /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
+          chmod +x /usr/local/bin/bazel
+
+      - uses: actions/checkout@v4
+
+      - name: Check plugin dependencies
+        run: scripts/check_plugin_deps.sh
+
+  # ---------------------------------------------------------------------------
+  # 前端：独立 pnpm 工程 + Bazel 打包产物
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: frontend (node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist/
+          retention-days: 7

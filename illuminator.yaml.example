@@ -1,88 +1,63 @@
-# API 4：完整业务 Pipeline 拥有自己的输出；不再配置内部节点链。
-# 运行：bazel run //src/cli:illuminator -- run --config illuminator.yaml.example --duration 3
-api_version: 4
-global:
-  log_level: info
-  data_dir: ./data
-  pipeline_dirs: []
-engine:
-  process_pool_threads: 2
-  sink_pool_threads: 2
-  event_loop_threads: 1
-  management_threads: 1
-  max_pipeline_instances: 64
-  managed_memory_bytes: 67108864 # 预留，当前不执行全局内存准入
-  channel:
-    size: medium # small=1024 / medium=4096 / large=16384 项
-    drop_policy: drop_newest
-    backpressure_high: 0.8
-    backpressure_low: 0.2
+# illuminator 配置示例
+# 字段含义见 docs/architecture/04-control-plane.md 与 01-runtime.md。
+# 复制为 illuminator.yaml 后按需修改；运行：bazel run //src/cli:illuminator -- serve --config illuminator.yaml
 
-pipelines:
-  # ---- 系统指标采集 ----
-  - id: cpu
-    type: system_cpu
+# HTTP 与 WebSocket 共用监听地址
+listen: 127.0.0.1:8090
+
+# 插件目录：按顺序扫描 *.so，符号链接按 realpath 去重
+plugin_dirs:
+  - ./plugins
+  - /usr/lib/illuminator/plugins
+
+# 线程池规模：与插件实例数量无关
+runtime:
+  compute_threads: 2      # 执行非阻塞 step
+  blocking_threads: 2     # 只执行声明了 IL_CAP_BLOCKING_STEP 的插件
+  server_threads: 2       # HTTP 处理；每个 WS 连接另有一个 writer
+
+# 调度器：协作式预算与超时巡检
+scheduler:
+  step_budget_us: 300           # 单次 step 的时间预算
+  step_budget_bytes: 65536      # 单次 step 的批次字节预算
+  step_timeout_ms: 3000         # 超过则记 Stalled 并计数（同进程无法抢占）
+  misfire_policy: fire_once     # fire_once | skip | backfill
+
+# 插件库装载策略
+plugins:
+  unload_policy: auto     # auto：屏障满足后真 dlclose；quarantine：只卸实例；strict：CI 用
+  unload_grace_ms: 5000   # 卸载前的宽限期，等待 in-flight 归零
+  max_quarantined: 32     # quarantine 模式下的映射上限
+
+# 数据：基数保护与保留
+data:
+  max_series_per_instance: 20000
+  max_series_total: 200000
+  retention_points: 600
+  rollup_windows: [1, 10, 60]
+
+# 服务端发送队列与操作语义
+server:
+  ws_queue_bytes: 4194304   # 每连接有界发送队列
+  ws_queue_frames: 2000
+  idempotency_ttl_s: 60
+  max_pending_ops: 64
+
+# 启动时自动创建的实例（也可全部通过 REST 创建）
+instances:
+  - id: cpu-proc
+    plugin: cpu_proc
+    desired_state: running
     config:
       interval_ms: 1000
       per_cpu: true
-      include_load: true
-      include_frequency: false
-    outputs:
-      - id: recording
-        type: recording
-        config: {feature_name: cpu, output_dir: ./data, auto_start: true}
 
-  - id: memory
-    type: system_memory
+  # eBPF 插件需要 CAP_BPF 或 root；无权限时实例进入 failed 并给出诊断，
+  # 不影响其他实例。locally 可先注释掉这一段。
+  - id: cpu-ebpf
+    plugin: cpu_ebpf
+    desired_state: running
     config:
       interval_ms: 1000
-      include_swap: true
-      include_cached: true
-    outputs:
-      - id: recording
-        type: recording
-        config: {feature_name: memory, output_dir: ./data, auto_start: true}
-
-  - id: disk
-    type: system_disk
-    config:
-      interval_ms: 1000
-      include_partitions: false
-      exclude: [loop0, ram0]
-    outputs:
-      - id: recording
-        type: recording
-        config: {feature_name: disk, output_dir: ./data, auto_start: true}
-
-  - id: network
-    type: system_network
-    config:
-      interval_ms: 1000
-      include_loopback: false
-    outputs:
-      - id: recording
-        type: recording
-        config: {feature_name: network, output_dir: ./data, auto_start: true}
-
-  - id: processes
-    type: process_cpu
-    config:
-      interval_ms: 1000
-      top_n: 20
-      threshold_percent: 0.1
-    outputs:
-      - id: recording
-        type: recording
-        config: {feature_name: process, output_dir: ./data, auto_start: true}
-
-  # eBPF Pipeline 内部完成采样、增量计算、符号化；需要 ebpf 构建与内核权限。
-  # - id: on_cpu
-  #   type: on_cpu_profile
-  #   config:
-  #     sample_hz: 49
-  #     target_pids: [1234]
-  #     symbolizer: {resolve_user: true, resolve_kernel: true, demangle: true}
-  #   outputs:
-  #     - id: folded
-  #       type: folded_stack
-  #       config: {output: /tmp/on_cpu.folded, stack_order: root_first}
+      sample_hz: 49
+      target_pids: []

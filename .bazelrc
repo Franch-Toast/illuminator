@@ -19,7 +19,6 @@ build --sandbox_add_mount_pair=/usr/include
 
 build:opt --compilation_mode=opt
 build:opt --copt=-O2
-
 build:dbg --compilation_mode=dbg
 build:dbg --copt=-g
 build:dbg --strip=never
@@ -35,6 +34,13 @@ build:tsan --linkopt=-fsanitize=thread
 
 # eBPF 插件（on_cpu_profile）：需要 bpftool + clang + libbpf-dev。
 # 默认构建不生成 BPF skeleton，普通 CI 只运行非特权测试。
-build:ebpf --define=illuminator_ebpf=true
+build:ebpf --define=illuminator_ebpf=1
+
+# CI：无交互终端、输出可解析、默认跳过需要 root 的用例
+build:ci --color=no
+build:ci --curses=no
+build:ci --show_timestamps
+test:ci --test_output=errors
+test:ci --test_tag_filters=-requires-root
 
 test --test_output=errors

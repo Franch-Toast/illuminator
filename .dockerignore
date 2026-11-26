@@ -1,7 +1,0 @@
-.git
-bazel-*
-docs/
-*.md
-!README.md
-.github/
-.vscode/

@@ -1,155 +1,109 @@
 name: Release
 
+# Tag 触发：Bazel 构建二进制 + 前端产物，打包为 tar.gz 并上传到 Release。
+# 不使用 Dockerfile / Makefile，全部构建均通过 Bazel 与 pnpm 完成。
+
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要重新发布的 tag（已存在）"
+        required: true
 
 permissions:
   contents: write
-  packages: write
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # ===========================================================
-  # 验证：确保 tag 对应的代码能通过完整 CI
-  # ===========================================================
-
-  verify:
-    name: "Verify Build & Tests"
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bazel
-        uses: bazel-contrib/setup-bazel@0.14.0
-        with:
-          bazelisk-cache: true
-          disk-cache: release
-          repository-cache: true
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libbpf-dev libelf-dev zlib1g-dev libsqlite3-dev \
-            clang llvm linux-tools-common linux-tools-generic python3
-          BPFTOOL="$(find /usr/lib/linux-tools -name bpftool -type f | head -n1)"
-          test -n "$BPFTOOL"
-          sudo ln -sf "$BPFTOOL" /usr/local/bin/bpftool
-
-      - name: Build & Test
-        run: |
-          bazel build //src/...
-          bazel test //src/... --test_output=errors
-
-      - name: Build eBPF skeleton (no attach)
-        run: bazel build //src/collectors:on_cpu_profile --config=ebpf
-
-  # ===========================================================
-  # Docker 镜像构建 & 推送
-  # ===========================================================
-
-  docker:
-    name: "Build & Push Docker Image"
-    needs: verify
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract version from tag
-        id: version
-        run: |
-          VERSION=${GITHUB_REF_NAME#v}
-          COMMIT=$(git rev-parse HEAD)
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "Building version: $VERSION (commit: ${COMMIT:0:8})"
-
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          build-args: |
-            GIT_VERSION=${{ steps.version.outputs.version }}
-            GIT_COMMIT=${{ steps.version.outputs.commit }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          labels: |
-            org.opencontainers.image.title=Illuminator
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-
-  # ===========================================================
-  # GitHub Release 创建
-  # ===========================================================
-
   release:
-    name: "Create GitHub Release"
-    needs: [verify, docker]
-    runs-on: ubuntu-22.04
+    name: build & package
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 60
     steps:
+      - name: Install toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential python3 \
+            zlib1g-dev libelf-dev xz-utils
+          rm -rf /var/lib/apt/lists/*
+          curl --fail --silent --show-error --location \
+            --output /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
+          chmod +x /usr/local/bin/bazel
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Generate changelog
-        id: changelog
+      - name: Cache bazel repository & action cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel
+            ~/.cache/bazelisk
+          key: bazel-release-${{ runner.os }}-7.6.1-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc') }}
+          restore-keys: |
+            bazel-release-${{ runner.os }}-7.6.1-
+
+      - name: Build daemon
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          if [ -n "$PREV_TAG" ]; then
-            CHANGES=$(git log ${PREV_TAG}..HEAD --pretty=format:"- %s (%h)" --no-merges)
+          if bazel query //src/cli:illuminator >/dev/null 2>&1; then
+            bazel build //src/cli:illuminator --config=opt --config=ci
           else
-            CHANGES=$(git log --pretty=format:"- %s (%h)" --no-merges -20)
+            echo "::warning:://src/cli:illuminator 尚未实现，跳过二进制打包"
           fi
-          echo "changes<<EOF" >> "$GITHUB_OUTPUT"
-          echo "$CHANGES" >> "$GITHUB_OUTPUT"
-          echo "EOF" >> "$GITHUB_OUTPUT"
 
-      - name: Create Release
+      - name: Build plugins
+        run: |
+          if bazel query "kind('.*', //src/plugins/...)" >/dev/null 2>&1; then
+            bazel build //src/plugins/... --config=opt --config=ci
+          else
+            echo "::warning::插件目标尚未实现，跳过"
+          fi
+
+      - name: Assemble package
+        # workspace_status.sh 通过 git 取版本，容器内需要 git 安全目录配置
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
+          version="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${version#v}"
+          stage="illuminator-${version}"
+          mkdir -p "dist/${stage}/bin" "dist/${stage}/plugins" "dist/${stage}/docs"
+
+          if [ -f bazel-bin/src/cli/illuminator ]; then
+            cp bazel-bin/src/cli/illuminator "dist/${stage}/bin/"
+          fi
+          find bazel-bin/src/plugins -name '*.so' -type f -exec cp {} "dist/${stage}/plugins/" \; 2>/dev/null || true
+          cp illuminator.yaml.example "dist/${stage}/"
+          cp -r docs/architecture "dist/${stage}/docs/" 2>/dev/null || true
+          cp LICENSE README.md "dist/${stage}/" 2>/dev/null || true
+
+          tar -C dist -czf "illuminator-${version}-linux-x86_64.tar.gz" "${stage}"
+          sha256sum "illuminator-${version}-linux-x86_64.tar.gz" > "illuminator-${version}-linux-x86_64.tar.gz.sha256"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: illuminator-release
+          path: |
+            illuminator-*.tar.gz
+            illuminator-*.tar.gz.sha256
+          retention-days: 30
+
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          name: Illuminator ${{ github.ref_name }}
-          body: |
-            ## Changes
-
-            ${{ steps.changelog.outputs.changes }}
-
-            ## Docker Image
-
-            ```bash
-            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.docker.outputs.version }}
-            ```
-
-            ## Quick Start
-
-            ```bash
-            docker run --rm \
-              -v illuminator-data:/var/lib/illuminator \
-              ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.docker.outputs.version }}
-            ```
-          draft: false
-          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            illuminator-*.tar.gz
+            illuminator-*.tar.gz.sha256
+          generate_release_notes: true

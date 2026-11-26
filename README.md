@@ -1,112 +1,112 @@
 # Illuminator
 
-Illuminator 是可嵌入的 C++17 性能采集运行时，目前支持 Linux `/proc` 指标和指定进程的 eBPF On-CPU 分析。
+Illuminator 是一个 C++17 的 Linux 性能监控平台：稳定的调度内核 + 可热插拔的监控插件 + 自带 Web 前后端。
 
-**每个具体业务继承 Pipeline，在子类中按顺序完成采集、处理与聚合，最终输出异步写出。** 内部采集器和处理器是普通 C++ 组件，无需实现统一 Plugin 接口。不同 Pipeline 共享线程池并发运行。
+- **插件化**：每个监控能力是一个只依赖 `//src/abi` 的动态库，新增监控项只需新增一个目录和一个 Bazel 目标。
+- **热插拔**：装载、卸载、启停、改配置都在运行中完成，无需重启进程；库级卸载按 `unload_policy` 决定是否真正 `dlclose`。
+- **可控调度**：固定线程数与插件数量解耦，每实例单在途、轮转公平、协作式预算、错过 tick 合并，慢插件不形成无界积压。
+- **自带前后端**：REST 控制面 + WebSocket 二进制数据面，前端按插件声明的 `ui_schema` 动态渲染面板。
 
-```text
-EventLoop（定时 / fd） → Pipeline 内部执行器的有界 FIFO
-                              ↓
-                  ProcessPool：完整业务工作流
-                  采集 → 处理 → 业务聚合（普通调用）
-                              ↓
-                      每输出连接的有界 FIFO
-                              ↓
-                   SinkPool：Write / Flush / 关闭
-```
+设计细节见 [docs/architecture/README.md](docs/architecture/README.md)。
 
-默认一个事件线程、一个管理线程、两个 ProcessPool worker、两个 SinkPool worker。没有 CollectPool、专属 ProcessThread 或公开 TimerWheel。工作流可以保存业务进度协作续跑；预算不能抢占正在执行的长调用。
+## 当前状态
+
+| 模块 | 状态 |
+| --- | --- |
+| `src/abi` 插件 ABI（C99） | 已完成 |
+| `src/core` Reactor / 定时器 / 调度器 / 线程池 / 背压 / watchdog | 已完成 |
+| `src/testkit` FakeHost / ManualClock / ScriptedReactor | 已完成 |
+| `web/` 前端骨架（布局、WS 解码、配置表单、mock 模式） | 已完成 |
+| `src/data` series / batch / 聚合 / 降采样 | 未开始 |
+| `src/plugin` Catalog / Loader / 生命周期 | 未开始 |
+| `src/server` REST + WebSocket | 未开始 |
+| `src/plugins/cpu_proc`、`cpu_ebpf` | 未开始 |
+| `src/cli` 守护进程与命令行 | 未开始 |
+| CI（构建、测试、sanitizer、格式、依赖边界、eBPF 条件构建） | 已完成 |
 
 ## 构建与测试
 
-要求 Linux、Bazel 7、C++17 编译器和 Python 3。全量构建/测试需要 libsqlite3-dev、libbpf-dev、libelf-dev、zlib1g-dev；启用 eBPF 探针另需 clang 和 bpftool。默认 CLI 不加载 eBPF。
+仅需 Bazel（7.6.1，仓库内 `.bazelversion` 固定）与 C++17 编译器。依赖由 bzlmod 从 BCR 拉取。
 
 ```bash
+# 构建与单元测试
 bazel build //src/...
 bazel test //src/... --test_output=errors
-bazel test //src/... --config=asan
-bazel test //src/... --config=tsan
-bazel test //src/... --config=ebpf
+
+# Sanitizer
+bazel test //src/... --config=asan --test_output=errors
+bazel test //src/... --config=tsan --test_output=errors
+
+# eBPF 插件（需要 clang 与 bpftool，默认构建不需要）
+bazel build //src/plugins/cpu_ebpf/... --config=ebpf
 ```
 
-## 快速运行
+前端是独立的 pnpm 工程，产物由 Bazel 打包供后端嵌入：
 
 ```bash
-# 无特权合成业务，验证调度与录制
-bazel run //src/cli:illuminator -- demo --duration 2
-
-# 五个真实指标业务 Pipeline
-bazel run //src/cli:illuminator -- \
-  run --config "$PWD/illuminator.yaml.example" --duration 3
-
-# 列出完整业务 Pipeline 类型
-bazel run //src/cli:illuminator -- pipelines
-
-# 指定进程 on-CPU 分析，需要内核能力与权限
-bazel run //src/cli:illuminator --config=ebpf -- profile \
-  --pid 1234 --duration 5 --sample-hz 49 --output /tmp/on_cpu.folded
+pnpm -C web install --frozen-lockfile
+pnpm -C web build        # 产出 web/dist
+pnpm -C web test
+bazel build //web:dist   # 打包为 tar，供 //src/server 嵌入
 ```
 
-`run --source system_cpu` 保留简写参数，source 的值现在表示业务 Pipeline type。录制文件为 NDJSON `.ilr` v1。默认构建的 On-CPU 后端明确报告不可用；eBPF 测试构建不等于真实 attach 验证。
+前端在没有后端时可直接开发（内置 mock，含 REST 与 WS 二进制流）：
 
-## API 4 配置
-
-```yaml
-api_version: 4
-engine:
-  process_pool_threads: 2
-  sink_pool_threads: 2
-pipelines:
-  - id: cpu
-    type: system_cpu
-    config: {interval_ms: 1000, per_cpu: true}
-    outputs:
-      - id: file
-        type: recording
-        config: {feature_name: cpu, output_dir: ./data, auto_start: true}
+```bash
+pnpm -C web dev          # VITE_MOCK 默认开启
 ```
 
-每个 Pipeline 子类拥有采集组件、业务状态和输出；基类统一生命周期，内部执行器提供调度。Pipeline 内部处理顺序写在业务代码中，配置不再组装任意步骤链。旧 API 1/2 插件链与 API 3 Module 配置/动态库需要迁移，见 [迁移说明](docs/core-architecture/05-data-performance-and-migration.md)。
+## 运行
 
-## 内置能力
+```bash
+bazel run //src/cli:illuminator -- serve --config illuminator.yaml
+```
 
-| 完整业务 Pipeline | 内容 |
-| --- | --- |
-| `system_cpu` | 总计/每 CPU 使用率、load、可选频率 |
-| `system_memory` | 内存、swap、cache |
-| `system_disk` | 每设备计数、IOPS、吞吐、利用率 |
-| `system_network` | 每接口 RX/TX 计数与速率 |
-| `process_cpu` | 进程 CPU%、RSS、线程数与状态 |
-| `on_cpu_profile` | eBPF 采样、增量窗口、内部符号化 |
+默认监听 `127.0.0.1:8090`。可用 `illuminator ctl` 子命令做命令行管理。配置示例见 [illuminator.yaml.example](illuminator.yaml.example)。
 
-输出类型有 `recording`（ILR）和 `folded_stack`（折叠栈）。`stack_symbolizer` 是 On-CPU 内部复用组件，不作为可独立启停的业务暴露。
+## 编写插件
 
-## 代码布局
+1. 只依赖 `//src/abi`，实现 `il_plugin_entry()` 返回的 `il_plugin_v1` 表。
+2. 用 `plugin_so()` 宏构建动态库，导出符号只有 `il_plugin_entry`。
+3. 通过 `//src/testkit` 的 conformance 套件；CI 会校验依赖边界（插件依赖其他项目目标即失败）。
 
-| 目录 | 职责 |
-| --- | --- |
-| `src/core` | Pipeline 基类/事件协议、私有执行器、输出协议、事件后端、线程池、数据与配置 |
-| `src/pipelines` | 具体 Pipeline 子类、直接管理器、API 4 动态扩展 SDK |
-| `src/collectors` | 普通 `/proc` 与 eBPF 采集组件 |
-| `src/processing` | 普通符号化等处理工具 |
-| `src/outputs` | 录制和折叠栈异步输出 |
-| `src/ebpf_common` | BPF 工具、能力探测和构建规则 |
-| `src/storage` | 独立 SQLite 后端 |
-| `src/cli` | 宿主与命令行示例 |
+```python
+# src/plugins/my_monitor/BUILD
+plugin_so(
+    name = "my_monitor",
+    srcs = ["my_monitor.cc"],
+    deps = ["//src/abi:il_plugin"],
+)
+```
 
-## 文档与限制
+ABI 约定、生命周期语义与热插拔安全边界见 [02-plugin-abi.md](docs/architecture/02-plugin-abi.md)。
 
-- [完整架构总览](docs/core-architecture-redesign.md)
-- [开源架构研究](docs/core-architecture/01-research-and-current-state.md)
-- [执行顺序、预算与生命周期](docs/core-architecture/02-runtime-and-scheduling.md)
-- [Pipeline 开发与平台边界](docs/core-architecture/03-pipeline-contract-and-platform.md)
-- [配置、管理接口与前后端接入](docs/core-architecture/04-control-config-hotplug.md)
-- [数据、预算与迁移](docs/core-architecture/05-data-performance-and-migration.md)
-- [Pipeline 与输出参考](docs/pipeline-reference.md)
-- [eBPF On-CPU](docs/ebpf-on-cpu-profile.md)
-- [测试指南](docs/testing.md)
-- [实施状态与已知限制](docs/implementation-status.md)
+## 目录结构
 
-同一 Pipeline 串行可能产生队头阻塞；ProcessPool 中的 `/proc` 和符号读取也可能变慢。有界输出会按配置丢弃，未实现持久化重试/WAL、Pipeline 内部并行、全局内存准入或前后端服务。会话 complete 表示运行时排空结果，不等价于数据介质持久性。
+```
+src/abi              插件 ABI（纯 C99，零依赖）
+src/core             Reactor、定时器、调度器、线程池、预算、背压、watchdog
+src/core/platform    POSIX 实现与跨平台桩
+src/data             series 字典、batch、聚合、保留、降采样、编解码
+src/plugin           Catalog、Loader、生命周期、宿主服务
+src/server           REST、WebSocket、查询、operation 管理、前端资源
+src/plugins/*        具体监控插件（只依赖 src/abi）
+src/cli              守护进程与命令行
+src/testkit          FakeHost、ManualClock、ScriptedReactor、conformance
+web/                 React + Vite + Tailwind + shadcn/ui 前端
+docs/architecture    设计文档（运行时、ABI、数据模型、控制面、前端、工程、决策）
+```
 
-MIT License，见 [LICENSE](LICENSE)。
+依赖严格单向：`abi ← core ← data ← plugin ← server ← cli`；插件只依赖 `abi`。
+
+## 一期不做
+
+- L3 持久化录制（`.ilr` / SQLite）——保留 `kind` 与 sink 接口位。
+- 前端 ESM 视图插件热挂载——面板按 `panelRegistry` 扩展，未知类型回落为 JSON 面板。
+- 火焰图 / 栈采样可视化——ABI 与数据模型已留 `IL_CAP_PROFILE` 与 profile 编码。
+- 进程隔离与崩溃隔离——同进程 ABI 解决 ABI 与所有权边界，不提供故障隔离。
+- 插件间依赖解析、通用 DAG 编排、多 Reactor 分片、时间轮定时器。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
