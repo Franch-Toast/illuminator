@@ -100,6 +100,9 @@ BatchPool::Batch& BatchPool::Batch::operator=(Batch&& other) noexcept {
 const uint8_t* BatchPool::Batch::data() const noexcept {
     return slab_->wire.data();
 }
+uint8_t* BatchPool::Batch::mutable_data() noexcept {
+    return slab_->wire.data();
+}
 size_t BatchPool::Batch::size() const noexcept {
     return slab_->size;
 }

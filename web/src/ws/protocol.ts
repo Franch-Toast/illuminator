@@ -5,9 +5,11 @@ export const Frame = {
 
 export const ValueType = { Counter: 1, Gauge: 2, Histogram: 3, Event: 4, Profile: 5 } as const
 
-export interface Header { type: number; seq: number; flags: number }
+export const PROTOCOL_VERSION = 2
+export class ProtocolError extends Error { readonly code = 'protocol_incompatible' }
+export interface Header { version: number; type: number; seq: number; flags: number }
 export interface Subscription { instanceIds: number[]; metrics: string[]; cadence: number; maxPoints: number; since: bigint }
-export interface SeriesEntry { id: number; type: number; metric: string; unit: string; labels: Record<string, string>; deleted: boolean }
+export interface SeriesEntry { instanceId?: number; id: number; type: number; metric: string; unit: string; labels: Record<string, string>; deleted: boolean }
 export interface Chunk {
   id: number
   timestamps: Float64Array
@@ -17,7 +19,7 @@ export interface Chunk {
 }
 
 export type Message =
-  | { type: 'hello'; session: bigint; time: bigint; capabilities: number; heartbeat: number }
+  | { type: 'hello'; version: number; session: bigint; time: bigint; capabilities: number; heartbeat: number }
   | { type: 'dict'; entries: SeriesEntry[]; more: boolean }
   | { type: 'data'; chunks: Chunk[]; flags: number }
   | { type: 'event'; severity: number; instanceId: number; time: bigint; code: string; message: string }
@@ -38,13 +40,15 @@ function check(condition: unknown, message: string): asserts condition {
 export function parseHeader(buffer: ArrayBuffer): Header {
   check(buffer.byteLength >= HEADER_SIZE, '帧头不完整')
   const view = new DataView(buffer)
-  check(view.getUint16(0, true) === 0x4c49 && view.getUint8(2) === 1, '无效的 IL 帧头或协议版本')
+  check(view.getUint16(0, true) === 0x4c49, '无效的 IL 帧头')
+  const version = view.getUint8(2)
+  if (version !== 1 && version !== 2) throw new ProtocolError('protocol_incompatible：未知协议版本，请刷新前端')
   const type = view.getUint8(3)
   const flags = view.getUint32(12, true)
   check(type >= Frame.Hello && type <= Frame.Resync, '未知帧类型')
   check(view.getUint32(8, true) === buffer.byteLength - HEADER_SIZE, '负载长度不匹配')
-  check(type === Frame.Data ? (flags & ~7) === 0 : flags === 0, '无效的帧标记')
-  return { type, seq: view.getUint32(4, true), flags }
+  check(type === Frame.Data ? (flags & ~7) === 0 : type === Frame.Dict && version === 2 ? (flags & ~2) === 0 : flags === 0, '无效的帧标记')
+  return { version, type, seq: view.getUint32(4, true), flags }
 }
 
 class Reader {
@@ -74,18 +78,22 @@ export function decodeFrame(buffer: ArrayBuffer, header = parseHeader(buffer), d
   const reader = new Reader(payload)
   let message: Message
   switch (header.type) {
-    case Frame.Hello:
-      check(reader.u16() === 1 && reader.u16() === 0, 'HELLO 协议版本不兼容')
-      message = { type: 'hello', session: reader.u64(), time: reader.u64(), capabilities: reader.u32(), heartbeat: reader.u32() }
+    case Frame.Hello: {
+      const version = reader.u16()
+      if (version !== header.version || (version !== 1 && version !== 2)) throw new ProtocolError('protocol_incompatible：帧头与 HELLO 版本不一致')
+      check(reader.u16() === 0, 'HELLO 保留字段无效')
+      message = { type: 'hello', version, session: reader.u64(), time: reader.u64(), capabilities: reader.u32(), heartbeat: reader.u32() }
       break
+    }
     case Frame.Dict: {
       check(payload.byteLength <= 4 * 1024 * 1024, '字典帧超过 4 MiB')
       const count = reader.u32()
-      check(count <= reader.remaining / 12, '字典条目数超出负载')
+      check(count <= reader.remaining / (header.version === 2 ? 16 : 12), '字典条目数超出负载')
       const entries: SeriesEntry[] = []
-      let more = false
+      let more = header.version === 2 && (header.flags & 2) !== 0
       for (let i = 0; i < count; i++) {
         const id = reader.u32()
+        const instanceId = header.version === 2 ? reader.u32() : undefined
         const type = reader.u8()
         const flags = reader.u8()
         const metric = reader.str()
@@ -94,8 +102,8 @@ export function decodeFrame(buffer: ArrayBuffer, header = parseHeader(buffer), d
         check(count <= 16, '字典标签数超出上限')
         const labels: [string, string][] = []
         for (let label = 0; label < count; label++) labels.push([reader.str(), reader.str()])
-        entries.push({ id, type, metric, unit, labels: Object.fromEntries(labels), deleted: (flags & 1) !== 0 })
-        more ||= (flags & 2) !== 0
+        entries.push({ id, ...(instanceId === undefined ? {} : { instanceId }), type, metric, unit, labels: Object.fromEntries(labels), deleted: (flags & 1) !== 0 })
+        if (header.version === 1) more ||= (flags & 2) !== 0
       }
       message = { type: 'dict', entries, more }
       break
@@ -171,11 +179,11 @@ function decodeBatch(batch: DataView, dictionary?: ReadonlyMap<number, SeriesEnt
   return result
 }
 
-export function encodeFrame(type: number, seq: number, size: number, write: (view: DataView) => void, flags = 0) {
+export function encodeFrame(type: number, seq: number, size: number, write: (view: DataView) => void, flags = 0, version = PROTOCOL_VERSION) {
   const buffer = new ArrayBuffer(HEADER_SIZE + size)
   const header = new DataView(buffer)
   header.setUint16(0, 0x4c49, true)
-  header.setUint8(2, 1)
+  header.setUint8(2, version)
   header.setUint8(3, type)
   header.setUint32(4, seq, true)
   header.setUint32(8, size, true)

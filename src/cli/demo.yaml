@@ -1,0 +1,24 @@
+listen: 127.0.0.1:8090
+plugin_dirs: [./plugins, /usr/lib/illuminator/plugins]
+plugin_glob: '*.so'
+runtime:
+  compute_threads: 2
+  blocking_threads: 2
+  server_threads: 2
+scheduler:
+  step_budget_us: 300
+  step_budget_bytes: 65536
+  step_timeout_ms: 3000
+  stall_limit: 3
+  quarantine_after: 6
+server:
+  ws_queue_bytes: 4194304
+  ws_queue_frames: 2000
+  idempotency_ttl_s: 60
+  max_pending_ops: 64
+data:
+  retention_points: 600
+  max_series_per_instance: 20000
+  max_series_total: 200000
+features: {}
+instances: []

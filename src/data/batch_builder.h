@@ -29,6 +29,9 @@ class BatchPool {
         Batch& operator=(const Batch&) = delete;
 
         const uint8_t* data() const noexcept;
+        // L1 may normalize timestamps only before publishing this batch. Never
+        // mutate after sharing a const Batch with a reader or WS session.
+        uint8_t* mutable_data() noexcept;
         size_t size() const noexcept;
         const SeriesRegistry::Instance& series() const noexcept;
         explicit operator bool() const noexcept { return slab_ != nullptr; }

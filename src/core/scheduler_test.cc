@@ -153,4 +153,41 @@ TEST(SchedulerTest, BatchOrdersDeadlinesAndCountsRejectedAdmission) {
   EXPECT_EQ(scheduler.dropped_tasks(), 1u);
 }
 
+TEST(SchedulerTest, CancelPreservesInflightAndOtherSlotsAndRejectsStaleHandles) {
+  Scheduler scheduler;
+  InstanceHandle a,b;
+  ASSERT_TRUE(scheduler.Register(1,Band::kNormal,{},&a).ok());
+  ASSERT_TRUE(scheduler.Register(2,Band::kNormal,{},&b).ok());
+  ScheduledTask task{[](void*,const Budget&){},nullptr};
+  ASSERT_TRUE(scheduler.Enqueue(a,task).ok());
+  ASSERT_TRUE(scheduler.Enqueue(b,task).ok());
+  ASSERT_TRUE(scheduler.Cancel(a).ok());
+  ScheduledWork work;
+  ASSERT_TRUE(scheduler.TryTake(&work));EXPECT_EQ(work.instance_id,2u);
+  ASSERT_TRUE(scheduler.Enqueue(b,task).ok());
+  ASSERT_TRUE(scheduler.Cancel(b).ok());EXPECT_TRUE(scheduler.IsInFlight(b));
+  EXPECT_FALSE(scheduler.Unregister(b).ok());
+  ASSERT_TRUE(scheduler.Complete(b,0,0).ok());
+  EXPECT_FALSE(scheduler.TryTake(&work));
+  EXPECT_EQ(scheduler.dropped_tasks(),2u);
+  ASSERT_TRUE(scheduler.Unregister(a).ok());
+  InstanceHandle replacement;ASSERT_TRUE(scheduler.Register(3,Band::kNormal,{},&replacement).ok());
+  EXPECT_FALSE(scheduler.Cancel(a).ok());
+  ASSERT_TRUE(scheduler.Enqueue(replacement,task).ok());
+  ASSERT_TRUE(scheduler.TryTake(&work));EXPECT_EQ(work.instance_id,3u);
+  ASSERT_TRUE(scheduler.Complete(replacement,0,0).ok());
+}
+
+TEST(SchedulerTest, ConcurrentCancelAndCompleteLeaveSlotReusable) {
+  Scheduler scheduler;InstanceHandle handle;
+  ASSERT_TRUE(scheduler.Register(1,Band::kNormal,{},&handle).ok());
+  ScheduledTask task{[](void*,const Budget&){},nullptr};
+  for(int n=0;n<64;++n)ASSERT_TRUE(scheduler.Enqueue(handle,task).ok());
+  ScheduledWork work;ASSERT_TRUE(scheduler.TryTake(&work));
+  std::thread cancel([&]{EXPECT_TRUE(scheduler.Cancel(handle).ok());});
+  std::thread finish([&]{EXPECT_TRUE(scheduler.Complete(handle,0,0).ok());});
+  cancel.join();finish.join();EXPECT_FALSE(scheduler.TryTake(&work));
+  EXPECT_TRUE(scheduler.Unregister(handle).ok());
+}
+
 }  // namespace illuminator::core

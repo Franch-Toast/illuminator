@@ -1,0 +1,16 @@
+{
+  "metrics": [
+    {"name": "cpu.usage", "type": "gauge", "unit": "percent", "labels": ["cpu"]},
+    {"name": "cpu.jiffies", "type": "counter", "unit": "count", "labels": ["cpu", "state"]},
+    {"name": "system.load1", "type": "gauge", "unit": "count"},
+    {"name": "system.load5", "type": "gauge", "unit": "count"},
+    {"name": "system.load15", "type": "gauge", "unit": "count"},
+    {"name": "system.procs_running", "type": "gauge", "unit": "count"},
+    {"name": "system.procs_blocked", "type": "gauge", "unit": "count"},
+    {"name": "system.context_switch_rate", "type": "gauge", "unit": "per_second"},
+    {"name": "system.interrupt_rate", "type": "gauge", "unit": "per_second"},
+    {"name": "system.context_switches", "type": "counter", "unit": "count"},
+    {"name": "system.interrupts", "type": "counter", "unit": "count"},
+    {"name": "system.forks", "type": "counter", "unit": "count"}
+  ]
+}

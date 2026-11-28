@@ -64,6 +64,31 @@ Status Scheduler::Unregister(InstanceHandle handle) noexcept {
   return Status::Ok();
 }
 
+Status Scheduler::Cancel(InstanceHandle handle) noexcept {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  Slot* slot = nullptr;
+  if (!Resolve(handle, &slot))
+    return Status::Error(StatusCode::kInvalidArgument, "stale instance handle");
+  dropped_tasks_ += slot->task_count;
+  slot->task_count = 0;
+  slot->task_head = 0;
+  slot->pending_tick = false;
+  slot->timer_tasks.fill(false);
+  if (slot->queued) {
+    auto& queue = bands_[static_cast<uint8_t>(slot->band)];
+    size_t kept = 0;
+    const size_t count = queue.count;
+    for (size_t i = 0; i < count; ++i) {
+      const auto index = queue.slots[(queue.head + i) % max_instances_];
+      if (index != handle.slot)
+        queue.slots[(queue.head + kept++) % max_instances_] = index;
+    }
+    queue.count = kept;
+    slot->queued = false;
+  }
+  return Status::Ok();
+}
+
 Status Scheduler::Enqueue(InstanceHandle handle, ScheduledTask task) noexcept {
   const std::lock_guard<std::mutex> lock(mutex_);
   return EnqueueLocked(handle, task, false);

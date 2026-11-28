@@ -52,28 +52,24 @@ server:
   idempotency_ttl_s: 60
   max_pending_ops: 64
 
-# 日志：stderr 始终开启，file 为可选附加 sink
+# 日志：stderr 始终开启；file 为可选附加 sink（不配置则只写 stderr）
 logging:
   level: info
-  file: /var/log/illuminator/illuminator.log   # 省略则只写 stderr；16 MiB 轮转，保留 5 份
+  # file: /var/log/illuminator/illuminator.log   # 16 MiB 轮转，保留 5 份
 
-# 启动时自动创建的实例（也可全部通过 REST 创建）
-instances:
-  - id: cpu-proc               # 用户可见的字符串实例 ID
-    plugin: cpu_proc           # 对应 GET /plugins 的 id，语义同 REST 的 plugin_id
-    desired_state: running     # running | paused
-    priority: normal           # control | realtime | normal | background
-    config:
+# 功能开关：/api/v1/features 是用户入口；这里只声明默认勾选与展示覆盖。
+# feature id 对应插件描述符里的 id；enabled 仅决定启动时是否自动启用。
+features:
+  cpu_proc:
+    enabled: false             # UI 勾选后启用；取消后停止并销毁本次运行实例
+    group: system
+    icon: cpu
+    order: 10
+    default_config:
       interval_ms: 1000
       per_cpu: true
+      raw_per_cpu: false
 
-  # eBPF 插件需要 CAP_BPF 或 root；无权限时实例进入 failed 并给出诊断，
-  # 不影响其他实例。本地无权限时可注释掉这一段。
-  - id: cpu-ebpf
-    plugin: cpu_ebpf
-    desired_state: running
-    priority: normal
-    config:
-      interval_ms: 1000
-      sample_hz: 49
-      target_pids: []
+# 高级入口：也可直接创建实例；feature 启用的实例与这里创建的实例同构。
+# 一期 cpu_ebpf 不做，示例不再引用它。
+instances: []

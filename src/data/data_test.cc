@@ -103,7 +103,7 @@ TEST(Codec, RejectsMalformedLengthPaddingAndTimestamps) {
     EXPECT_FALSE(Codec::encode(&chunk, 1, 0, bytes, sizeof(bytes), &size).ok());
 }
 
-TEST_F(BuilderFixture, DictionaryBoundsSortedLabelsAndReusedIds) {
+TEST_F(BuilderFixture, DictionaryBoundsSortedLabelsAndMonotonicIds) {
     const il_str keys[] = {to_abi("b"), to_abi("a")};
     const il_str vals[] = {to_abi("2"), to_abi("1")};
     uint32_t id = 0;
@@ -156,7 +156,7 @@ TEST_F(BuilderFixture, DictionaryBoundsSortedLabelsAndReusedIds) {
                     ->series(to_abi("other"), nullptr, nullptr, 0,
                              IL_TYPE_GAUGE, &duplicate)
                     .ok());
-    EXPECT_EQ(duplicate, retired_id);
+    EXPECT_GT(duplicate, retired_id);
     EXPECT_EQ(prior->front()->instance, 2);
 }
 

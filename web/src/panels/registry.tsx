@@ -9,6 +9,7 @@ const HeatChart = lazy(() => import('../charts/HeatChart'))
 
 export interface PanelProps {
   panel: PanelSpec
+  streamIds?: number[]
   instanceId: string
   timeRange: number
   points: StreamPoints
@@ -20,12 +21,12 @@ function useRead<T>(props: PanelProps, map: (series: Series[], gaps: Gap[], pane
   const { panel, points, timeRange, frozen } = props
   return useCallback((update: (value: T) => void) => {
     const refresh = () => {
-      const snapshot = points.snapshot()
-      update(map(rangeSeries(panel, snapshot.series, timeRange, frozen), snapshot.gaps, panel))
+      const snapshot = points.snapshot(props.streamIds)
+      update(map(rangeSeries(panel, snapshot.series, timeRange, frozen, props.streamIds, points.now()), snapshot.gaps, panel))
     }
     refresh()
     return frozen ? () => {} : points.listen(refresh)
-  }, [panel, points, timeRange, frozen, map])
+  }, [panel, points, timeRange, frozen, map, props.streamIds])
 }
 
 const chartData = (series: Series[], gaps: Gap[], panel: PanelSpec) => ({
@@ -37,7 +38,7 @@ const chartData = (series: Series[], gaps: Gap[], panel: PanelSpec) => ({
 function TimeSeriesPanel(props: PanelProps) {
   const read = useRead(props, chartData)
   return <Suspense fallback={<p className="muted" role="status">正在加载图表…</p>}>
-    <TimeChart read={read} unit={props.panel.unit} theme={props.theme} />
+    <TimeChart read={read} unit={props.panel.unit} theme={props.theme} mini={props.panel.options?.mini === true} />
   </Suspense>
 }
 
@@ -81,12 +82,12 @@ function HeatmapPanel(props: PanelProps) {
 function AggregatePanel(props: PanelProps) {
   const read = useRead<HeatData | AggregateData>(props, aggregateData)
   return <Suspense fallback={<p className="muted" role="status">正在加载聚合图…</p>}>
-    <HeatChart read={read} theme={props.theme} type={props.panel.type === 'pie' ? 'pie' : 'bar'} />
+    <HeatChart read={read} theme={props.theme} type={props.panel.type === 'gauge' ? 'gauge' : props.panel.type === 'pie' ? 'pie' : 'bar'} />
   </Suspense>
 }
 
 function textRead(props: PanelProps, render: (series: Series[]) => void) {
-  const update = () => render(rangeSeries(props.panel, props.points.snapshot().series, props.timeRange, props.frozen))
+  const update = () => render(rangeSeries(props.panel, props.points.snapshot(props.streamIds).series, props.timeRange, props.frozen, props.streamIds, props.points.now()))
   update()
   return props.frozen ? undefined : props.points.listen(update)
 }
@@ -96,7 +97,8 @@ function StatPanel(props: PanelProps) {
   const labelRef = useRef<HTMLSpanElement>(null)
   useEffect(() => textRead(props, (series) => {
     const first = series[0]
-    const value = first?.points.at(-1)?.value
+    const samples = first?.points.flatMap((p) => typeof p.value === 'number' ? [p.value] : []) ?? []
+    const value = !samples.length ? undefined : props.panel.options?.stat === 'max' ? Math.max(...samples) : props.panel.options?.stat === 'avg' ? samples.reduce((a, b) => a + b, 0) / samples.length : samples.at(-1)
     if (valueRef.current) valueRef.current.textContent = typeof value === 'number' ? formatValue(value, props.panel.unit ?? first.entry.unit) : '—'
     if (labelRef.current) labelRef.current.textContent = first ? seriesName(props.panel, first) : '等待采样'
   }), [props])
@@ -140,8 +142,10 @@ export function JsonPanel({ panel }: PanelProps) {
   </div>
 }
 
+function FlamegraphPanel() { return <p className="muted">火焰图面板已注册，等待 profile 数据源。</p> }
+
 export const panelRegistry = new Map<string, ComponentType<PanelProps>>([
-  ['timeseries', TimeSeriesPanel], ['heatmap', HeatmapPanel], ['stat', StatPanel], ['gauge', StatPanel],
-  ['table', TablePanel], ['list', TablePanel], ['bar', AggregatePanel], ['pie', AggregatePanel],
+  ['timeseries', TimeSeriesPanel], ['heatmap', HeatmapPanel], ['stat', StatPanel], ['gauge', AggregatePanel],
+  ['flamegraph', FlamegraphPanel], ['table', TablePanel], ['list', TablePanel], ['bar', AggregatePanel], ['pie', AggregatePanel],
 ])
 export const resolvePanel = (type: string) => panelRegistry.get(type) ?? JsonPanel

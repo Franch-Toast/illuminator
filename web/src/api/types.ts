@@ -1,11 +1,15 @@
 export type PluginState = 'available' | 'loaded' | 'incompatible' | 'failed'
-export type InstanceState = 'running' | 'paused' | 'failed' | 'stalled' | 'creating' | 'removed'
+export type InstanceState = 'discovered' | 'loaded' | 'created' | 'configured' | 'running' | 'paused' | 'stopping' | 'stopped' | 'failed'
+export type InstanceDisplayState = InstanceState | 'stalled' | 'creating' | 'removed'
+export type FeatureState = 'disabled' | 'enabling' | 'enabled' | 'disabling' | 'failed'
+export type Unit = 'percent' | 'count' | 'bytes' | 'seconds' | 'per_second' | (string & {})
 export type OperationState = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 
 export interface PanelQuery {
   metric: string
   labels?: Record<string, string>
   group_by?: string[]
+  exclude_labels?: Record<string, string>
 }
 
 export interface PanelSpec {
@@ -16,12 +20,23 @@ export interface PanelSpec {
   unit?: string
   query: PanelQuery
   options?: Record<string, unknown>
+  hidden?: boolean
+  height?: 'small' | 'medium' | 'large'
+}
+
+export interface SummarySpec {
+  metric: string
+  labels?: Record<string, string>
+  unit?: Unit
+  stat: 'last' | 'max' | 'avg'
+  title?: string
 }
 
 export interface UiSchema {
   version: number
   title: string
   panels: PanelSpec[]
+  summary?: SummarySpec[]
   config_form?: 'auto' | Record<string, unknown>
   order?: number
 }
@@ -92,7 +107,7 @@ export interface Instance {
   stream_id?: number
   version: string
   state: InstanceState
-  desired_state: 'running' | 'paused'
+  desired_state: 'running' | 'paused' | 'stopped'
   applied_revision: number
   desired_revision: number
   priority: number
@@ -131,6 +146,8 @@ export interface ProblemDetails {
   detail?: string
   errors?: Array<{ path: string; message: string }>
   current_revision?: number
+  current?: unknown
+  operation?: Operation
   diff?: Record<string, unknown>
 }
 
@@ -154,3 +171,24 @@ export interface MetricSeries {
 }
 
 export interface MetricsResponse { series: MetricSeries[] }
+
+export interface Feature {
+  id: string
+  plugin_id: string
+  title?: string
+  description?: string
+  group?: string
+  icon?: string
+  order?: number
+  state: FeatureState
+  desired_enabled: boolean
+  availability: { can_enable: boolean; reason_code?: string; message?: string }
+  config: Record<string, unknown>
+  default_config?: Record<string, unknown>
+  revision: number
+  instances: Instance[]
+  config_schema?: unknown
+  ui_schema?: unknown
+  last_error?: { code?: string; message: string } | string | null
+  active_operation?: Operation | null
+}

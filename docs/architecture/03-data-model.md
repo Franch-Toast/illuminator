@@ -20,17 +20,18 @@
 
 ```
 SeriesEntry {
-  u32  series_id;    // 宿主分配，实例内稳定，跨 session 重新分配
+  u32  series_id;    // 宿主分配，进程内单调递增、不复用
+  u32  instance_id;  // 所属实例的 stream_id（= REST 快照里的 stream_id）
   u8   value_type;   // il_value_type
   str  metric;       // 例 "cpu.usage"
-  str  unit;         // 例 "percent" / "bytes" / "count"；可为空
+  str  unit;         // 例 "percent" / "bytes" / "count" / "per_second"；可为空
   [str key, str value] * n_labels   // 已按 key 字典序排序，保证同一逻辑 series 稳定
 }
 ```
 
 - **唯一性键**：`(metric, sorted(labels))`。宿主在 `batch_series` 中做查找，命中则返回已有 id。
 - **分配时机**：只能在 `step()` / `stop()` 的 batch 调用中出现；不允许异步注册。
-- **生命周期**：`series_id` 在实例存活期间不变；实例销毁后 id 归还宿主回收池，同一 id 可能被新实例复用——**前端必须按 `(instance, series_id)` 或会话字典重新绑定**，不能跨 session 缓存 id。
+- **生命周期**：`series_id` 在实例存活期间不变，实例销毁后**不归还、不复用**——进程内单调分配，直到 u32 耗尽（按配额错误处理，见 §2.2）。这样旧 DATA 永远不会落到新 owner 名下；前端仍应按 `(instance_id, series_id)` 绑定，不要跨 session 缓存 id。
 - **单位不参与唯一性**：同一 metric 的 unit 由 `metric_schema_json` 声明一次；若两次声明不一致，第二次返回 `IL_ERR_CONFIG`。
 
 ### 2.2 基数保护
@@ -49,7 +50,7 @@ SeriesEntry {
 
 | 类型 | 语义 | 值编码 | 聚合 | 一期使用方 |
 |------|------|--------|------|-----------|
-| `counter` | 单调累计 | `u64` | 差分→rate，含回绕/重置检测 | `cpu_proc`（jiffies）、`cpu_ebpf`（采样计数） |
+| `counter` | 单调累计 | `u64` | 差分→rate，含回绕/重置检测 | `cpu_proc`（jiffies）；`cpu_ebpf` 属二期 |
 | `gauge` | 瞬时值 | `f64` | last / min / max / avg | `cpu_proc`（占用率）、负载 |
 | `histogram` | 桶计数 | `u64[n_buckets]`，桶边界由 `metric_schema_json` 声明一次 | 逐桶求和合并 | 预留（一期无插件产出） |
 | `event` | 离散点 | `ts + name + (key,value)* + optional f64` | 计数/采样 | 状态变更、丢弃告警 |
@@ -169,9 +170,9 @@ padding：chunk 末尾补 0 到 8 字节边界；chunk_bytes 含 padding
 | 偏移 | 类型 | 字段 | 说明 |
 |------|------|------|------|
 | 0 | `u8[2]` | `magic` | `'I','L'` |
-| 2 | `u8` | `proto_version` | 1 |
+| 2 | `u8` | `proto_version` | **2**（当前生产版本；必须与 HELLO 的 `proto_version` 一致，否则 `protocol_incompatible`） |
 | 3 | `u8` | `type` | 见下表 |
-| 4 | `u32` | `seq` | 单调递增，每连接独立计数，从 0 开始 |
+| 4 | `u32` | `seq` | 单调递增，每连接独立计数，从 1 开始 |
 | 8 | `u32` | `payload_len` | 负载字节数（不含 16 B 头） |
 | 12 | `u32` | `flags` | 见 §6.3 |
 
@@ -192,20 +193,24 @@ padding：chunk 末尾补 0 到 8 字节边界；chunk_bytes 含 padding
 HELLO (server→client)
   u16 proto_version; u16 reserved; u64 session_id; u64 server_time_ns;
   u32 capabilities; u32 heartbeat_ms;                // 默认 heartbeat_ms = 5000
+  // proto_version = 2，与 16 B 帧头 offset 2 的字节必须一致；全部时间戳为 epoch ns
 
 DICT (server→client)
   u32 entry_count;
-  entry[]: u32 series_id; u8 value_type; u8 entry_flags; u16 name_len; name...
-           u16 unit_len; unit...; u16 label_count; (u16 klen; k...; u16 vlen; v...)*
+  entry[]: u32 series_id; u32 instance_id; u8 value_type; u8 entry_flags;
+           u16 name_len; name...; u16 unit_len; unit...;
+           u16 label_count; (u16 klen; k...; u16 vlen; v...)*
+  // instance_id = REST 快照中的 stream_id
   // entry_flags: bit0 = 删除该 series；bit1 = 本帧未发完，后续还有 DICT 帧
-  // 单帧上限 4 MiB，超出按 entry 边界拆分
+  // 单帧上限 4 MiB，超出按 entry 边界拆分；结束帧为 entry_count=0 且 flags=0
 
 DATA (server→client)
   与内存 batch 同构：BatchHeader + Chunk[]（见 §4）
   flags bit0: 本帧包含丢弃样本      bit1: 本帧为最终批
+  时间戳由 L1 统一转换为 epoch ns（见 §5.1）
 
 EVENT (server→client)
-  u8 severity; u8 reserved[3]; u32 instance_id;       // instance_id = 0 表示全局
+  u8 severity; u8 reserved[3]; u32 instance_id;       // instance_id = stream_id；0 表示全局
   u64 ts_ns; u16 code_len; code...; u16 msg_len; msg...
 
 SUBSCRIBE (client→server)
@@ -213,10 +218,10 @@ SUBSCRIBE (client→server)
   u32 metric_count;    (u16 len; metric...)[metric_count];
   u32 cadence_ms;      // 期望推送节奏，最小 100
   u32 max_points;      // 单帧最大点数，默认 2000
-  u64 since_ns;        // 0 = 只订阅未来；非 0 = 先回补 retention 基线
+  u64 since_ns;        // 0 = 只订阅未来；非 0 = 先回补 retention 基线（epoch ns）
 
 RESYNC (server→client)
-  u32 reason;          // 1 = seq 缺口  2 = 发送队列溢出  3 = 字典失效  4 = 实例重启
+  u32 reason;          // 1 = seq 缺口  2 = 发送队列溢出  3 = 字典失效/客户端请求  4 = 实例重启
   u64 last_good_seq;
   u32 dropped_data_frames;
 
@@ -245,7 +250,7 @@ client → server :  SUBSCRIBE（instance_ids, metrics, cadence_ms, max_points, 
 server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  → 之后按 cadence 推送
 ```
 
-- **每连接一个 writer 线程**（server 车道），负责从该连接的有界发送队列取帧并写 socket；
+- **每连接一个 asio strand + 单在途 `async_write`**（server 车道），负责从该连接的有界发送队列取帧并写 socket；同一时刻只有一个在途写，等价于「串行写」但不占独立线程；
 - 同一订阅的多个连接各自独立队列，互不影响；
 - 客户端在收到 HELLO 之前不发任何帧；服务端在收到 SUBSCRIBE 之前不发 DATA（只发 DICT/EVENT）。
 
@@ -277,8 +282,8 @@ server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  �
     4. 收到 RESYNC 后，以 RESYNC.last_good_seq 为准重置期望 seq
 ```
 
-- `seq` 是**每连接**的，不是每订阅的；
-- RESYNC 之后必须重新 `SUBSCRIBE`，服务端不会自动重放（节省内存、语义简单）；
+- `seq` 是**每连接**的，不是每订阅的；只在真正写帧时分配，因此 RESYNC 不会插到旧 DATA 之前；
+- **RESYNC 之后必须重新 `SUBSCRIBE`**（reason 3/4 时服务端会主动推全量 DICT 再等新的 SUBSCRIBE）：完成在途写 → 淘汰并计数待发 DATA → 发 RESYNC → 推全量 DICT（空字典也发 `entry_count=0` 的终帧）→ 收到新 SUBSCRIBE → 回补或进入 live；DICT 同步期间不发 DATA；
 - 前端在 gap 区间画灰底 +「数据缺口」标记，而不是连线。这是 05 前端的强制要求。
 
 ### 7.4 协议不变量
@@ -296,58 +301,56 @@ server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  �
 `GET /api/v1/metrics?instance=&metric=&from=&to=&step=&max_points=`
 
 - 返回 JSON（控制面查询，不走 WS 二进制）；`series` 数组 + `points` 数组；
-- `max_points`（默认 2 000）触发分桶：桶宽 = `(to-from)/max_points`，四舍五入到 `step` 的整数倍；
+- `from`/`to`/`step` 为 epoch 纳秒；`max_points`（默认 2 000，上限 2 000）触发分桶；
 - 每桶输出 `{t, min, max, avg, last, count}`，前端按图表类型选择；
-- 多实例合并：同一 `(metric, labels)` 跨实例时按 `instance` 分组成独立 series，不做隐式求和（求和会让用户误以为在看集群总量）。
+- 多实例合并：同一 `(metric, labels)` 跨实例时按 `instance` 分组成独立 series，不做隐式求和（求和会让用户误以为在看集群总量）；
+- 面板级的 `query.exclude_labels`（如 `{cpu:"total"}`）是**前端过滤**，在 `web/src/panels/model.ts` 生效；`/metrics` 当前没有同名查询参数，默认行为不变。
 
 ## 9. 未覆盖与待验证
 
-- **V8（待验证）**：`batch_commit` 到大 Aggregator 的交接路径是否需要在 worker 内做批合并（当前设计是一次 commit 一次消费），需要在 M3 用 100 实例 × 1 Hz 实测 CPU 占用。
+- **V8（待验证）**：`batch_commit` 到大 Aggregator 的交接路径是否需要在 worker 内做批合并（当前设计是一次 commit 一次消费）；已做 100 实例 × 1 Hz + 50 WS 短压测（0.305 核 / 32.5 MiB / 丢弃 0），更长时间未测。
 - 未覆盖：L2 的时序对齐策略（不同实例采样相位不同）——一期按各自时间戳返回，不做重采样。
 - 未覆盖：event 的 interned 字符串表（一期事件量极低，直接传 UTF-8）。
 - profile 的符号化链路完全未设计（一期不做）。
 
-## 实现状态（2026-11-26）
+## 实现状态（2026-11-28）
 
-> 口径：`//src/data` 已实现并有单测（`//src/data:data_test`，8 个用例）；WS 服务端与查询接口属 `src/server`，不存在，因此本文第 6–8 章只有协议定义与前端解析侧实现。
+> 口径：`//src/data`、`//src/server/ws`、`//src/server:server` 与前端解码器均已实现；WS 协议版本为 **v2**（`web/src/ws/protocol.ts` 保留 v1 分支仅用于 fixture 回归）。本文第 6–8 章以服务端实际编码为准。
 
 ### 已实现
 
 | 文档章节 | 实现 | 位置 / 目标 |
 |----------|------|-------------|
-| §2.1 Series 字典 | `SeriesRegistry` + per-instance `Instance`；`(metric, sorted(labels))` 唯一化、`snapshot()` 不可变字典快照 | `src/data/series_registry.h:35-70` |
-| §2.2 基数保护 | `Limits{max_series_per_instance=20000, max_series_total=200000}`；超限返回 `IL_ERR_QUOTA` 并计 `series_overflow` | `src/data/series_registry.h:39-41`、`:63`；`src/data/batch_builder.cc`（`series()` 内计数） |
-| §3 counter | 差分 + 回退即重置（`CounterRate{rate, reset}`） | `src/data/aggregator.h:12-15`、`:77` |
-| §3 gauge | L1 保留 last + 窗口 `min/max/avg/sum/last` | `src/data/aggregator.h:17-32` |
-| §3 histogram | 桶计数合并（累计桶） | `src/data/aggregator.h:43`、`codec.cc` 的 `valid_value` |
-| §4 Batch 布局 | 32 B `BatchHeader` + 16 B `ChunkHeader`，小端、8 字节对齐、`delta_u32_us` / `abs_u64_ns` 两种时间编码，`encode`/`decode` 双向 | `src/data/codec.h:12-24`、`src/data/codec.cc` |
-| §4.3 容量换算 | 单步预算 64 KiB、实例未消费批次上限 4 MiB、retention 600 点、rollup 窗口 `[1, 10, 60]` | `src/core/budget.h:11-14`、`src/core/backpressure.h:15`、`src/data/retention.h:16`、`src/data/aggregator.h:51` |
-| §5 L1 环形缓冲 | `Retention<Point>` 单写者环形缓冲，按 `ts` 区间读 | `src/data/retention.h:12-40` |
-| §5 L1 聚合入口 | `Aggregator::consume(batch)` / `advance(now)` / `rollups(...)` | `src/data/aggregator.h:61-73` |
-| §5 L2 降采样 | `Downsampler::sample(points, from, to, step_ns, max_points=2000)` 按桶输出 | `src/data/downsampler.h:9-15` |
-| §6 WS 帧协议 | 16 B 帧头 + 8 种帧类型的**解析与编码**（前端侧） | `web/src/ws/protocol.ts`、`web/src/ws/sequence.ts` |
-| §7.3 缺口检测 | 前端 `Sequence` 类：期望 seq、gap 判定、RESYNC 后重设基线 | `web/src/ws/sequence.ts:1-24` |
+| §2.1 Series 字典 | `SeriesRegistry` + per-instance `Instance`；`(metric, sorted(labels))` 唯一化；条目含 `instance`（stream_id）；`next_id` 进程内单调，u32 耗尽返回配额错误 | `src/data/series_registry.h:26-50`、`src/data/series_registry.cc:157-179` |
+| §2.2 基数保护 | `Limits{max_series_per_instance=20000, max_series_total=200000}`；超限返回 `IL_ERR_QUOTA` 并计 `series_overflow` | `src/data/series_registry.h:39-41`、`:63`；`src/data/batch_builder.cc` |
+| §3 counter / gauge / histogram | 差分 + 回退即重置；L1 保留 last + 窗口 `min/max/avg/sum/last`；histogram 逐桶合并 | `src/data/aggregator.h:12-43`、`:77`；`src/data/codec.cc` |
+| §4 Batch 布局 | 32 B `BatchHeader` + 16 B `ChunkHeader`，小端、8 字节对齐，`delta_u32_us` / `abs_u64_ns` 两种时间编码 | `src/data/codec.h:12-24`、`src/data/codec.cc` |
+| §5 L1 聚合与时间域 | `Aggregator::consume` 单写者消费；monotonic → epoch 用单锚点转换（`epoch_anchor_ns`/`steady_anchor_ns`），`delta_us` 只改基准、absolute 重写时间数组 | `src/data/aggregator.h:52-53`、`:79-90`；`src/data/aggregator.cc:75-90`、`:141` |
+| §5 L2 查询降采样 | `Downsampler::sample(...)` 按桶输出，`GET /api/v1/metrics` 已接线 | `src/data/downsampler.h:9-15`；`src/cli/runtime.cc:1004-1064` |
+| §6 WS 帧协议 v2 | 16 B 头（offset2=2）、HELLO(v2)、DICT（含 `instance_id`）、DATA、EVENT、RESYNC、PING/PONG 的编码与解析 | `src/server/ws/frames.cc`、`src/server/ws/frames.h:34-55` |
+| §6.2 DICT 分批 | 单帧按 entry 边界拆分，`entry_flags` bit1 表示还有后续；空字典发 `entry_count=0` 终帧 | `src/server/ws/session.cc:234-252` |
+| §7.1 连接建立 | HELLO → 全量 DICT → 等 SUBSCRIBE → 回补/live；每连接 strand + 单 `async_write` | `src/server/ws/session.cc:96-106`、`:399-420` |
+| §7.2 慢订阅者 | 连接有界队列（`ws_queue_bytes`/`ws_queue_frames`），队列满丢最旧 DATA 并置 RESYNC；控制帧不丢 | `src/server/ws/session.h:6-26`、`src/server/ws/session.cc:182-231` |
+| §7.3 缺口与 RESYNC | 前端 `Sequence` 期望值、gap 判定；服务端 reason 3/4 后主动推全量 DICT 再等新 SUBSCRIBE | `web/src/ws/sequence.ts`、`src/server/ws/session.cc:375-392` |
+| §8 查询接口 | JSON 返回、按 instance 分组、`max_points` 分桶 | `src/cli/runtime.cc:1004-1064` |
 
-### 未实现
+### 未实现 / 未验证
 
-| 条目 | 归属 | 阻塞原因 |
-|------|------|----------|
-| §3.4 event 的 chunk 编码 | 待 M5 / 一期非目标 | Codec 只编码 `kind=1`（metrics）；诊断事件目前走 `notify()` → `HostServices::notify` → 宿主 Hook，不进数据面（`src/plugin/host_services.cc:74-90`） |
-| §3.5 profile 编码 | 一期非目标 | 无 `batch_append_profile`，`IL_CAP_PROFILE` 置位只告警（`src/plugin/loader.cc` 内 `IL_LOG_WARN`） |
+| 条目 | 归属 | 说明 |
+|------|------|------|
+| §3.4 event 的 chunk 编码 | 一期非目标 | Codec 只编码 `kind=1`（metrics）；状态变更与诊断走 WS EVENT 帧，不进 batch |
+| §3.5 profile 编码 | 一期非目标 | 无 `batch_append_profile`；前端只有面板类型占位与回落 |
 | §5 L3 持久化 | 一期非目标 | 无 sink 实现 |
-| §5.1 窗口对齐与 retention 写入路径 | 待 M4 | `Aggregator` 具备 `consume`/`advance`/`rollups`，但没有生产调用方把 `batch_commit` 接到它（无 server/cli 接线） |
-| §5.1 断线 `since_ns` 回补 | 待 M5 | 依赖 WS 服务端 |
-| §6 WS 服务端封帧（DICT/DATA/EVENT/RESYNC 发送） | 待 M5 | `src/server` 不存在 |
-| §7.1–7.2 订阅、发送队列、慢订阅者淘汰 | 待 M5 | 同上 |
-| §8 `GET /metrics` 与多实例合并 | 待 M5 | `src/server` 不存在；分桶能力由 `Downsampler` 提供 |
-| **V7（峰值内存）** | 未实测 | 需在 `batch_begin` + `batch_series` + 事件混写场景下测量 |
-| **V8（交接成本）** | 未实测 | 需 100 实例 × 1 Hz 实测 |
+| §7.1 `since_ns` 回补 | 待验证 | 协议与 `Hub` 有界历史已接；跨 run 历史不支持 |
+| `/metrics` 的 `exclude_labels` | 前端生效 | 服务端没有该查询参数，面板过滤只在 `web/src/panels/model.ts` 完成 |
+| **V7（峰值内存）/ V8（交接成本）** | 未实测 | 仅做 100 实例 × 1 Hz + 50 WS 短压测（0.305 核 / 32.5 MiB / 丢弃 0） |
 
 ### 与文档不一致的实现选择
 
 | 项 | 文档 | 实现 | 收口方 |
 |----|------|------|--------|
-| 提交路径的复制 | §1「零拷贝：数据写在宿主预分配 arena，提交时只转移指针」 | slab 内先有**暂存列**（`timestamps`/`values`/`chunks`），`commit` 时由 `Codec::encode` 编码进 slab 的 `wire` 区——写入期存在一次「暂存列 → wire 区」的复制，零拷贝只在提交后成立 | data 层；若后续要消除复制，需要改成边写边编码 |
-| BatchHeader `kind` | §4.1 定义 `1=metrics 2=events 3=profiles` | 编码固定写 `kMetrics=1`，解码也要求等于 1，其他值被拒 | 与上一条同因；event 走 notify 路径后暂不需要 |
-| 五种值类型的编码覆盖 | §3 表列出 counter/gauge/histogram/event/profile 五种编码 | `Codec` 只支持 counter/gauge/histogram 三类 chunk（`valid_value`）；event 与 profile 无 chunk 编码 | 同上 |
-| 背压限额唯一来源 | §4.3 用 `backpressure.max_bytes` | `BackpressureLimits::max_bytes` 默认 4 MiB，与文档一致；但全局键名为 `max_global_bytes`（文档 §6 章在 01 中叫 `max_in_flight_bytes`） | 配置 schema 以 04 §5.1 为准 |
+| 提交路径的复制 | §1「零拷贝：数据写在宿主预分配 arena，提交时只转移指针」 | slab 内先有暂存列，`commit` 时由 `Codec::encode` 编码进 wire 区——写入期有一次「暂存列 → wire 区」复制，零拷贝只在提交后成立 | data 层；消除复制需改成边写边编码 |
+| BatchHeader `kind` | §4.1 定义 `1=metrics 2=events 3=profiles` | 编码固定写 `kMetrics=1`，解码要求等于 1 | 与上一条同因；event 走 EVENT 帧 |
+| WS 版本默认值 | 旧文档写 `proto_version=1` | 生产只发/收 v2；v1 仅 decoder fixture 回归 | 文档已改（§6.1） |
+| `series_id` 复用 | 旧文档写「实例销毁后 id 归还回收池、可能复用」 | 进程内单调不复用，u32 耗尽按配额错误 | 文档已改（§2.1） |
+| `exclude_labels` 的位置 | 最终方案写「`/metrics` 同步支持同名参数」 | 仅前端 panel 层过滤，服务端未实现参数 | 文档按实现记录；是否补服务端参数待裁决 |

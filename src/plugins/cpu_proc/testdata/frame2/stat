@@ -1,0 +1,8 @@
+cpu  120 10 60 860 30 5 10 5 5 2
+cpu0 70 5 35 430 15 2 5 3 3 1
+cpu1 50 5 25 430 15 3 5 2 2 1
+intr 1060 2 3 4 5
+ctxt 2200
+processes 110
+procs_running 3
+procs_blocked 0

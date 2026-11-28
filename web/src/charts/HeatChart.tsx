@@ -1,11 +1,11 @@
 import { useEffect, useRef } from 'react'
 import { init, use } from 'echarts/core'
-import { BarChart, HeatmapChart, PieChart } from 'echarts/charts'
+import { BarChart, GaugeChart, HeatmapChart, PieChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, VisualMapComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { ChartReader } from './TimeChart'
 
-use([BarChart, HeatmapChart, PieChart, GridComponent, TooltipComponent, VisualMapComponent, CanvasRenderer])
+use([GaugeChart, BarChart, GaugeChart, HeatmapChart, PieChart, GridComponent, TooltipComponent, VisualMapComponent, CanvasRenderer])
 
 export interface HeatData {
   names: string[]
@@ -17,7 +17,7 @@ export interface HeatData {
 export interface AggregateData { names: string[]; values: number[] }
 
 export default function HeatChart({ read, theme, type = 'heatmap' }: {
-  read: ChartReader<HeatData | AggregateData>; theme: string; type?: 'heatmap' | 'bar' | 'pie'
+  read: ChartReader<HeatData | AggregateData>; theme: string; type?: 'heatmap' | 'bar' | 'pie' | 'gauge'
 }) {
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -43,6 +43,8 @@ export default function HeatChart({ read, theme, type = 'heatmap' }: {
             textStyle: { color: axis }, inRange: { color: [color('--heat-low'), palette[0], palette[1]] } },
           series: [{ type: 'heatmap', data: data.values, progressive: 1000 }],
         })
+      } else if (type === 'gauge' && !('times' in data)) {
+        chart.setOption({ ...common, series: [{ type: 'gauge', min: 0, max: 100, radius: '85%', progress: { show: true }, axisLabel: { color: axis }, detail: { color: axis, formatter: '{value}%' }, data: data.values.length ? [{ name: data.names[0], value: Math.round(data.values[0] * 100) / 100 }] : [] }] })
       } else if (type === 'pie' && !('times' in data)) {
         chart.setOption({ ...common, series: [{ type: 'pie', radius: ['38%', '70%'],
           label: { color: axis }, data: data.names.map((name, index) => ({ name, value: data.values[index] })) }] })

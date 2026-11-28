@@ -1,82 +1,103 @@
 import type { Chunk, SeriesEntry } from './protocol'
 
 export interface Point { time: number; value: number | number[] | null }
-export interface Series { entry: SeriesEntry; points: Point[] }
 export interface Gap { from?: number; to?: number }
+export interface Series { entry: SeriesEntry; points: Point[]; gaps?: Gap[] }
+const labelsKey = (labels: Record<string, string>) => JSON.stringify(Object.entries(labels).sort(([a], [b]) => a.localeCompare(b)))
+export const ownerKey = (entry: SeriesEntry) => JSON.stringify([entry.instanceId, entry.metric, entry.type, labelsKey(entry.labels)])
 
 export class StreamPoints {
   private series = new Map<number, Series>()
   private listeners = new Set<() => void>()
-  private gaps: Gap[] = []
-  private lastTime?: number
-  private offset = 0
+  private watermarks = new Map<number, bigint>()
+  private pendingGap = false
+  private clockNs = 0n
+  private clockAt = 0
+  private readonlyMode = false
 
-  clock(serverTime: bigint) {
-    const seconds = Number(serverTime / 1000n) / 1e6
-    this.offset = seconds < 1_000_000_000 ? Date.now() / 1000 - seconds : 0
-  }
-
-  listen(listener: () => void) {
-    this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
-  }
-
+  clock(serverTime: bigint) { if (this.readonlyMode) return; this.clockNs = serverTime; this.clockAt = performance.now() }
+  now() { return this.clockNs ? Number(this.clockNs / 1000n) / 1e6 + (performance.now() - this.clockAt) / 1000 : Date.now() / 1000 }
+  listen(listener: () => void) { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   gap() {
-    if (this.gaps.at(-1)?.to === undefined && this.gaps.length) return
-    this.gaps = [...this.gaps.slice(-19), { from: this.lastTime }]
-    this.notify()
-  }
-
-  clear() {
-    this.series.clear()
-    this.gaps = []
-    this.lastTime = undefined
-    this.notify()
-  }
-
-  bind(entry: SeriesEntry) {
-    const existing = this.series.get(entry.id)
-    if (!existing) return
-    if (existing.entry.metric !== entry.metric || existing.entry.type !== entry.type ||
-      JSON.stringify(existing.entry.labels) !== JSON.stringify(entry.labels)) {
-      this.remove(entry.id)
-    } else {
-      existing.entry = entry
+    if (this.readonlyMode) return
+    this.pendingGap = true
+    for (const series of this.series.values()) {
+      series.gaps ??= []
+      if (series.gaps.length && series.gaps.at(-1)?.to === undefined) continue
+      series.gaps = [...series.gaps.slice(-19), { from: series.points.at(-1)?.time }]
     }
+    this.notify()
   }
-
-  remove(id: number) {
+  // Explicit reset only; never used for a local subscription change.
+  clear() { if (this.readonlyMode) return; this.series.clear(); this.watermarks.clear(); this.pendingGap = false; this.notify() }
+  resetWatermarks() { if (this.readonlyMode) return; this.watermarks.clear() }
+  bind(entry: SeriesEntry) {
+    if (this.readonlyMode) return
+    const existing = this.series.get(entry.id)
+    if (existing && ownerKey(existing.entry) !== ownerKey(entry)) this.remove(entry.id)
+    else if (existing) existing.entry = entry
+  }
+  remove(id: number, expected?: SeriesEntry) {
+    if (this.readonlyMode) return
+    const existing = this.series.get(id)
+    if (expected && existing && ownerKey(existing.entry) !== ownerKey(expected)) return
+    this.watermarks.delete(id)
     if (this.series.delete(id)) this.notify()
   }
-
-  snapshot() { return { series: [...this.series.values()], gaps: this.gaps } }
-
+  snapshot(instanceIds?: number[]) {
+    const series = [...this.series.values()].filter((line) => !instanceIds || instanceIds.includes(line.entry.instanceId ?? 0))
+    const gaps = series.flatMap((line) => line.gaps ?? [])
+    if (!gaps.length && this.pendingGap) gaps.push({})
+    return { series, gaps }
+  }
+  watermark(instanceIds: number[], metrics: string[], dictionary: ReadonlyMap<number, SeriesEntry>) {
+    const selected = [...dictionary.values()].filter((entry) => instanceIds.includes(entry.instanceId ?? 0) && (!metrics.length || metrics.includes(entry.metric)))
+    if (!selected.length) return 0n
+    return selected.reduce((min, entry) => {
+      const value = this.watermarks.get(entry.id) ?? 0n
+      return value < min ? value : min
+    }, this.watermarks.get(selected[0].id) ?? 0n)
+  }
+  freeze(instanceIds: number[]) {
+    const result = new StreamPoints()
+    const snapshot = this.snapshot(instanceIds)
+    for (const line of snapshot.series.slice(0, 128)) {
+      const clone = structuredClone({ ...line, points: line.points.slice(-2000) })
+      for (const point of clone.points) { if (Array.isArray(point.value)) Object.freeze(point.value); Object.freeze(point) }
+      Object.freeze(clone.points); Object.freeze(clone.entry.labels); Object.freeze(clone.entry)
+      if (clone.gaps) { clone.gaps.forEach(Object.freeze); Object.freeze(clone.gaps) }
+      Object.freeze(clone)
+      result.series.set(clone.entry.id, clone)
+    }
+    result.clockNs = this.clockNs; result.clockAt = this.clockAt; result.readonlyMode = true
+    return result
+  }
   append(chunks: Chunk[], dictionary: ReadonlyMap<number, SeriesEntry>) {
-    let firstNewTime = Infinity
+    if (this.readonlyMode) return
     for (const chunk of chunks) {
       const entry = dictionary.get(chunk.id)
-      if (!entry) continue
-      const points = this.series.get(chunk.id)?.points ?? []
+      if (!entry || entry.deleted) continue
+      this.bind(entry)
+      const line = this.series.get(chunk.id) ?? { entry, points: [], gaps: this.pendingGap ? [{}] : [] }
+      const watermark = this.watermarks.get(chunk.id) ?? 0n
+      let firstNewTime: number | undefined
       for (let index = 0; index < chunk.timestamps.length; index++) {
-        const time = chunk.timestamps[index] + this.offset
-        if (time <= (points.at(-1)?.time ?? -Infinity)) continue
-        firstNewTime = Math.min(firstNewTime, time)
-        this.lastTime = Math.max(this.lastTime ?? time, time)
+        const time = chunk.timestamps[index]
+        if (time <= (line.points.at(-1)?.time ?? -Infinity) || time < Number(watermark / 1000n) / 1e6) continue
+        firstNewTime ??= time
         const buckets = chunk.bucketCount
-        const value = buckets
-          ? Array.from(chunk.values.subarray(index * buckets, (index + 1) * buckets))
-          : Number.isFinite(chunk.values[index]) ? chunk.values[index] : null
-        points.push({ time, value })
+        const value = buckets ? Array.from(chunk.values.subarray(index * buckets, (index + 1) * buckets)) : Number.isFinite(chunk.values[index]) ? chunk.values[index] : null
+        line.points.push({ time, value })
       }
-      if (points.length > 2000) points.splice(0, points.length - 2000)
-      this.series.set(chunk.id, { entry, points })
+      if (line.points.length > 2000) line.points.splice(0, line.points.length - 2000)
+      const gap = line.gaps?.at(-1)
+      if (gap && gap.to === undefined && firstNewTime !== undefined) gap.to = firstNewTime
+      this.series.set(chunk.id, line)
+      if (chunk.lastNs > watermark) this.watermarks.set(chunk.id, chunk.lastNs)
     }
-    const latestGap = this.gaps.at(-1)
-    if (latestGap && latestGap.to === undefined && firstNewTime < Infinity) {
-      latestGap.to = firstNewTime
-    }
+    while (this.series.size > 512) this.remove(this.series.keys().next().value!)
+    this.pendingGap = false
     this.notify()
   }
-
   private notify() { this.listeners.forEach((listener) => listener()) }
 }

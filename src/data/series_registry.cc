@@ -20,13 +20,10 @@ auto by_id(const SeriesRegistry::Dictionary& entries, uint32_t id) {
 }  // namespace
 
 struct SeriesRegistry::State {
-    explicit State(Limits limits) : limits(limits) {
-        free_ids.reserve(limits.max_series_total);
-    }
+    explicit State(Limits limits) : limits(limits) {}
 
     Limits limits;
     std::mutex mutex;
-    std::vector<uint32_t> free_ids;
     uint64_t next_id = 1;
     std::atomic<uint32_t> live{0};
 };
@@ -41,8 +38,6 @@ SeriesRegistry::Instance::Instance(std::shared_ptr<State> state, uint32_t id,
 
 SeriesRegistry::Instance::~Instance() {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    for (const auto& entry : *entries_)
-        state_->free_ids.push_back(entry->id);
     state_->live.fetch_sub(entries_->size());
 }
 
@@ -159,14 +154,13 @@ core::Status SeriesRegistry::Instance::series(il_str metric, const il_str* keys,
         state_->live.load() >= state_->limits.max_series_total;
     global_limit_reached_.store(global_full);
     if (current->size() >= state_->limits.max_series_per_instance ||
-        global_full) {
+        global_full || state_->next_id > UINT32_MAX) {
         overflow_.fetch_add(1);
         return Status::Error(StatusCode::kQuota, global_full
                                                      ? "global series limit"
                                                      : "instance series limit");
     }
-    const uint32_t new_id =
-        state_->free_ids.empty() ? state_->next_id : state_->free_ids.back();
+    const uint32_t new_id = static_cast<uint32_t>(state_->next_id);
     auto entry = std::make_shared<SeriesEntry>();
     entry->id = new_id;
     entry->instance = id_;
@@ -181,11 +175,7 @@ core::Status SeriesRegistry::Instance::series(il_str metric, const il_str* keys,
 
     auto next = std::make_shared<Dictionary>(*current);
     next->insert(by_id(*next, new_id), std::move(entry));
-    if (state_->free_ids.empty()) {
-        ++state_->next_id;
-    } else {
-        state_->free_ids.pop_back();
-    }
+    ++state_->next_id;
     state_->live.fetch_add(1);
     std::atomic_store_explicit(
         &entries_, std::shared_ptr<const Dictionary>(std::move(next)),

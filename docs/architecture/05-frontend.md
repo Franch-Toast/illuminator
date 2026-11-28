@@ -3,7 +3,7 @@
 > 读者：实现 `web/` 的前端工程师、写插件 `ui_schema_json` 的插件作者。
 > 前置：[03-data-model.md](03-data-model.md)（WS 帧与字典）、[04-control-plane.md](04-control-plane.md)（REST 与 operation）。
 > 技术栈：React 18 + Vite + TypeScript + Tailwind v4；图表 uPlot + ECharts；状态 zustand + @tanstack/react-query。
-> UI 基元为**手写实现**（`web/src/components/ui/primitives.tsx`），不引入 shadcn/ui、Radix 等运行时组件依赖。
+> UI 用 **shadcn/ui（new-york 风格）组件源码 + Radix**（`radix-ui@1.8.1`），组件落在 `web/src/components/ui/`，不跑 shadcn CLI。
 
 ## 1. 设计目标
 
@@ -12,7 +12,7 @@
 | 插件持续新增不需改前端代码 | 面板由 `ui_schema_json` 声明，`panelRegistry` 按 `type` 分发 |
 | 旧前端打开新插件不白屏 | 未知 `type` 回落为 `JsonPanel`（只读展示），不抛错 |
 | 高频曲线不卡主线程 | 二进制解码在 Web Worker，主线程只做渲染 |
-| 布局可扩展且不覆盖用户手工调整 | 新面板追加到栅格尾部；用户布局存 localStorage（**持久化未实现**，当前为内存态） |
+| 布局可扩展且不覆盖用户手工调整 | 新面板追加到栅格尾部；用户布局按 featureId 存 localStorage（v2，见 §10） |
 | 配置修改有确定闭环 | 表单 → PATCH（带 revision）→ 202 → 轮询/事件 → 成功清脏 |
 
 一期**不做**：前端 ESM 视图插件热挂载（运行时加载第三方 JS 包）、火焰图、树形拓扑编辑、多用户协作。
@@ -28,15 +28,16 @@ web/
 ├── tsconfig.json
 └── src/
     ├── main.tsx
-    ├── app/                 # 路由、布局壳、主题
-    ├── api/                 # REST 客户端、类型定义（由 OpenAPI-ish 手写维护）
-    ├── ws/                  # 连接、帧解析调度、重连
+    ├── app/                 # AppShell、TopBar、FeatureSidebar、OverviewPage、FeaturePage、SettingsSheet、queries
+    ├── api/                 # REST 客户端、类型定义、mock
+    ├── ws/                  # 连接、帧解析、订阅协调、points、sequence
     ├── workers/             # decode.worker.ts（二进制解码）
-    ├── state/               # zustand stores
-    ├── panels/              # panelRegistry + 各类型面板实现
-    ├── charts/              # uPlot 与 ECharts 封装
+    ├── state/               # zustand stores（布局持久化）
+    ├── panels/              # panelRegistry + 各类型面板实现 + PanelBoundary
+    ├── charts/              # uPlot（TimeChart）与 ECharts（HeatChart：热力/仪表/柱/饼）
     ├── forms/               # schema → 表单（react-hook-form + zod）
-    └── components/ui/       # 手写 UI 基元（primitives.tsx），无 shadcn/Radix 依赖
+    ├── lib/                 # formatValue 等工具
+    └── components/ui/       # shadcn 风格组件（Button/Input/Card/Badge 等）+ Radix
 ```
 
 > Tailwind v4 用 CSS-first 配置：入口 `web/src/app/style.css` 里的 `@import "tailwindcss"`，主题变量写在 `:root`，**不存在** `tailwind.config.ts`。
@@ -58,30 +59,31 @@ cd web && pnpm test        # vitest
 bazel build //web:dist
 ```
 
-> **待验证 V2**：`genrule` 内 `pnpm install` 需要网络，Bazel sandbox 默认禁网，需 `tags = ["no-sandbox", "requires-network"]`；容器内 registry 与 pnpm store 缓存的可重复性尚未实测，M0 做 spike。
+> **V2（部分落地，仍非 hermetic）**：`genrule` 内 `pnpm install` 需要网络，已按 `tags = ["no-sandbox", "requires-network"]` 配置；容器内 registry 与 pnpm store 缓存的可重复性仍未实测，无网 CI 用 `web_assets_stub`。
 
 ## 3. 布局
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ 顶栏：logo · 全局状态徽标(●ok/●degraded/●down) · 实例选择 · 时间范围 · 主题 │
+│ 顶栏：logo · 全局状态徽标(●ok/●degraded/●down) · 时间范围 · 主题           │
 ├──────────────┬─────────────────────────────────────────────────────────────┤
-│ 插件目录      │  主区：12 列栅格                                             │
-│ (左栏 240px) │  ┌───────────────┬───────────────┐                          │
+│ 功能栏        │  概览页：健康卡 / 功能卡(sparkline) / 事件流                 │
+│ (左栏 240px) │  ─────────────────────────────────────────────────────────  │
+│ [x] CPU      │  功能页：12 列栅格                                           │
+│ [ ] eBPF ⋯   │  ┌───────────────┬───────────────┐                          │
 │              │  │ 面板 A span=6 │ 面板 B span=6 │                          │
-│ ▸ 已加载      │  ├───────┬───────┴───────┬───────┤                          │
-│   cpu_proc ● │  │ C s=3 │ D s=6         │ E s=3 │                          │
-│   cpu_ebpf ○ │  └───────┴───────────────┴───────┘                          │
-│ ▸ 可用        │                                                             │
-│ ▸ 不兼容(1)   │  [实例详情抽屉：配置表单 / 运行统计 / 事件流]                │
-│ ▸ 失败(1)     │                                                             │
+│ 勾选=启用     │  ├───────┬───────┴───────┬───────┤                          │
+│ 点击=进入     │  │ C s=3 │ D s=6         │ E s=3 │                          │
+│              │  └───────┴───────────────┴───────┘                          │
+│              │  [设置面板：配置表单 / 运行统计 / 事件流]                    │
 └──────────────┴─────────────────────────────────────────────────────────────┘
 ```
 
-- **顶栏**：连接状态（WS 已连/断开/重连中）、全局 `health`、当前实例过滤、全局时间范围（默认最近 10 分钟）；
-- **插件目录**：按 §6 的四态分组；点击条目 → 展开该插件的实例列表；实例行显示状态点（running/paused/failed/stalled）；
-- **主区**：12 列栅格，`span` 取值 1–12；移动端（< 768px）退化为单列，`span` 被忽略；
-- **抽屉**：实例详情含配置表单、统计（`step_us_ewma`、`dropped_*`、`series_count`）、最近事件。
+- **顶栏**：连接状态（WS 已连/断开/重连中）、全局 `health`、时间范围、主题；
+- **左侧功能栏**：`/features` 列表，勾选开关与导航分离（勾选=启用/停用功能，点击=进入功能页）；
+- **概览页**：健康卡、功能卡（含 sparkline 迷你趋势）、事件流；首屏默认进入；
+- **功能页**：按 `ui_schema` 渲染分区与 `PanelGrid`，支持可定制布局（span/order/hidden/height）；
+- **设置面板**：`FeatureSettingsSheet` 提供配置表单、统计（`step_us_ewma`、`dropped_*`、`series_count`）与最近事件。
 
 ## 4. `ui_schema` 面板协议
 
@@ -91,11 +93,18 @@ bazel build //web:dist
 {
   "version": 1,
   "title": "CPU",
+  "group": "System",
+  "icon": "cpu",
+  "order": 10,
+  "summary": [
+    { "metric": "cpu.usage", "labels": { "cpu": "total" }, "unit": "percent", "stat": "last", "title": "CPU usage" },
+    { "metric": "system.load1", "unit": "count", "stat": "last", "title": "Load 1m" }
+  ],
   "panels": [
     {
       "id": "cpu.total",
       "type": "timeseries",
-      "title": "CPU 总占用",
+      "title": "Total CPU usage",
       "span": 6,
       "unit": "percent",
       "query": { "metric": "cpu.usage", "labels": { "cpu": "total" } },
@@ -104,28 +113,22 @@ bazel build //web:dist
     {
       "id": "cpu.per",
       "type": "heatmap",
-      "title": "每核占用",
+      "title": "Per CPU usage",
       "span": 6,
-      "query": { "metric": "cpu.usage", "group_by": ["cpu"] },
-      "options": { "max_series": 128 }
+      "unit": "percent",
+      "query": { "metric": "cpu.usage", "group_by": ["cpu"], "exclude_labels": { "cpu": "total" } },
+      "options": { "y_min": 0, "y_max": 100, "max_series": 128 }
     },
     {
-      "id": "cpu.load",
+      "id": "load1",
       "type": "stat",
       "title": "Load 1m",
       "span": 3,
+      "unit": "count",
       "query": { "metric": "system.load1" }
-    },
-    {
-      "id": "cpu.raw",
-      "type": "table",
-      "title": "原始指标",
-      "span": 3,
-      "query": { "metric": "*" }
     }
   ],
-  "config_form": "auto",
-  "order": 10
+  "config_form": "auto"
 }
 ```
 
@@ -136,13 +139,15 @@ bazel build //web:dist
 | `panels[].type` | string | 是 | 见 §5 注册表；未知类型回落 |
 | `panels[].title` | string | 是 | 面板标题，支持 i18n key（`i18n:cpu.total`） |
 | `panels[].span` | int 1–12 | 是 | 栅格宽度 |
-| `panels[].unit` | string | 否 | `percent` / `bytes` / `count` / `seconds`；影响坐标轴与格式化 |
+| `panels[].unit` | string | 否 | `percent` / `bytes` / `count` / `seconds` / `per_second`；影响坐标轴与格式化（`per_second` → `/s`） |
 | `panels[].query.metric` | string | 是 | 指标名，支持 `*` 通配（仅 `table`/`list` 类型） |
 | `panels[].query.labels` | object | 否 | 精确匹配的标签 |
 | `panels[].query.group_by` | string[] | 否 | 按标签分组，生成多条 series |
+| `panels[].query.exclude_labels` | object | 否 | 前端通用过滤：标签键值完全相等的 series 不入选（如 `{cpu:"total"}` 从每核热力图排除总量） |
 | `panels[].options` | object | 否 | 类型专属；未知键忽略 |
+| `summary[]` | array | 否 | 概览页摘要项：`{metric, labels?, unit, stat:"last"\|"max"\|"avg", title?}`；显式优先，缺省从 `stat` 面板派生，最多 4 项 |
 | `config_form` | `"auto"` \| object | 否 | `auto` = 由 `config_schema_json` 生成表单；object = 自定义字段顺序/分组/帮助文本 |
-| `order` | int | 否 | 插件目录中的排序权重，默认 100 |
+| `group` / `icon` / `order` | string/string/int | 否 | 功能栏分组、图标与排序；可被 `illuminator.yaml` 的 `features:` 覆盖 |
 
 约束：
 
@@ -156,17 +161,14 @@ bazel build //web:dist
 type PanelProps = { panel: PanelSpec; instanceId: string; timeRange: TimeRange };
 type PanelComponent = React.ComponentType<PanelProps>;
 
-const panelRegistry: Record<string, PanelComponent> = {
-  timeseries: TimeSeriesPanel,
-  heatmap:    HeatmapPanel,
-  stat:       StatPanel,
-  table:      TablePanel,
-  list:       ListPanel,
-  gauge:      StatPanel,      // 别名
-};
+const panelRegistry = new Map<string, PanelComponent>([
+  ['timeseries', TimeSeriesPanel], ['heatmap', HeatmapPanel], ['stat', StatPanel],
+  ['gauge', AggregatePanel], ['bar', AggregatePanel], ['pie', AggregatePanel],
+  ['table', TablePanel], ['list', TablePanel], ['flamegraph', FlamegraphPanel],
+]);
 
 export function resolvePanel(type: string): PanelComponent {
-  return panelRegistry[type] ?? JsonPanel;   // 未知类型 → 只读 JSON 回落
+  return panelRegistry.get(type) ?? JsonPanel;   // 未知类型 → 只读 JSON 回落
 }
 ```
 
@@ -183,11 +185,11 @@ export function resolvePanel(type: string): PanelComponent {
 
 | 场景 | 库 | 理由 |
 |------|----|------|
-| 高频时序（≤ 2 000 点/图，1 Hz 刷新） | **uPlot** | Canvas 2D、包体 ~40 KB、每帧重绘开销低 |
-| 热力图（per-CPU） | **ECharts** | 内置 `heatmap` 轴/色带，uPlot 需手写 |
-| 聚合视图、饼/柱/统计分布 | **ECharts** | 现成图形类型 |
+| 高频时序（≤ 2 000 点/图，1 Hz 刷新） | **uPlot** | Canvas 2D、包体小、每帧重绘开销低 |
+| 热力图（per-CPU） | **ECharts** | 内置 `heatmap` 轴/色带 |
+| 仪表 / 柱 / 饼（gauge/bar/pie） | **ECharts** | 现成图形类型，`HeatChart` 统一封装 |
 | 单值卡片（stat） | 无 | 纯 React + Tailwind |
-| 火焰图（二期） | ECharts 或自绘 Canvas | 一期不做 |
+| 火焰图 | 已注册占位 | `flamegraph` 类型回落为「等待 profile 数据源」提示 |
 
 规则：
 
@@ -221,7 +223,8 @@ class StreamClient {
 
 - 断线重连：指数退避（0.5 s → 8 s，上限 8 s），重连后 `SUBSCRIBE(since_ns=最后可信点)`；
 - 单页面只维持**一个** WS 连接，所有面板共享订阅集合（页面卸载时统一取消）；
-- 订阅按 `(instance, metric, cadence)` 聚合去重，避免同一指标被多个面板重复订阅。
+- 订阅由 `web/src/ws/subscriptions.ts` 协调：每个 owner（功能页/概览卡）登记需求，合并去重后发送 SUBSCRIBE（整体替换语义）；`metrics=[]` 表示该实例全指标，`instance_ids=[]` 表示只要控制事件；
+- 版本不匹配（帧头版本 ≠ HELLO 版本、或遇 v1/未知版本）→ 停止重试并提示刷新，不进入重连循环。
 
 ### 7.2 Web Worker 解码
 
@@ -237,9 +240,10 @@ class StreamClient {
 ```
 
 - 使用 `transferable` 传递 `ArrayBuffer`，**零拷贝**移交；
-- **（设计目标，当前未实现）** Worker 内维护 `Map<seriesId, RingBuffer>`、主线程只拿到「新增点」：现状是 Worker 里有 600 点环形缓冲（`web/src/workers/decode.worker.ts:13-30`）但**只写不读**，每帧仍把整帧 `message` 连同全部 chunk 的 `timestamps`/`values` 全量 transfer 回主线程。要做成增量交接，需要 Worker 输出改为「每 series 的新增点」并让主线程按 series 合并；
+- Worker 持有字典并按 `generation` 过滤旧连接回调；主线程按 `(instanceId, metric, labels)` 维护独立 points（`web/src/ws/points.ts`），局部增删不清空其他 series；
 - 主线程禁止解析二进制（除 16 B 头用于路由），避免 1 kHz 数据把 UI 线程打满；
 - Worker 崩溃 → 主线程重建 Worker 并请求 RESYNC（不允许静默降级到主线程解析）。
+- **现状**：Worker 每帧把解码结果的 `timestamps`/`values` 全量 transfer 回主线程；「只交付新增点」的增量交接仍未实现，见文末状态表。
 
 ### 7.3 缺口语义
 
@@ -265,17 +269,18 @@ class StreamClient {
 ## 9. 参数修改闭环
 
 ```
-① 用户在表单改值（react-hook-form）
+① 用户在设置面板改值（react-hook-form）
 ② zod 按 config_schema 校验 → 字段级错误就地显示
-③ PATCH /instances/{id}
-   If-Match: "rev-<applied_revision>"
+③ PATCH /api/v1/features/{id}
+   If-Match: "rev-<revision>"
    body: { config, revision }
 ④ 202 + Location: /operations/{op}
    → 表单进入 "applying" 状态（禁用提交、显示进度条）
 ⑤ 轮询 operation（500ms）或等 WS EVENT(operation_updated)
-⑥ succeeded → invalidate instances，清脏标记，提示"已应用 rev-N"
+⑥ succeeded → invalidate features/instances，清脏标记，提示"已应用 rev-N"
    failed    → 展示 error.code/message；配置保留在表单中不丢
-⑦ 409/412  → 展示"配置已被他人修改"+ diff，提供"以我为准覆盖"(force) / "重新加载"两个动作
+⑦ 409/412  → 展示"配置已被他人修改"+ 当前快照，提供"以我为准覆盖"(force=1) / "重新加载"两个动作
+⑧ 启用/停用：POST /features/{id}:enable（可带 config）/ :disable；停用前前端生成有界只读冻结快照
 ```
 
 关键约束：
@@ -298,7 +303,7 @@ class StreamClient {
 | 插件 `incompatible` | 目录灰显 + 原因 tooltip；不显示「加载」按钮 |
 | 库文件被覆盖 | 目录显示「有更新」徽标，提供「卸载并重载」按钮（不自动热替换） |
 
-布局持久化：**当前为内存态（未实现写入 `localStorage`）**。设计目标是 `localStorage["il.layout.<instanceId>"] = {panels: [{id, span, order}], version}`；新面板（schema 里新增而布局里没有）追加到尾部；schema 里删除但布局里存在的，标记为 orphan 并在下次清理时移除。现状：布局只在 zustand store 里（`web/src/state/view.ts`），刷新页面即丢失。
+布局持久化：**已实现**，键为 `il.layout.feature.<featureId>`，`version: 2`，只存 `order/span/hidden/height`；新面板（schema 里新增而布局里没有）追加到尾部；旧 `il.layout.<instanceId>`（version 1）做一次性迁移；localStorage 不可用时退回内存副本（`web/src/state/layout.ts`）。
 
 ## 11. 多插件扩展方式
 
@@ -315,12 +320,11 @@ class StreamClient {
 
 | 层 | 工具 | 覆盖 |
 |----|------|------|
-| 单元 | vitest | 帧解析（16 B 头、chunk 解码）、seq 缺口检测、schema→表单映射、布局合并 |
-| 组件 | @testing-library/react（**未安装**） | `panelRegistry` 回落、错误态与空态、配置表单校验提示 |
-| 组件（现状） | `react-dom/server` 的 `renderToStaticMarkup` | 仅做静态渲染断言（`web/src/tests/registry.test.tsx`）；交互、事件、异步状态都覆盖不到 |
-| 端到端 | Playwright（可选，M5） | 加载插件 → 创建实例 → 曲线出现 → 改配置 → 面板更新 |
+| 单元 | vitest | 帧解析（v1/v2 fixture、16 B 头、chunk 解码）、seq 缺口、订阅协调、points 归属隔离、feature 幂等/失败、schema→表单映射、布局迁移 |
+| 组件 | @testing-library/react + jsdom + user-event | `panelRegistry` 回落、错误态与空态、勾选开关、配置表单校验提示 |
+| 端到端 | Playwright（未接入） | 规划：加载功能 → 曲线出现 → 改配置 → 面板更新；当前用真实服务端 + REST/WS 脚本替代 |
 
-> 前端测试在 CI 的 `frontend` job 中运行（`pnpm test`），见 [06-engineering.md](06-engineering.md)。
+> 前端测试在 CI 的 `frontend` job 中运行（`pnpm test`），见 [06-engineering.md](06-engineering.md)。当前 11 个测试文件（用例约 50 个）。
 
 ## 13. 未覆盖与待验证
 
@@ -330,43 +334,43 @@ class StreamClient {
 - 未覆盖：多人协作与布局同步（localStorage 单机）。
 - 未覆盖：ECharts 按需引入的产物体积优化——**已按需引入**（见 §6），产物体积未测量。
 
-## 实现状态（2026-11-26）
+## 实现状态（2026-11-28）
 
-> 口径：前端在 `web/` 独立构建（`pnpm build` = `tsc --noEmit` + `vite build`），测试 `vitest run`，6 个测试文件。后端（`src/server`）不存在，因此所有 REST/WS 交互都只在 `VITE_MOCK` 假数据或 mock 流上验证过，**没有与真实服务端联调**。
+> 口径：前端在 `web/` 独立构建（`pnpm build` = `tsc --noEmit` + `vite build`），测试 `vitest run`（11 个文件、约 50 个用例）。已与真实服务端做过联调（enable → 采样 → PATCH → disable），浏览器自动化尚未接入。
 
 ### 已实现
 
 | 文档章节 | 实现 | 位置 |
 |----------|------|------|
-| §2 目录与构建 | `pnpm` 独立构建、`vite.config.ts` 代理 `/api` 到 `127.0.0.1:8090`、Tailwind v4 经 `@tailwindcss/vite` | `web/package.json`、`web/vite.config.ts`、`web/BUILD`（`:dist` genrule） |
-| §3 布局 | 顶栏 + 左栏插件目录 + 12 列栅格主区 + 实例抽屉 | `web/src/app/Layout.tsx`、`web/src/app/Dashboard.tsx`、`web/src/app/drawers.tsx` |
-| §4 `ui_schema` 协议 | `normalizeUiSchema` 校验：`version` 整数、`panels` 数组 ≤ 64、`id` 唯一、`span` 1–12、`query.metric` 必填；`version > 1` 仅告警 | `web/src/panels/model.ts:7-24` |
-| §5 注册表与回落 | `resolvePanel` 未知类型回落 `JsonPanel`；`stat`/`gauge` 共用同一组件 | `web/src/panels/registry.tsx` |
-| §6 图表分工 | uPlot 走高时序、ECharts 走热力图/柱/饼；图表组件 `lazy()` 按需加载 | `web/src/charts/TimeChart.tsx`、`web/src/charts/HeatChart.tsx` |
-| §7.1 连接 | 16 B 帧头解析、`seq` 期望值跟踪、RESYNC 处理 | `web/src/ws/client.ts`、`web/src/ws/sequence.ts` |
-| §7.2 Worker 解码 | 帧解码在 Worker，二进制经 transferable 移交 | `web/src/workers/decode.worker.ts`、`web/src/ws/protocol.ts` |
-| §7.3 缺口语义 | gap 区间不插值，图表按 `null` 断线 | `web/src/panels/model.ts`（`aligned`） |
-| §8 状态管理 | zustand 存连接态/字典/布局/时间范围/主题；react-query 管 `/plugins`、`/instances`、`/operations` | `web/src/state/view.ts`、`web/src/app/queries.ts` |
-| §9 配置表单 | `config_schema` → 表单（react-hook-form + zod），字段级校验 | `web/src/forms/ConfigForm.tsx`、`web/src/forms/schema.ts` |
-| §12 单测 | 6 个测试文件：协议解析、序列、schema、registry 回落、api、mock 流 | `web/src/tests/*.test.ts(x)` |
+| §2 目录与构建 | pnpm 独立构建、`vite.config.ts` 代理 `/api` 到 `127.0.0.1:8090`、Tailwind v4 经 `@tailwindcss/vite` | `web/package.json`、`web/vite.config.ts`、`web/BUILD` |
+| §3 布局 | AppShell + TopBar + FeatureSidebar（勾选与导航分离）+ OverviewPage（健康/功能卡/迷你趋势/事件）+ FeaturePage + FeatureSettingsSheet | `web/src/app/AppShell.tsx`、`FeatureSidebar.tsx`、`OverviewPage.tsx`、`FeaturePage.tsx`、`FeatureSettingsSheet.tsx` |
+| §4 `ui_schema` 协议 | `normalizeUiSchema` 校验 panels/span/query；`summary` 解析；`per_second` 单位；`query.exclude_labels` 过滤 | `web/src/panels/model.ts`、`web/src/api/types.ts`、`web/src/lib/utils.ts` |
+| §5 注册表与回落 | `panelRegistry`（Map）覆盖 timeseries/heatmap/stat/gauge/bar/pie/table/list/flamegraph；未知类型回落 `JsonPanel`；`PanelBoundary` 隔离面板异常 | `web/src/panels/registry.tsx`、`PanelBoundary.tsx` |
+| §6 图表分工 | uPlot 时序/迷你趋势；ECharts 热力/仪表/柱/饼，按需 `use([...])` | `web/src/charts/TimeChart.tsx`、`HeatChart.tsx` |
+| §7.1 连接与订阅 | 16 B 头解析、seq 期望、RESYNC、版本不匹配终止重试；`subscriptions.ts` 合并去重 | `web/src/ws/client.ts`、`sequence.ts`、`subscriptions.ts` |
+| §7.2 Worker 解码 | 二进制在 Worker 解码并 transfer；按 generation 过滤旧回调 | `web/src/workers/decode.worker.ts`、`web/src/ws/protocol.ts` |
+| §7.3 隔离与缺口 | 按 `(instanceId, metric, labels)` 隔离 points，局部增删不清空；gap 区间不插值 | `web/src/ws/points.ts`、`web/src/panels/model.ts` |
+| §8 状态管理 | zustand 存连接态/字典/布局/时间/主题；react-query 管 `/features`、`/instances`、`/operations` | `web/src/state/view.ts`、`web/src/app/queries.ts` |
+| §9 配置闭环 | 表单（react-hook-form + zod）→ `PATCH /features/{id}`（If-Match + revision）→ operation 轮询；409/412 提供重新加载/强制覆盖 | `web/src/forms/*`、`web/src/app/featureActions.ts`、`web/src/app/operation.tsx` |
+| §10 布局持久化 | `il.layout.feature.<featureId>`、version 2、`order/span/hidden/height`、v1→v2 一次性迁移、localStorage 不可用退回内存 | `web/src/state/layout.ts` |
+| §12 测试 | 11 个测试文件、约 50 个用例；RTL + jsdom + user-event 组件测试 | `web/src/tests/*` |
 
-### 未实现
+### 未实现 / 未覆盖
 
-| 条目 | 归属 | 阻塞原因 |
-|------|------|----------|
-| 布局写入 `localStorage`（§1、§10） | 待 M5 | 全仓无 `localStorage` 使用；布局只在 zustand 内存态，刷新即丢 |
-| Worker 增量交接（§7.2「主线程只拿到新增点」） | 待 M5 | Worker 内 ring 只写不读，每帧全量 transfer；见 §7.2 标注 |
-| `ui_schema` 总大小 ≤ 64 KiB 校验（§4 约束） | 待 M4/M5 | 前端只校验 `panels` 数量与字段形状，没有字节上限检查；宿主侧解析器（`src/plugin/schema.cc`）也只校验 JSON 合法性与 metric 解析 |
-| 组件交互测试（§12） | 待 M5 | 未安装 `@testing-library/react`；现有组件测试用 `renderToStaticMarkup` 只做静态断言 |
-| Playwright 端到端 | 待 M5 | 需要真实服务端，`src/server` 不存在 |
-| i18n、无障碍 | 一期非目标 | 见 §13 |
+| 条目 | 归属 | 说明 |
+|------|------|------|
+| Worker 增量交接（§7.2） | 待优化 | 每帧仍把解码后的 `timestamps`/`values` 全量 transfer；点数很大时可改为「只交付新增点」 |
+| `ui_schema` 总大小 ≤ 64 KiB 校验（§4） | 未实现 | 前端只校验 `panels` 数量（≤ 64）与字段形状，没有字节上限检查 |
+| Playwright 浏览器自动化 | 未接入 | 容器字体环境阻塞；当前用真实服务端的 REST/WS 脚本验证闭环 |
+| i18n、无障碍 | 一期非目标 | `title` 预留 `i18n:` 前缀但无翻译表；只保证对比度与焦点可见 |
+| ECharts 产物体积测量 | 未测 | 已按需引入，未记录基线 |
+| 跨 run 历史与冻结快照的持久化 | 一期非目标 | 停用前的冻结快照是会话内有界内存，刷新丢失；服务端不保留跨 run 历史 |
 
 ### 与文档不一致的实现选择
 
 | 项 | 文档 | 实现 | 收口方 |
 |----|------|------|--------|
-| UI 基元来源 | 原写「shadcn/ui 生成组件」 | 手写 `Button`/`Input`/`Card`/`Badge`/`Status`，只依赖原生元素与 CSS 类，无 Radix/shadcn 运行时依赖 | 文档已改；无需代码收口 |
-| Tailwind 配置 | 原写有 `tailwind.config.ts` | Tailwind v4 CSS-first：`@import "tailwindcss"` + `:root` 变量，无配置文件 | 文档已改 |
-| ECharts 引入 | 原写「整包引入，M5 再拆」 | 已用 `use([...])` 按需注册图表/组件/渲染器 | 文档已改 |
-| `Instance` 的 `stream_id` | 原 REST 契约未定义该字段 | 前端类型里已有可选 `stream_id`，缺省时回退解析数字 ID；后端字段定义见 04 §5.2 | server 层按 04 §5.2 实现 |
-| 实例状态点 | §3 写「running/paused/failed/stalled」 | 前端 `instanceStatus` 表有 6 种：running/paused/failed/stalled/creating/removed | 文档与 01 §8 的实例态口径需对齐（stalled/creating/removed 不是 `InstanceState` 取值） |
+| UI 基元来源 | 早期文档写「手写 primitives，不引入 shadcn/Radix」 | 已改为 shadcn 风格组件源码 + `radix-ui@1.8.1`（Tailwind v4、cva/clsx/tailwind-merge/lucide-react） | 文档已改（文件头） |
+| 布局键 | 早期按 `instanceId` | 稳定 `featureId` 键 + version 2 + v1 迁移 | 文档已改（§10） |
+| 实例状态点 | §3 写 running/paused/failed/stalled | 前端状态点还含 `creating/removed`；它们不是 `InstanceState` 取值，只是 UI 过渡态 | 01 §8 口径不变；前端内部映射 |
+| `stream_id` 来源 | 早期要求前端从数字 id 回退解析 | 现在只从 `GET /instances` 的 `stream_id` 取；DICT 条目带 `instance_id`，不再猜测 | 文档已按实现记录 |

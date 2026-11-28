@@ -54,6 +54,9 @@ class Scheduler {
   [[nodiscard]] Status Register(uint32_t instance_id, Band band, Budget budget,
                                 InstanceHandle* out_handle) noexcept;
   [[nodiscard]] Status Unregister(InstanceHandle handle) noexcept;
+  // Management barrier: discard queued work, preserving any in-flight task.
+  // Complete must still be called before Unregister can release the slot.
+  [[nodiscard]] Status Cancel(InstanceHandle handle) noexcept;
   [[nodiscard]] Status Enqueue(InstanceHandle handle, ScheduledTask task) noexcept;
   // One timer tick per instance; tick is a monotonically increasing Reactor epoch.
   // Repeated or stale epochs coalesce, even after completion.

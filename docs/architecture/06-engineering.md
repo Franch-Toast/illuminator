@@ -27,13 +27,14 @@
 | `src/core/platform/posix` | `:posix`（epoll/timerfd/eventfd/proc/dlopen 封装） | `//src/core:__subpackages__` |
 | `src/core/platform/null` | `:null`（桩，返回 `kUnimplemented`） | `//src/core:__subpackages__` |
 | `src/data` | `:data`（series/batch/aggregator/retention/downsampler/codec） | public |
-| `src/plugin` | `:plugin`（catalog/loader/lifecycle/host_services） | `//src/server, //src/cli` |
-| `src/server` | `:server`（http/routes/ws/op/query/web_assets） | `//src/cli` |
+| `src/plugin` | `:plugin`（catalog/loader/lifecycle/host_services）、`:catalog_iface`、`:lifecycle_iface`、`:schema` | `:plugin` 只对 `//src/cli` 可见 |
+| `src/server` | `:server`、`:control`（http/router/commands/ws/query）、`:web_assets` / `:web_assets_stub` | `//src/cli` |
 | `src/plugins/cpu_proc` | `:cpu_proc`（`plugin_so`） | public |
-| `src/plugins/cpu_ebpf` | `:cpu_ebpf`（`plugin_so`，条件） / `:cpu_ebpf_unavailable` | public |
-| `src/cli` | `:illuminator`（`cc_binary`） | public |
-| `src/testkit` | `:testkit`（FakeHost/ManualClock/ScriptedReactor/conformance） | `//src/plugins:__subpackages__, //src/...:*_test` |
-| `web` | `:dist`（genrule）、`:web_assets`（生成的 `cc_library`） | `//src/server` |
+| `src/plugins/cpu_ebpf` | 一期不做 | — |
+| `src/cli` | `:illuminator`（hermetic，链 `web_assets_stub`）、`:illuminator_web`（链 `web_assets`，`manual`） | public |
+| `src/testkit` | `:testkit`（FakeHost/ManualClock/ScriptedReactor/fixture `.so`） | `//src/plugins:__subpackages__, //src/...:*_test` |
+| `web` | `:dist`（genrule）、`:web_assets`（生成的 `cc_library`，`manual`） | `//src/server` |
+| `tools` | `:json_to_c_header`（JSON → C 头文件 py_binary） | `//src/plugins/...` |
 
 ### 2.1 依赖边界（CI 强制）
 
@@ -45,7 +46,7 @@
 | `//src/plugin` | `//src/abi`、`//src/core`、`//src/data` | `//src/server` |
 | `//src/server` | `//src/data`、`//src/plugin` 的**接口目标**（`catalog_iface`、`lifecycle_iface`） | `//src/plugin:plugin`（实现） |
 | `//src/plugins/*` | **仅** `//src/abi` | 其余一切 |
-| `//src/cli` | 全部 | — |
+| `//src/cli` | 全部（实现桥接放在这里：`runtime.cc` 把 Loader/Catalog/Scheduler 接到 server 的 `RuntimeView`/`CommandSink`） | — |
 
 守护手段（两道）：
 
@@ -95,34 +96,26 @@ cc_binary(
 ## 3. `plugin_so` 宏
 
 ```python
-# build/plugin.bzl
-def plugin_so(name, srcs, hdrs = [], deps = [], copts = [], **kwargs):
-    """构建一个 illuminator 插件 .so。
-
-    约束（见 docs/architecture/02-plugin-abi.md）：
-      - 只允许依赖 //src/abi
-      - 导出符号只有 il_plugin_entry
-      - 不允许未定义符号
-    """
-    native.cc_binary(
-        name = name,
+# build/plugin.bzl（实现）
+def plugin_so(name, srcs, deps = [], visibility = None, **kwargs):
+    """Expose //pkg:name and produce name.so; entry must have default visibility."""
+    copts = kwargs.pop("copts", [])
+    linkopts = kwargs.pop("linkopts", [])
+    cc_binary(
+        name = name + ".so",
         srcs = srcs,
-        hdrs = hdrs,
         deps = deps,
+        copts = copts + ["-fvisibility=hidden", "-fno-exceptions", "-fno-rtti"],
+        linkopts = linkopts + select({
+            "@platforms//os:linux": ["-Wl,--no-undefined"],
+            "//conditions:default": [],
+        }),
         linkshared = True,
-        linkstatic = True,
-        copts = copts + [
-            "-fvisibility=hidden",      # 默认隐藏；il_plugin_entry 用 default 属性显式导出
-            "-fno-exceptions",          # ABI 边界不抛异常
-            "-fno-rtti",
-        ],
-        linkopts = [
-            "-Wl,--no-undefined",
-            "-Wl,--exclude-libs,ALL",
-            "-Wl,-z,defs",
-        ],
+        visibility = visibility or ["//visibility:public"],
         **kwargs
     )
+    native.alias(name = name, actual = ":" + name + ".so",
+                 visibility = visibility or ["//visibility:public"])
 ```
 
 使用：
@@ -133,7 +126,7 @@ load("//build:plugin.bzl", "plugin_so")
 
 plugin_so(
     name = "cpu_proc",
-    srcs = ["cpu_proc.cc"],
+    srcs = ["cpu_proc.c", "config.c", "proc_stat.c"],
     deps = ["//src/abi:il_plugin"],
 )
 ```
@@ -153,9 +146,34 @@ nm -D --defined-only bazel-bin/src/plugins/cpu_proc/cpu_proc.so \
   | diff - <(echo il_plugin_entry)
 ```
 
-## 4. eBPF 条件构建
+### 3.1 `cpu_proc` 插件契约（一期唯一插件）
 
-目标：**默认构建不依赖 bpftool / clang-17 / 内核头**，CI 普通 job 仍可完整构建与测试。
+源码：`src/plugins/cpu_proc/{cpu_proc.c,proc_stat.c,config.c}`（C11，只依赖 `//src/abi`），schema 三份随插件发布。
+
+指标（metric schema 的单一真相是 `metric.schema.json`）：
+
+| 指标 | 类型 | 单位 | 标签 | 说明 |
+|------|------|------|------|------|
+| `cpu.usage` | gauge | percent | `cpu=total\|0..N-1` | 总/每核占用率 |
+| `system.load1/5/15` | gauge | count | — | `/proc/loadavg` |
+| `system.procs_running` / `system.procs_blocked` | gauge | count | — | `/proc/stat` |
+| `system.context_switch_rate` / `system.interrupt_rate` | gauge | **per_second** | — | 由 counter 差分得到 |
+| `system.context_switches` / `system.interrupts` / `system.forks` | counter | count | — | 原始累计值 |
+| `cpu.jiffies` | counter | count | `cpu`, `state` | 默认只出 total，`raw_per_cpu=true` 才出每核 |
+
+语义与配置：
+
+- 每周期只读一次 `/proc/stat` + `/proc/loadavg`，差分算 usage/rate；**首帧为 warmup**，只出 load 等无需差分的指标；
+- `idle` 含 `iowait`；`guest`/`guest_nice` 已计入 user/nice，不重复累加；
+- 配置（`config.schema.json`）：`interval_ms`（100..60000，默认 1000）、`per_cpu`、`raw_per_cpu`（默认 false）、`proc_root`（默认 `/proc`，单测注入 fixture）；
+- **无需 root**；`ui_schema.json` 的 `summary` 显式给出 `cpu.usage{cpu=total}` 与 `load1`，每核热力图用 `query.exclude_labels: {cpu:"total"}` 排除总量；
+- 测试：`proc_stat_test`（fixture `/proc` 两帧差分）、`plugin_test`（ABI conformance 子集：协商、生命周期、停止后无回调）。
+
+
+
+一期范围不含 `cpu_ebpf`（[ADR-004](07-decisions.md)），本节的 `bpf_skeleton` 与 `--config=ebpf` 只作为二期方案记录；当前 `build/` 下只有 `plugin.bzl`，`src/plugins/` 下只有 `cpu_proc`。
+
+目标（二期）：**默认构建不依赖 bpftool / clang-17 / 内核头**，CI 普通 job 仍可完整构建与测试。
 
 | 构建 | 产物 | 行为 |
 |------|------|------|
@@ -209,20 +227,20 @@ cc_library(
 
 | 层 | 目标 | 覆盖 | 触发 | 验收 |
 |----|------|------|------|------|
-| **单测** | `//src/core/...`、`//src/data/...`、`//src/plugin/...` | reactor 语义（one-shot/rearm/错误分发）、timer 最小堆边界、调度公平性与单在途、背压滞回、batch 编解码、rate 回绕/重置、降采样、schema 校验 | 每次 build | 全绿；`--config=tsan` 无告警；行覆盖率 core+data ≥ 70% |
-| **契约（conformance）** | `//src/plugins/<p>:conformance_test`（每个插件一个） | [02 §9](02-plugin-abi.md) 的 K1–K17 | 每个插件必过 | 17 项全绿，否则不允许合入 |
-| **集成** | `//src/server:integration_test`、`//src/plugin:hotplug_test` | 全 daemon + FakeHost + 假插件：REST `load→create→start→metrics→stop→unload` 全流程、WS 帧解码、RESYNC、卸载屏障、关闭顺序 | 每次 build | 全绿；无 flaky（连续 20 次运行一致） |
-| **端到端** | `//src/plugins/cpu_proc:e2e_test`、`//src/plugins/cpu_ebpf:e2e_test` | 真实 `cpu_proc` 读 `/proc`；`cpu_ebpf` 真 attach（`tags=["requires-root"]`） | 每次 build（proc）/ 夜间（eBPF） | proc：曲线在 5 s 内有 ≥ 3 个点；eBPF：有事件且 detach 干净 |
-| **稳定性（夜间）** | `//src/plugin:unload_stress_test`、`//src/core:soak_test` | ASAN 下 10 000 次 `load→unload`；100 实例 × 10 min；watchdog 注入 | `schedule` 触发 | 无崩溃、无泄漏（RSS 增长 < 5%）、无 dropped 失控 |
+| **单测** | `//src/core/...`、`//src/data/...`、`//src/plugin/...`、`//src/server/...`、`//src/cli:config_test` | reactor 语义、timer 边界、调度公平性与单在途、背压滞回、batch 编解码、rate 回绕/重置、降采样、schema 校验、HTTP/WS、operation 语义、配置解析 | 每次 build | 全绿；`--config=tsan` 无告警 |
+| **契约（conformance）** | 规划 `//src/plugins/<p>:conformance_test` | [02 §9](02-plugin-abi.md) 的 K1–K17 | 未提供 | — |
+| **集成** | `//src/server:integration_test`、`//src/cli:runtime_test` | fixture 插件走 load→create→start→批次增长→stop→destroy；HTTP/WS 全流程、RESYNC、关闭顺序 | 每次 build | 全绿；主工作区已连续跑通 |
+| **端到端** | `//src/plugins/cpu_proc:plugin_test` + `src/cli/e2e_cpu.py` | 真实 `/proc` 采样；真实 serve → enable → WS DATA → PATCH → disable | 每次 build / 手工 | 曲线在数秒内出现；脚本化 E2E 已由主工作区验证 |
+| **稳定性** | 规划 `soak_test`、`unload_stress_test` | 100 实例 × 1 Hz + 50 WS 短压测（已做）；15 分钟 soak 与 10 000 次卸载回归未做 | 手工 / 夜间 | 无崩溃、无 dropped 失控 |
 
 验收标准（一期整体）：
 
 1. `bazel test //src/... --test_output=errors` 全绿；
 2. `bazel test //src/core/... //src/data/... --config=tsan` 全绿；
-3. `bazel test //src/plugin/... --config=asan` 全绿，含 10 000 次卸载回归；
-4. 每个插件 `conformance_test` 全绿；
-5. 浏览器打开 `http://127.0.0.1:8090` 能看到 `cpu_proc` 的实时曲线，改配置后曲线参数变化在 2 s 内生效；
-6. 非 root 下 `cpu_ebpf` 明确显示「权限不足」，不伪报成功。
+3. `bazel test //src/plugin/... --config=asan` 全绿；
+4. `cpu_proc` 的插件测试与集成测试全绿（conformance 套件尚未提供，见文末状态）；
+5. 用 `//src/cli:illuminator_web`（或 `--web-root web/dist`）启动后，浏览器打开 `http://127.0.0.1:8090` 能看到 `cpu_proc` 的实时曲线，改配置后曲线参数变化在 2 s 内生效；
+6. 默认 `//src/cli:illuminator` 不含内嵌前端资源：未找到本地 `web/dist` 时 `GET /` 返回 404，REST/WS 仍可用；有可读 `web/dist/index.html` 时回退到该目录（`local_web_root()`，相对 cwd）。
 
 ## 6. CI 五个 job
 
@@ -246,7 +264,7 @@ build-test:
       uses: actions/upload-artifact@v4
 ```
 
-> 现状：`//web:dist` **不在**这个 job 里（genrule 需要网络）。`--test_arg=--iterations=10000` 的 ASAN 卸载回归也没有对应目标，见下方「实现状态」。
+> 现状：`//web:dist` **不在**这个 job 里（genrule 需要网络）；`bazel test //src/...` 现覆盖 22 个测试目标（含 server/cli/plugins）。
 
 ### job 2：`sanitizers`
 
@@ -284,7 +302,7 @@ deps-policy:
       run: scripts/check_plugin_deps.sh
 ```
 
-脚本在 `//src/plugins/...` 为空时打印「跳过」并 `exit 0`；等 `src/plugins` 落地后自动开始拦截。
+脚本对 `//src/plugins/...` 生效：现在有 `cpu_proc`，依赖白名单开始实际拦截。
 
 ### job 5：`frontend`
 
@@ -378,26 +396,28 @@ IL_LOG_WARN("backpressure instance={} dropped={} bytes={}", id, dropped, bytes);
 
 ```bash
 # 全量构建与测试
-bazel build //src/... //web:dist
+bazel build //src/...
 bazel test //src/... --test_output=errors
 
 # 单测单个目标
-bazel test //src/core:scheduler_fairness_test --test_output=all
+bazel test //src/core:scheduler_test --test_output=all
 
 # sanitizer
 bazel test //src/core/... //src/data/... --config=tsan
-bazel test //src/plugin/... --config=asan --test_arg=--iterations=1000
-
-# eBPF
-bazel build //src/plugins/cpu_ebpf --config=ebpf
-sudo -E bazel test //src/plugins/cpu_ebpf/... --config=ebpf --test_tag_filters=requires-root
+bazel test //src/plugin/... --config=asan
 
 # 前端
 cd web && pnpm install --frozen-lockfile && pnpm dev
+pnpm -C web test
+pnpm -C web build
 
-# 运行
+# 运行（默认二进制不含前端资源）
 bazel build //src/cli:illuminator
-./bazel-bin/src/cli/illuminator serve --config=illuminator.yaml
+./bazel-bin/src/cli/illuminator serve --config illuminator.yaml --web-root web/dist
+
+# 含内嵌前端资源（需要网络与 pnpm）
+bazel build //src/cli:illuminator_web
+./bazel-bin/src/cli/illuminator_web serve --config illuminator.yaml
 ```
 
 > 按项目约定，`bazel build` / `bazel test` 由开发者按需手动执行；本文只描述 CI 会跑什么。
@@ -410,9 +430,9 @@ bazel build //src/cli:illuminator
 - 未覆盖：发布流水线与制品签名、容器镜像构建。
 - 未覆盖：性能基准的持续跟踪（只在 M5 做一次性压测）。
 
-## 实现状态（2026-11-26）
+## 实现状态（2026-11-28）
 
-> 口径：仓库当前有 24 个 `cc_*` 目标（`//src/{abi,core,data,plugin,testkit}` 与 `//web:dist`），13 个 `cc_test` 目标、49 个测试用例。**不存在的目录**：`src/server`、`src/cli`、`src/plugins`、`build/`；**不存在的目标**：`//src/server:*`、`//web:web_assets`、`//tools:clang_tidy`、任何 `plugin_so`。
+> 口径：`//src/...` 共 22 个 `cc_test` 目标；`src/server`、`src/cli`、`src/plugins/cpu_proc`、`build/plugin.bzl`、`//src/server:web_assets` 均已存在。`//web:dist` 与 `//src/server:web_assets` 仍非 hermetic（`no-sandbox` + `requires-network`）。
 
 ### 已实现
 
@@ -420,45 +440,38 @@ bazel build //src/cli:illuminator
 |----------|------|-------------|
 | §1 工具链 | `.bazelversion` 固定 7.6.1；bzlmod 依赖：`rules_cc`、`platforms`、`nlohmann_json` 3.12、`yaml-cpp` 0.9、`spdlog` 1.17、`googletest` 1.15.2、`boost.asio`/`boost.beast` 1.90.0.bcr.1 | `MODULE.bazel`、`.bazelversion` |
 | §1 C++17 与警告 | `-std=c++17`、`-Wall -Wextra`、`-fno-omit-frame-pointer`、`--strip=never`、`--stamp` + `workspace_status_command` | `.bazelrc`、`tools/workspace_status.sh` |
-| §1 sanitizer 配置 | `--config=asan`、`--config=tsan`、`--config=opt`、`--config=dbg`、`--config=ci`、`--config=ebpf` | `.bazelrc` |
-| §2 目标划分 | `//src/abi:il_plugin`、`//src/core:core`、`//src/core/platform/posix:posix`、`//src/core/platform/null:null`、`//src/data:data`、`//src/plugin:{catalog_iface,lifecycle_iface,plugin}`、`//src/testkit:testkit` + 3 个 fixture `.so` | 各 `BUILD` |
+| §1 sanitizer 配置 | `--config=asan`、`--config=tsan`、`--config=opt`、`--config=dbg`、`--config=ci`、`--config=ebpf`（eBPF 仅配置位，无目标） | `.bazelrc` |
+| §2 目标划分 | `//src/abi`、`//src/core`、`//src/core/platform/{posix,null}`、`//src/data`、`//src/plugin:{plugin,catalog_iface,lifecycle_iface,schema}`、`//src/server:{server,control,web_assets,web_assets_stub}`、`//src/cli:{illuminator,illuminator_web,runtime}`、`//src/plugins/cpu_proc`、`//src/testkit`、`//tools:json_to_c_header` | 各 `BUILD` |
 | §2 abi 依赖边界 | `//src/abi:il_plugin` 无 `deps`，`hdrs` 只有 `il_plugin.h` | `src/abi/BUILD` |
-| §2.1 core / data 边界 | `//src/core` 只依赖 `//src/abi` + `@spdlog`；`//src/data` 依赖 `//src/abi` + `//src/core` | `src/core/BUILD`、`src/data/BUILD` |
-| §2.1 依赖白名单脚本 | `scripts/check_plugin_deps.sh`（`bazel query` + `except //src/abi/...`） | `scripts/check_plugin_deps.sh` |
-| §5 单测层 | 13 个 `cc_test`、49 个用例：core 7 个目标、plugin 2 个、data 1 个、abi 2 个（语法编译）、testkit 1 个 | `//src/**/*_test` |
-| §7 格式化 | `.clang-format`（Google 基线 + `IndentWidth: 4`、`ColumnLimit: 80`）+ `scripts/check_format.sh`（缺 `clang-format` 时跳过） | `.clang-format`、`scripts/check_format.sh` |
-| §7 静态检查配置 | `.clang-tidy` 规则集已落地（`bugprone-*`、`performance-*` 等），但**没有驱动目标** | `.clang-tidy` |
-| §8 错误处理 | ABI 边界 `il_status`；内部 `core::Status`/`StatusCode`；唯一映射点 `to_abi`/`from_abi` | `src/core/status.h`、`src/data/status_map.h` |
-| §8.2 日志宏 | `IL_LOG_*` 宏，默认 spdlog stderr | `src/core/logging.h:14-24` |
-| §6 CI 的 lint 与 deps 部分 | `lint` job（buildifier + `scripts/check_format.sh`）、`deps-policy` job、`frontend` job（pnpm install/build/test） | `.github/workflows/ci.yml:116-218` |
-| §4 eBPF 冒烟脚本 | 特权冒烟脚本（托管 CI 不跑） | `scripts/ebpf_smoke.sh` |
+| §2.1 server 边界 | `//src/server` 只依赖 `catalog_iface`/`lifecycle_iface`；`//src/plugin:plugin` 只对 `//src/cli` 可见；实现桥接在 `src/cli/runtime.cc` | `src/server/BUILD`、`src/plugin/BUILD`、`src/cli/BUILD` |
+| §2.1 依赖白名单脚本 | `scripts/check_plugin_deps.sh`（`bazel query` + `except //src/abi/...`）；`plugins/` 非空，已生效 | `scripts/check_plugin_deps.sh` |
+| §3 `plugin_so` 宏 | `cc_binary(<name>.so)` + `--no-undefined`（Linux）+ `-fno-exceptions/-fno-rtti/-fvisibility=hidden`，并提供同名 alias | `build/plugin.bzl`；被 `src/plugins/cpu_proc/BUILD` 使用 |
+| §3 导出符号判据 | `nm -D --defined-only` + 去重后只允许 `il_plugin_entry` | 见 §3 命令；用于手工/CI 校验 |
+| §5 单测与集成 | 22 个 `cc_test`：abi 2、core 7、data 1、plugin 2、testkit 1、server 4（http/control/ws/integration）、cli 2（config/runtime）、cpu_proc 2、其余 1 | `//src/**/*_test` |
+| §5 端到端 | `src/cli/e2e_cpu.py`（真实 serve → enable → WS → PATCH → disable）；短压测脚本 `loadgen.py` | `src/cli/e2e_cpu.py`、`src/cli/loadgen.py` |
+| §6 CI 的 lint 与 deps 部分 | `lint` job（buildifier + `scripts/check_format.sh`）、`deps-policy` job、`frontend` job（pnpm install/build/test） | `.github/workflows/ci.yml` |
+| §7 格式化 | `.clang-format`（Google 基线 + `IndentWidth: 4`、`ColumnLimit: 80`）+ `scripts/check_format.sh` | `.clang-format`、`scripts/check_format.sh` |
+| §8 错误处理与日志 | ABI 边界 `il_status`；内部 `Status`；`IL_LOG_*` 宏（spdlog stderr + 可选文件） | `src/core/status.h`、`src/core/logging.h`、`src/cli/logging.cc` |
+| §9 web 资源 | `//web:dist`（genrule，`no-sandbox`+`requires-network`）→ `gen_web_assets.py` → `//src/server:web_assets`（`manual`）；`web_assets_stub` 供 CI/默认二进制 | `web/BUILD`、`src/server/BUILD:36-60` |
+| `.gitignore` 约定 | `/build/*` + `!/build/plugin.bzl`（宏需跟踪）；`illuminator.yaml` 忽略，示例文件跟踪 | `.gitignore` |
 
-### 未实现
+### 未实现 / 未覆盖
 
-| 条目 | 归属 | 阻塞原因 |
-|------|------|----------|
-| §3 `plugin_so` 宏 | 待 M4 | `build/` 目录不存在；`src/plugins` 也不存在，无消费者 |
-| §2 `//src/server`、`//src/cli:illuminator` | 待 M5 | 目录不存在 |
-| §2 `//web:web_assets` | 待 M5 | `web/BUILD` 只有 `:dist` genrule（产出 `web_dist.tar`），没有把 tar 转成 `cc_library` 的目标 |
-| §4 `bpf_skeleton` genrule 与 `--config=ebpf` 的实际构建 | 待 M4 | `build/ebpf.bzl` 不存在；`MODULE.bazel` 没有 `@llvm_toolchain`、`@bpftool` 外部仓库 |
-| §5 契约层（conformance K1–K17） | 待 M4 | 无 `conformance_test` 目标 |
-| §5 集成层（`//src/server:integration_test`、`//src/plugin:hotplug_test`） | 待 M5 | 无 server；`hotplug_test` 目标名不存在（`plugin_test` 覆盖了部分语义） |
-| §5 端到端层（真实 `cpu_proc`/`cpu_ebpf`） | 待 M5 | 无插件 |
-| §5 稳定性层（10 000 次卸载、100 实例 × 10 min soak） | 待 M4/M5 | 无对应目标；现有最长回归是 1 000 次 `kStrict` 卸载循环 |
-| §7 `//tools:clang_tidy` | 待 M4 | `tools/BUILD` 只有 `exports_files(["workspace_status.sh"])` |
-| §7 `scripts/check_abi_boundary.sh` | 待 M4 | 脚本不存在；`lint` job 也未调用 |
-| §9 常用命令中的 `//src/plugins/...`、`//src/cli:illuminator` | 待 M5 | 目标不存在，照抄会失败 |
-| **V1、V2、V10** | 未实测 | 见 §10 |
+| 条目 | 归属 | 说明 |
+|------|------|------|
+| §4 `bpf_skeleton` 与 `--config=ebpf` 的实际构建 | 一期不做 | 无 `build/ebpf.bzl`、无 `cpu_ebpf`、无 `@llvm_toolchain`/`@bpftool` |
+| §5 契约层（conformance K1–K17） | 未提供 | 无 `conformance_test` 目标 |
+| §5 稳定性层（10 000 次卸载、15 分钟 soak） | 未做 | 现有 `plugin_test` 覆盖加载/卸载基本路径；长压测未做 |
+| §7 `//tools:clang_tidy`、`scripts/check_abi_boundary.sh` | 未提供 | `tools/BUILD` 只有 `json_to_c_header` 与 `workspace_status.sh`；lint job 未调用 |
+| §9 `//web:dist` 的 hermetic 构建 | 未实现 | 需要网络与 pnpm；CI 用 stub 目标规避 |
+| release 装配的真实二进制 | 待补 | `release.yml` 在目标缺失时会产空包，见下表 |
 
 ### 与文档不一致的实现选择
 
 | 项 | 文档 | 实现 | 收口方 |
 |----|------|------|--------|
-| CI job 数量 | §6「四个 job」 | `ci.yml` 实际 **5 个**：`build-test`、`sanitizers`、`lint`、`deps-policy`、`frontend`；此外 `ebpf.yml`、`release.yml` 是独立工作流 | 已按实现改写本节标题与描述 |
-| `build-test` 的构建面 | §6 job 1 `bazel build //src/... //web:dist` | 实际只有 `bazel build //src/...`；`//web:dist` 未进该 job | 待 M5 补；`//web:dist` 需网络 |
-| ASAN 迭代次数 | §6 job 1 `--iterations=10000` | 没有对应测试目标，参数无处可用 | 待 M4 |
-| eBPF 触发方式 | §6 job 4 用 `schedule` + PR label `ebpf` | `ebpf.yml` 用 `push`/`pull_request`/`workflow_dispatch`，不带 label 条件 | 已按实现改写；是否需要 label 门控待确认 |
-| `check_plugin_deps.sh` 的拦截力 | §2.1 声称 CI 强制 | 脚本在 `//src/plugins/...` 为空时打印「跳过」并 `exit 0`，当前实际不拦截任何东西 | 待 M4 与 `src/plugins` 一起生效 |
-| `check_format.sh` 的严格性 | §6 job 2 `clang-format --dry-run --Werror` | 脚本在找不到 `clang-format` 时 `exit 0`（本机即如此），格式检查可能无声通过 | CI 镜像装了 `clang-format`，所以 CI 内有效；本地不保证 |
-| 发布流程 | §10「未覆盖：发布流水线」 | `.github/workflows/release.yml` 已存在，但二进制目标不存在时会打警告并继续，「装配产物」仍会产出只含 yaml/docs 的空包 | 待 M5；本次未改 workflow |
-| clang-tidy 的执行方式 | §7 由 `//tools:clang_tidy` 通过 aquery 生成 `compile_commands` | 无该目标；`.clang-tidy` 目前只在本地手工运行 | 待 M4 |
+| `plugin_so` 产物命名 | 早期写 `name` 即 `.so` | 实际目标名为 `<name>.so`，另加 `<name>` alias | 文档已按实现记录（§3） |
+| `build/` 的跟踪范围 | `.gitignore` 曾整体忽略 `build/` | 改为 `/build/*` + `!/build/plugin.bzl`，宏入仓库 | 已收敛；新增 `build/*.bzl` 需同步放行 |
+| eBPF 验收标准 | §5 写 `cpu_ebpf:e2e_test`、root-gated job | 一期没有 `cpu_ebpf`，相关验收不适用 | 文档已标注「一期未实现」 |
+| CI job 数量 | 早期文档写「四个 job」 | `ci.yml` 实际 5 个；`ebpf.yml`、`release.yml` 独立 | 已按实现改写 |
+| `check_format.sh` 的严格性 | 无 `clang-format` 时 `exit 0` | 本地可能无声通过；CI 镜像装有 clang-format | 以 CI 为准 |

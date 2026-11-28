@@ -1,7 +1,8 @@
-import type { Health, Instance, MetricsResponse, Operation, Plugin, ProblemDetails } from './types'
+import type { Feature, Health, Instance, MetricsResponse, Operation, Plugin, ProblemDetails } from './types'
 
 const base = '/api/v1'
 const messages: Record<string, string> = {
+  permission_required: '需要额外权限才能启用此功能',
   invalid_argument: '请求参数无效',
   invalid_query: '指标查询参数无效',
   not_found: '资源不存在',
@@ -45,7 +46,8 @@ export async function responseError(response: Response): Promise<ApiError> {
 }
 
 export type Fetcher = (path: string, request?: RequestInit) => Promise<Response>
-export interface PendingOperation { location: string; instanceId: string | null }
+export interface PendingOperation { kind: 'accepted'; location: string; instanceId: string | null }
+export type FeatureChange = PendingOperation | { kind: 'completed'; resource: Feature }
 
 function operationPath(location: string | null): string {
   if (!location) throw new Error('操作响应缺少 Location')
@@ -71,14 +73,36 @@ export function createApi(fetcher: Fetcher = (path, request) => fetch(path, requ
 
   async function change(path: string, method: string, body?: unknown, extra?: Record<string, string>): Promise<PendingOperation> {
     const headers = new Headers(extra)
-    headers.set('Idempotency-Key', randomId())
+    if (!headers.has('Idempotency-Key')) headers.set('Idempotency-Key', randomId())
     if (body !== undefined) headers.set('Content-Type', 'application/json')
     const response = await request(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) })
     if (response.status !== 202 && response.status !== 200) throw new Error('变更请求未返回操作资源')
-    return { location: operationPath(response.headers.get('Location')), instanceId: response.headers.get('X-Instance-Id') }
+    return { kind: 'accepted', location: operationPath(response.headers.get('Location')), instanceId: response.headers.get('X-Instance-Id') }
+  }
+
+  async function featureChange(id: string, action: string, method: string, body?: unknown, extra?: Record<string, string>): Promise<FeatureChange> {
+    const headers = new Headers(extra)
+    if (!headers.has('Idempotency-Key')) headers.set('Idempotency-Key', randomId())
+    if (body !== undefined) headers.set('Content-Type', 'application/json')
+    const response = await request(`${base}/features/${encodeURIComponent(id)}${action}`, {
+      method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    if (response.status === 200) return { kind: 'completed', resource: await response.json() as Feature }
+    if (response.status !== 202) throw new Error('变更请求返回未知状态')
+    return { kind: 'accepted', location: operationPath(response.headers.get('Location')), instanceId: response.headers.get('X-Instance-Id') }
   }
 
   return {
+    features: (signal?: AbortSignal) => get<{ catalog_revision?: number; features: Feature[] }>(base + '/features', signal),
+    feature: (id: string, signal?: AbortSignal) => get<Feature>(`${base}/features/${encodeURIComponent(id)}`, signal),
+    enableFeature: (id: string, config?: Record<string, unknown>, key?: string) =>
+      featureChange(id, ':enable', 'POST', config === undefined ? {} : { config }, key ? { 'Idempotency-Key': key } : undefined),
+    disableFeature: (id: string, key?: string) =>
+      featureChange(id, ':disable', 'POST', undefined, key ? { 'Idempotency-Key': key } : undefined),
+    patchFeature: (id: string, revision: number, config: Record<string, unknown>, force = false, key?: string) =>
+      featureChange(id, force ? '?force=1' : '', 'PATCH', { config, revision }, {
+        'If-Match': force ? '*' : `"rev-${revision}"`, ...(key ? { 'Idempotency-Key': key } : {}),
+      }),
     health: (signal?: AbortSignal) => get<Health>(base + '/health', signal),
     plugins: (signal?: AbortSignal) => get<{ plugins: Plugin[] }>(base + '/plugins', signal),
     plugin: (id: string, version: string, signal?: AbortSignal) =>
@@ -100,7 +124,7 @@ export function createApi(fetcher: Fetcher = (path, request) => fetch(path, requ
 }
 
 // crypto.randomUUID is available on secure origins. getRandomValues also works on plain HTTP.
-function randomId() {
+export function randomId() {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   bytes[6] = (bytes[6] & 15) | 64
   bytes[8] = (bytes[8] & 63) | 128

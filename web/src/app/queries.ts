@@ -11,6 +11,9 @@ export const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 15_000, retry: 1 } },
 })
 
+export const featuresQuery = queryOptions({ queryKey: ['features'], queryFn: ({ signal }) => api.features(signal) })
+export const featureQuery = (id: string) => queryOptions({ queryKey: ['feature', id], queryFn: ({ signal }) => api.feature(id, signal) })
+
 export const catalogQuery = queryOptions({ queryKey: ['catalog'], queryFn: ({ signal }) => api.plugins(signal) })
 export const instancesQuery = queryOptions({ queryKey: ['instances'], queryFn: ({ signal }) => api.instances(signal) })
 export const healthQuery = queryOptions({
@@ -34,16 +37,20 @@ export const operationQuery = (location: string) => queryOptions({
 })
 
 export function invalidateResources() {
-  return Promise.all(['catalog', 'instances', 'instance', 'health', 'plugin'].map((key) =>
+  return Promise.all(['features', 'feature', 'catalog', 'instances', 'instance', 'health', 'plugin', 'operation'].map((key) =>
     queryClient.invalidateQueries({ queryKey: [key] }),
   ))
 }
 
-export const stream = new StreamClient(mockBackend?.mockTransport ?? webSocketTransport, (code) => {
+export const eventsQuery = queryOptions({ queryKey: ['events'], queryFn: async () => [] as import('../state/view').StreamEvent[], initialData: [] as import('../state/view').StreamEvent[], staleTime: Infinity })
+
+export const stream = new StreamClient(mockBackend?.mockTransport ?? webSocketTransport, (code, event) => {
+  if (event) queryClient.setQueryData(eventsQuery.queryKey, (events: import('../state/view').StreamEvent[] = []) => [event, ...events].slice(0, 100))
+  if (code === 'reconnected') void invalidateResources()
   if (code === 'operation_updated') {
     void queryClient.invalidateQueries({ queryKey: ['operation'] })
   }
-  if (/^(catalog|plugin|instance)([._-]|$)/.test(code)) void invalidateResources()
+  if (/^(feature|catalog|plugin|instance)([._-]|$)/.test(code)) void invalidateResources()
 })
 
 export class OperationError extends Error {

@@ -6,7 +6,8 @@
 .bazelci/
 
 # Build artifacts
-/build/
+/build/*
+!/build/plugin.bzl
 *.bpf.o
 
 # IDE

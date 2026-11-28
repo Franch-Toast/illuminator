@@ -433,5 +433,22 @@ TEST_F(PluginTest, ArenasReleasedDuringGraceAllowCloseWithLifecycleHandleRetaine
     EXPECT_EQ(instance->state(), InstanceState::kStopped);
 }
 
+TEST_F(PluginTest, FailedCancellationRetainsNativeAndCanBeRetried) {
+    Loader loader(catalog,clock,registry,pool,{UnloadMode::kAuto,0,32});
+    bool barrier=false;
+    Loader::InstanceOptions options;options.id=99;
+    options.hooks.host.cancel_all=[&](uint32_t){return barrier;};
+    std::shared_ptr<Lifecycle> life;
+    ASSERT_TRUE(loader.load(path,options,&life).ok());
+    EXPECT_TRUE(loader.has_instance(99));
+    EXPECT_FALSE(loader.remove(99,100ms).ok());
+    EXPECT_TRUE(loader.has_instance(99));
+    EXPECT_EQ(life->state(),InstanceState::kFailed);
+    barrier=true;
+    EXPECT_TRUE(loader.remove(99,100ms).ok());
+    EXPECT_FALSE(loader.has_instance(99));
+    EXPECT_TRUE(loader.collect().ok());
+}
+
 }  // namespace
 }  // namespace illuminator::plugin

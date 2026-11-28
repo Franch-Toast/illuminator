@@ -1,4 +1,4 @@
-import type { ConfigSchema, Instance, Operation, Plugin, UiSchema } from './types'
+import type { ConfigSchema, Feature, Instance, Operation, Plugin, UiSchema } from './types'
 import type { Fetcher } from './client'
 import { readConfigSchema, zodFromSchema } from '../forms/schema'
 import type { Transport } from '../ws/client'
@@ -19,9 +19,10 @@ const cpuUi: UiSchema = {
   title: 'CPU 监控',
   order: 10,
   config_form: 'auto',
+  summary: [{ metric: 'cpu.usage', labels: { cpu: 'total' }, unit: 'percent', stat: 'last', title: '总 CPU' }, { metric: 'system.load1', unit: 'count', stat: 'last', title: 'Load 1m' }],
   panels: [
     { id: 'cpu.total', type: 'timeseries', title: 'CPU 总占用', span: 7, unit: 'percent', query: { metric: 'cpu.usage', labels: { cpu: 'total' } }, options: { y_min: 0, y_max: 100 } },
-    { id: 'cpu.per', type: 'heatmap', title: '每核占用', span: 5, unit: 'percent', query: { metric: 'cpu.usage', group_by: ['cpu'] } },
+    { id: 'cpu.per', type: 'heatmap', title: '每核占用', span: 5, unit: 'percent', query: { metric: 'cpu.usage', group_by: ['cpu'], exclude_labels: { cpu: 'total' } } },
     { id: 'cpu.load', type: 'stat', title: 'Load 1m', span: 3, unit: 'count', query: { metric: 'system.load1' } },
     { id: 'cpu.raw', type: 'table', title: '原始指标', span: 9, query: { metric: '*' } },
   ],
@@ -37,6 +38,26 @@ const plugins: Plugin[] = [
 const instances: Instance[] = [
   { id: 'cpu0', stream_id: 1, plugin_id: 'cpu_proc', version: '1.0.0', state: 'running', desired_state: 'running', applied_revision: 7, desired_revision: 7, priority: 10, band: 'normal', config: { interval_ms: 1000, include_per_cpu: true, mode: 'host' }, config_schema: cpuSchema, ui_schema: cpuUi, stats: { step_us_ewma: 132, step_overruns: 0, dropped_samples: 0, dropped_data_frames: 0, series_count: 10, stalled_count: 0 } },
 ]
+
+const featureConfig = new Map<string, { config: Record<string, unknown>; revision: number; desired: boolean; failed?: string }>()
+export const mockControl = { failNext: '' as '' | 'enable' | 'disable' | 'patch', queueFull: false }
+function featureSnapshot(plugin: Plugin): Feature {
+  const current = instances.filter((instance) => instance.plugin_id === plugin.id)
+  const saved = featureConfig.get(plugin.id)
+  const defaults = { interval_ms: 1000, include_per_cpu: true, mode: 'host' }
+  const active = [...operations.values()].find((op) => op.target === plugin.id && ['pending', 'running'].includes(op.state))
+  const reason = plugin.id === 'cpu_ebpf' ? 'permission_required' : plugin.state === 'incompatible' ? 'incompatible' : plugin.id === 'disk_io' ? 'missing' : undefined
+  return {
+    id: plugin.id, plugin_id: plugin.id, title: plugin.display_name, description: `实时采集与分析 ${plugin.display_name ?? plugin.id} 指标`, group: '系统资源',
+    state: active ? active.kind === 'feature_disable' ? 'disabling' : 'enabling' : saved?.failed && !current.length ? 'failed' : current.length ? 'enabled' : 'disabled',
+    desired_enabled: saved?.desired ?? !!current.length,
+    availability: { can_enable: !reason, reason_code: reason, message: reason === 'permission_required' ? '此功能需要 root 权限' : plugin.load_error },
+    config: current[0]?.config ?? saved?.config ?? defaults, default_config: defaults,
+    revision: current[0]?.applied_revision ?? saved?.revision ?? 0,
+    instances: current, config_schema: plugin.config_schema, ui_schema: plugin.ui_schema,
+    last_error: saved?.failed ? { message: saved.failed } : null, active_operation: active ?? null,
+  }
+}
 
 const operations = new Map<string, Operation>()
 const listeners = new Set<(code: string, message: string, instanceId?: number) => void>()
@@ -106,13 +127,13 @@ export const mockFetch: Fetcher = async (path, request) => {
   for (const [key, entry] of replay) if (entry.expires <= now) replay.delete(key)
   const previous = key ? replay.get(key) : undefined
   if (previous) {
-    if (previous.body !== body || previous.path !== path) return problem(409, 'idempotency_key_reuse', '请求标识已被使用')
+    if (previous.body !== body || previous.path !== method + ':' + path) return problem(409, 'idempotency_key_reuse', '请求标识已被使用')
     const headers = new Headers(previous.response.headers)
     headers.set('Idempotent-Replayed', 'true')
-    return json(await previous.response.clone().json(), 200, headers)
+    return json(await previous.response.clone().json(), previous.response.status, headers)
   }
   const response = mockResponse(segments, method, url, body ? JSON.parse(body) : {}, new Headers(request?.headers))
-  if (key && response.status === 202) replay.set(key, { body, path, response: response.clone(), expires: now + 60_000 })
+  if (key && response.ok && method !== 'GET') replay.set(key, { body, path: method + ':' + path, response: response.clone(), expires: now + 60_000 })
   return response
 }
 
@@ -120,6 +141,57 @@ function mockResponse(
   [resource, id]: string[], method: string, url: URL,
   body: Record<string, unknown>, headers: Headers,
 ): Response {
+  if (resource === 'features') {
+    const match = /^(.*):(enable|disable)$/.exec(id ?? '')
+    const plugin = plugins.find((p) => p.id === (match?.[1] ?? id))
+    if (method === 'GET' && id === undefined) return json({ catalog_revision: 1, features: plugins.map(featureSnapshot) })
+    if (!plugin) return problem(404, 'not_found', '功能不存在')
+    const feature = featureSnapshot(plugin)
+    if (method === 'GET') return json(feature)
+    if (mockControl.queueFull) return problem(429, 'too_many_requests', '操作队列已满')
+    if (feature.active_operation) return problem(409, 'operation_in_flight', '功能操作正在执行', { operation: feature.active_operation })
+    const action = method === 'PATCH' ? 'patch' : match?.[2]
+    if (!action) return problem(404, 'not_found', '功能操作不存在')
+    if (action === 'enable' && !feature.availability.can_enable) return problem(409, feature.availability.reason_code ?? 'unavailable', feature.availability.message ?? '功能不可用')
+    const config = action === 'patch' ? body.config : { ...feature.config, ...body.config as object }
+    if (action !== 'disable') {
+      const schema = readConfigSchema(plugin.config_schema)
+      const error = schema ? validation(schema, config) : undefined
+      if (error) return error
+    }
+    if (action === 'patch') {
+      const force = headers.get('If-Match') === '*' && url.searchParams.get('force') === '1'
+      if (!force && (body.revision !== feature.revision || headers.get('If-Match') !== `"rev-${feature.revision}"`)) {
+        return problem(412, 'precondition_failed', '配置已被他人修改', { current_revision: feature.revision, current: feature })
+      }
+    }
+    if (action === 'disable' && !feature.instances.length) return json(feature)
+    if (action === 'enable' && feature.instances.length && JSON.stringify(config) === JSON.stringify(feature.config)) return json(feature)
+    const revision = action === 'disable' ? feature.revision : feature.revision + 1
+    const streamId = action === 'enable' && !feature.instances.length ? instanceCounter++ : feature.instances[0]?.stream_id
+    featureConfig.set(plugin.id, { config: feature.config, revision: feature.revision, desired: action !== 'disable' })
+    return accepted(`feature_${action}`, plugin.id, () => {
+      if (mockControl.failNext === action) {
+        mockControl.failNext = ''
+        featureConfig.set(plugin.id, { config: feature.config, revision: feature.revision, desired: action !== 'disable', failed: '模拟执行失败，请根据实际状态重试' })
+        emit('feature_updated', plugin.id)
+        throw new Error('模拟执行失败')
+      }
+      if (action === 'disable') {
+        for (const item of feature.instances) instances.splice(instances.indexOf(item), 1)
+      } else if (feature.instances.length) {
+        for (const item of feature.instances) { item.config = config as Instance['config']; item.applied_revision = item.desired_revision = revision }
+      } else {
+        plugin.state = 'loaded'
+        instances.push({ id: plugin.id, stream_id: streamId, plugin_id: plugin.id, version: plugin.version, state: 'running', desired_state: 'running',
+          applied_revision: revision, desired_revision: revision, priority: 10, config: config as Instance['config'], config_schema: plugin.config_schema, ui_schema: plugin.ui_schema,
+          stats: { step_us_ewma: 94, step_overruns: 0, dropped_samples: 0, dropped_data_frames: 0, series_count: 10, stalled_count: 0 } })
+      }
+      featureConfig.set(plugin.id, { config: action === 'disable' ? feature.config : config as Instance['config'], revision, desired: action !== 'disable' })
+      emit('feature_updated', plugin.id, streamId)
+      subscribers.forEach((refresh) => refresh())
+    }, revision, action === 'enable' ? plugin.id : undefined)
+  }
   if (method === 'GET') {
     if (resource === 'health') return json({
       status: 'ok', version: '0.1.0-mock', uptime_s: Math.floor(performance.now() / 1000), ws_clients: subscribers.size,
@@ -250,9 +322,9 @@ function mockResponse(
 
 const metricsFor = (instanceId: number) => [
   ...['total', ...Array.from({ length: 8 }, (_, index) => String(index))].map((cpu, index) => ({
-    id: instanceId * 16 + index, metric: 'cpu.usage', unit: 'percent', labels: { cpu } as Record<string, string>,
+    instanceId, id: instanceId * 16 + index, metric: 'cpu.usage', unit: 'percent', labels: { cpu } as Record<string, string>,
   })),
-  { id: instanceId * 16 + 9, metric: 'system.load1', unit: 'count', labels: {} as Record<string, string> },
+  { instanceId, id: instanceId * 16 + 9, metric: 'system.load1', unit: 'count', labels: {} as Record<string, string> },
 ]
 
 
@@ -265,11 +337,11 @@ function sample(entry: ReturnType<typeof metricsFor>[number], time: number) {
 
 const encoder = new TextEncoder()
 
-function writeDict(seq: number, entries: ReturnType<typeof metricsFor>, deleted = false) {
+function writeDict(seq: number, entries: ReturnType<typeof metricsFor>, deleted = false, more = false) {
   const encoded = entries.map((entry) => ({
     ...entry, strings: [entry.metric, entry.unit, ...Object.entries(entry.labels).flat()].map((value) => encoder.encode(value)),
   }))
-  const bytes = encoded.reduce((sum, entry) => sum + 8 + entry.strings.reduce((n, str) => n + str.length + 2, 0), 4)
+  const bytes = encoded.reduce((sum, entry) => sum + 12 + entry.strings.reduce((n, str) => n + str.length + 2, 0), 4)
   return encodeFrame(Frame.Dict, seq, bytes, (view) => {
     let offset = 4
     view.setUint32(0, entries.length, true)
@@ -280,16 +352,17 @@ function writeDict(seq: number, entries: ReturnType<typeof metricsFor>, deleted 
     }
     for (const entry of encoded) {
       view.setUint32(offset, entry.id, true)
-      view.setUint8(offset + 4, ValueType.Gauge)
-      view.setUint8(offset + 5, Number(deleted))
-      offset += 6
+      view.setUint32(offset + 4, entry.instanceId, true)
+      view.setUint8(offset + 8, ValueType.Gauge)
+      view.setUint8(offset + 9, Number(deleted))
+      offset += 10
       str(entry.strings[0])
       str(entry.strings[1])
       view.setUint16(offset, Object.keys(entry.labels).length, true)
       offset += 2
       entry.strings.slice(2).forEach(str)
     }
-  })
+  }, more ? 2 : 0)
 }
 
 function writeData(seq: number, entries: ReturnType<typeof metricsFor>, from: bigint, count: number, period: number) {
@@ -327,7 +400,8 @@ export function mockTransport(): Transport {
   const refresh = () => {
     const current = new Set(instances.flatMap((entry) => entry.stream_id ?? []))
     for (const id of dictionary) if (!current.has(id)) deliver(writeDict(seq++, metricsFor(id), true))
-    deliver(writeDict(seq++, [...current].flatMap(metricsFor)))
+    deliver(writeDict(seq++, [...current].flatMap(metricsFor), false, true))
+    deliver(writeDict(seq++, []))
     dictionary = current
   }
   const event = (code: string, message: string, instanceId = 0) => {
@@ -355,7 +429,9 @@ export function mockTransport(): Transport {
     },
     send: (buffer) => {
       if (parseHeader(buffer).type === Frame.Resync) {
+        clearInterval(interval)
         deliver(encodeResync(seq++, BigInt(Math.max(0, seq - 2))))
+        refresh()
         return
       }
       if (parseHeader(buffer).type !== Frame.Subscribe) return
@@ -387,7 +463,7 @@ export function mockTransport(): Transport {
     subscribers.add(refresh)
     transport.onopen?.()
     deliver(encodeFrame(Frame.Hello, seq++, 28, (view) => {
-      view.setUint16(0, 1, true)
+      view.setUint16(0, 2, true)
       view.setBigUint64(4, 1n, true)
       view.setBigUint64(12, timeNs(), true)
       view.setUint32(24, 5000, true)

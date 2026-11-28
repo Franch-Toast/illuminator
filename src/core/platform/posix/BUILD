@@ -13,6 +13,6 @@ cc_library(
         "posix_timer_fd.h",
     ],
     target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//src/core:__subpackages__"],
+    visibility = ["//src/core:__subpackages__", "//src/cli:__pkg__"],
     deps = ["//src/core"],
 )

@@ -37,6 +37,9 @@ struct CatalogEntry {
     uint64_t capabilities = 0;
     CatalogState state = CatalogState::kAvailable;
     bool needs_root_unmet = false;
+    uint64_t mtime_ns = 0;
+    bool file_missing = false;
+    bool update_available = false;
     uint32_t references = 0;
     uint32_t quarantine_reason = 0;
     std::string reason;

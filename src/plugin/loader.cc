@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <sys/stat.h>
 
 #if defined(__linux__)
 #include <dlfcn.h>
@@ -170,6 +171,87 @@ Status Loader::discover(std::string path) {
     const auto snapshot = catalog_.snapshot();
     if (!snapshot->paths.count(entry.path))
         catalog_.publish(entry);
+    return Status::Ok();
+}
+
+Status Loader::probe(std::string path) {
+    if (!on_management()) return wrong_lane();
+    path = full_path(path);
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) {
+        const auto snapshot = catalog_.snapshot();
+        auto it = snapshot->paths.find(path);
+        CatalogEntry entry;
+        if (it != snapshot->paths.end()) entry = it->second;
+        entry.path = path; entry.file_missing = true;
+        if (entry.state != CatalogState::kLoaded) {
+            entry.state = CatalogState::kFailed; entry.reason = "file_missing";
+        }
+        catalog_.publish(entry); probe_cache_.erase(path);
+        return Status::Error(StatusCode::kIo, "plugin file missing");
+    }
+    const uint64_t mtime = uint64_t(st.st_mtim.tv_sec)*1000000000 + st.st_mtim.tv_nsec;
+    const auto stamp = std::make_pair(mtime, uint64_t(st.st_size));
+    if (probe_cache_.count(path) && probe_cache_[path] == stamp) return Status::Ok();
+    for (auto& [key, library] : libraries_) {
+        if (library.entry.path != path) continue;
+        library.entry.update_available = library.entry.mtime_ns != mtime;
+        library.entry.file_missing = false;
+        catalog_.publish(library.entry); probe_cache_[path] = stamp;
+        return Status::Ok();
+    }
+    CatalogEntry entry; entry.path = path; entry.state = CatalogState::kFailed;
+#if defined(__linux__)
+    void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) { const char* e = dlerror(); entry.reason = std::string("dlopen_failed: ") + (e ? e : ""); }
+    else {
+        dlerror(); auto symbol = dlsym(handle, "il_plugin_entry");
+        if (dlerror() || !symbol) entry.reason = "symbol_missing: il_plugin_entry";
+        else entry = validate(reinterpret_cast<const il_plugin_v1* (*)()>(symbol)(), path, geteuid()==0);
+        // All strings have been copied; no function/descriptor pointer escapes probe.
+        if (!close_library(handle)) { entry.state = CatalogState::kFailed; entry.reason = "probe_dlclose_failed"; }
+    }
+#else
+    entry.reason = "dlopen_unsupported";
+#endif
+    entry.mtime_ns = mtime;
+    catalog_.publish(entry, entry.state != CatalogState::kAvailable);
+    probe_cache_[path] = stamp;
+    return entry.state == CatalogState::kAvailable ? Status::Ok() : Status::Error(StatusCode::kConfiguration, "plugin probe failed");
+}
+
+Status Loader::refresh() {
+    if (!on_management()) return wrong_lane();
+    const auto snapshot = catalog_.snapshot();
+    for (const auto& [path, entry] : snapshot->paths) { const auto status = probe(path); (void)status; }
+    return Status::Ok();
+}
+
+Status Loader::ensure_loaded(std::string path) {
+    if (!on_management()) return wrong_lane();
+    Library* library = nullptr;
+    const auto status = open(full_path(path), &library);
+    if (!status.ok()) return status;
+    struct stat st{};
+    if (stat(library->entry.path.c_str(), &st)==0)
+        library->entry.mtime_ns = uint64_t(st.st_mtim.tv_sec)*1000000000 + st.st_mtim.tv_nsec;
+    library->entry.state = CatalogState::kLoaded;
+    catalog_.publish(library->entry);
+    return Status::Ok();
+}
+
+Status Loader::unload_path(std::string path) {
+    if (!on_management()) return wrong_lane();
+    path = full_path(path);
+    for (auto it=libraries_.begin();it!=libraries_.end();++it) {
+        auto& library = it->second;
+        if (library.entry.path != path) continue;
+        if (library.facts.references) return Status::Error(StatusCode::kState,"plugin has instances");
+        const auto decision = unload(library,clock_.NowNs(),true);
+        if (decision.action != UnloadAction::kClose) return Status::Error(StatusCode::kState,"plugin cannot be safely unloaded");
+        auto entry=library.entry; entry.state=CatalogState::kAvailable;
+        catalog_.publish(entry); libraries_.erase(it); return Status::Ok();
+    }
     return Status::Ok();
 }
 

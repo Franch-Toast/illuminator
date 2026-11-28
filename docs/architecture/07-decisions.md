@@ -21,6 +21,7 @@
 | ADR-013 | 插件同进程 `.so`（进程隔离留二期） | 已接受 |
 | ADR-014 | L1 聚合放 core，插件只做 L0 采样 | 已接受 |
 | ADR-015 | 前端 schema 驱动面板 + 注册表回落 | 已接受 |
+| ADR-016 | WS 每连接 strand + 单 `async_write`；对外统一 epoch ns；`series_id` 不复用 | 已接受 |
 
 ---
 
@@ -111,7 +112,7 @@
 
 ## ADR-005 四类线程车道
 
-**决策**：线程模型固定为四类车道：①**Reactor**（1 线程）②**compute**（N 线程，内含 blocking 子池 M 线程，按 `IL_CAP_BLOCKING_STEP` 路由）③**server**（1~2 线程 + 每 WS 连接 1 个 writer）④**management**（1 线程）。线程总数与插件数量无关。
+**决策**：线程模型固定为四类车道：①**Reactor**（1 线程）②**compute**（N 线程，内含 blocking 子池 M 线程，按 `IL_CAP_BLOCKING_STEP` 路由）③**server**（1~2 线程；WS 每连接一个 asio strand + 单在途 `async_write`，不占独立线程）④**management**（1 线程）。另设 timing（1）与 L1（1）两个专用线程。实际线程数与插件数量无关。
 
 **背景**：两位架构师给出不同方案：arch-r1 主张四类车道（Reactor/compute/IO/server/management 五类），archx-r1 主张「单池轮转」。分歧点在「阻塞型插件是否值得独立资源」与「车道数是否过多」。
 
@@ -183,7 +184,7 @@
 
 | 维度 | 单 Reactor + 池 | 每插件一线程 | 每插件一进程 |
 |------|-----------------|--------------|--------------|
-| 线程数 | 固定 6~8 | O(实例数) | O(实例数) 进程 |
+| 线程数 | 固定 9（默认） | O(实例数) | O(实例数) 进程 |
 | 公平性 | 显式可控（band + 预算） | 依赖 OS CFS | 依赖 OS |
 | 数据共享成本 | 零 | 零 | 高（IPC + 序列化） |
 | 热插拔 | `dlopen` 简单 | 简单 | 需 fork/exec 协议 |
@@ -353,7 +354,32 @@
 
 ---
 
-## 附录：被否决 / 推迟的方案索引
+## ADR-016 WS 每连接 strand + 单 `async_write`；对外统一 epoch ns；`series_id` 不复用
+
+**决策**：三项实现层决策，服务端与前端均按此实现：
+
+1. **WS 并发模型**：每连接一个 Boost.Asio `strand`，同一时刻只有一个在途 `async_write`；不再为每个连接分配 writer 线程。有界发送队列（`ws_queue_bytes`/`ws_queue_frames`）不变，控制帧队列满时关闭连接（1008）。
+2. **时间域**：WS（HELLO/DICT 引用/DATA/EVENT/SUBSCRIBE `since_ns`）与 REST 对外统一使用 **epoch 纳秒**；宿主内部仍用 `CLOCK_MONOTONIC`，由 L1 用**单锚点**（`steady_anchor_ns`/`epoch_anchor_ns`）转换，`delta_u32_us` 只改基准、absolute 重写时间数组。前端用 HELLO 的 `server_time_ns` + `performance` 锚点，不按数值猜 offset。
+3. **`series_id` 生命周期**：进程内单调递增、**不复用**。实例销毁后不归还 id，避免旧 DATA 落到新 owner；u32 耗尽按配额错误（`IL_ERR_QUOTA`）处理。
+
+**背景**：早期设计写「每连接一个 writer 线程」「series_id 删除后归还复用」，实现时发现前者把线程数与连接数耦合（50 连接即多 50 线程），后者的复用窗口会让旧批次的 DATA 引用到新 owner 的字典条目，必须额外同步排空逻辑才能安全。
+
+**备选**：
+1. 每连接 writer 线程——语义简单，但线程数与连接数耦合；
+2. 每连接 strand + 单在途写——单线程即可串行化写，队列语义不变；
+3. `series_id` 复用 + 排空/重绑协议——省 id 空间，但引入额外的时序约束。
+
+**理由**：方案 2 把「同时只有一帧在写」的语义交给 asio 执行序列保证，线程数固定、背压逻辑不变；`series_id` 不复用则从根上消除了「旧 DATA 误入新 owner」这一类竞态，u32 空间（约 42 亿）对单进程监控场景足够。epoch ns 统一让前端与 REST/日志对时不需要维护多套时间基准。
+
+**影响**：
+- WS 的 `seq` 只在真正写帧时分配，RESYNC 不会插到旧 DATA 之前；
+- L1 是唯一的 monotonic→epoch 转换点，其他层不得再做转换；
+- 前端按 `(instance_id, series_id)` 绑定 series，不能跨 session 缓存 id；
+- 若未来 `series_id` 空间耗尽，需要引入 run_id 或重启进程，而不是回收 id。
+
+**状态**：已接受（2026-11-28，随实现落地）。
+
+---
 
 | 方案 | 结论 | 原因 | 相关 ADR |
 |------|------|------|----------|

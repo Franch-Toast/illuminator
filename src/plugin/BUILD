@@ -19,8 +19,6 @@ cc_library(
         "host_services.cc",
         "lifecycle.cc",
         "loader.cc",
-        "schema.cc",
-        "schema.h",
         "unload_policy.cc",
     ],
     hdrs = [
@@ -36,12 +34,21 @@ cc_library(
     }),
     visibility = ["//src/cli:__pkg__"],
     deps = [
+        ":schema",
         ":catalog_iface",
         ":lifecycle_iface",
         "//src/abi:il_plugin",
         "//src/core",
         "//src/data",
     ],
+)
+
+cc_library(
+    name = "schema",
+    srcs = ["schema.cc", "config_validator.cc"],
+    hdrs = ["schema.h"],
+    visibility = ["//src/server:__pkg__", "//src/cli:__pkg__"],
+    deps = ["//src/data", "@nlohmann_json//:json"],
 )
 
 cc_test(

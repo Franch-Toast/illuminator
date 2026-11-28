@@ -418,50 +418,47 @@ const il_plugin_v1* il_plugin_entry(void) { return &kDesc; }
 - **V7（待验证）**：`batch_begin` 的 `max_bytes` 与调度器 `step_budget_bytes` 的双重限额在嵌套使用（事件 + 指标混写）时的实际峰值内存。
 - 未覆盖：插件签名校验、插件沙箱、ABI v2 的进程隔离形态（只保留设计方向）。
 
-## 实现状态（2026-11-26）
+## 实现状态（2026-11-28）
 
-> 口径：`src/abi` 与 `src/plugin` 已实现并通过单测（`//src/abi:c99_syntax_test`、`//src/abi:cpp17_syntax_test`、`//src/plugin:plugin_test`、`//src/plugin:host_services_test`）。**没有任何真实插件**（`src/plugins` 不存在），因此所有验证都跑在 `src/testkit` 的 fixture `.so` 上。标「工作区未提交」的条目属于 `fix-core` 正在进行的改动。
+> 口径：`src/abi`、`src/plugin`、`src/cli/runtime.cc` 的接线均已实现；`src/plugins/cpu_proc` 是第一个真实插件（C11 + `plugin_so` 宏）。宿主的 batch sink、`cancel_all`、调度/定时器撤销均已接入 runtime。conformance 套件仍未提供。
 
 ### 已实现
 
 | 文档章节 | 实现 | 位置 / 目标 |
 |----------|------|-------------|
 | §2 头文件 | 完整 ABI v1：错误码、`il_str`、能力位、step 标志、`kind`、`value_type`、`il_host_v1`、`il_plugin_v1`、唯一导出 `il_plugin_entry` | `src/abi/il_plugin.h:21-166`；`//src/abi:il_plugin` |
-| §2 跨语言可用 | 同一头文件分别以 `-std=c99` 与 `-std=c++17` 编译通过（编译期测试，无运行时断言） | `src/abi/c99_syntax_test.c`、`src/abi/cpp17_syntax_test.cc` |
-| §3 版本协商 1–6 步 | `dlopen` → `dlsym` → 入口判空 → `struct_size` 下限（`offsetof(destroy) + sizeof`）→ `abi_major` 相等 → 取 `min(struct_size, sizeof)` 拷贝 | `src/plugin/loader.cc:86-135`、`:196-235` |
-| §3 版本协商 7–9 步 | 七个函数指针逐个判空、三个 schema 非空与 JSON 合法、`kind`/`capabilities` 合法性 | `src/plugin/loader.cc:86-160`；`src/plugin/schema.cc` |
-| §3 第 10 步 `needs_root` | `geteuid()==0` 判定，置 `needs_root_unmet`，不拒载 | `src/plugin/loader.cc:219`、`src/plugin/lifecycle.cc:137-144` |
-| §3 拒绝带原因 | 所有拒载都写 `CatalogEntry::reason` 并进入 `load_errors` | `src/plugin/catalog.cc:11-36` |
+| §2 跨语言可用 | 同一头文件分别以 `-std=c99` 与 `-std=c++17` 编译通过 | `//src/abi:c99_syntax_test`、`:cpp17_syntax_test` |
+| §3 版本协商 1–9 步 | `dlopen` → `dlsym` → `struct_size` 下限 → `abi_major` 相等 → 函数指针与 schema 校验 | `src/plugin/loader.cc:86-235`、`src/plugin/schema.cc` |
+| §3 第 10 步 `needs_root` | `geteuid()==0` 判定，置 `needs_root_unmet`，不拒载 | `src/plugin/loader.cc:219`、`:137-144` |
+| §3 拒绝带原因 | 所有拒载写 `CatalogEntry::reason` 并进入 `load_errors` | `src/plugin/catalog.cc` |
+| §3 目录清单 | `Loader::probe/refresh`：只取描述符立即 `dlclose`，失败也发布原因；`CatalogEntry` 带 `mtime_ns`/`file_missing`/`update_available` | `src/plugin/loader.h:42-43`、`src/plugin/catalog_iface.h:40-42` |
 | §4 线程契约 | management 车道带线程断言；`step` 单在途由 `Lifecycle` 的 `in_flight` 与调度器 CAS 双重保证 | `src/plugin/loader.h:86-88`、`src/plugin/lifecycle.h:36`、`src/core/lifecycle.h:11-35` |
 | §5 生命周期语义 | `configure(dry=1/0)`、`start`、`pause`、`stop`、`destroy` 的状态校验与错误传播 | `src/plugin/lifecycle.cc:98-235` |
-| §5.1 `step` 细节 | `IL_STEP_MORE` 计 `step_more_ignored`；零数据合法；背压/配额错误按 ABI 返回 | `src/plugin/lifecycle.cc:264`、`src/data/batch_builder.cc` |
-| §6.1 三层防线 | `in_flight` 计数 + `generation` 失效 + `cancel_all` 兜底（`HostServices::cancel_all`） | `src/plugin/host_services.h:25`、`src/plugin/host_services.cc` |
-| §6.2/6.3 卸载策略 | `auto`/`quarantine`/`strict` 三模式；C1–C7 判据映射为 `QuarantineReason` 位掩码；`max_quarantined` 上限 | `src/plugin/unload_policy.h:8-45`、`src/plugin/unload_policy.cc:5-35`；`src/plugin/loader.h:15-19` |
-| §6.3 C6（arena 归零） | 用 `weak_ptr` 观察 arena 生命周期，`arenas_released` 由是否全部过期决定 | `src/plugin/loader.cc:365-366`、`:394-399`（工作区未提交） |
-| §6.4 卸载流程 1–6 步 | 置 `Quiescing` → `generation++` → 等 `in_flight==0` → `stop` → `destroy` → Catalog 移除 | `src/plugin/lifecycle.cc:200-235`、`src/plugin/loader.cc:330-360` |
-| §7 加载事务 | `dlopen`/校验/`create`/`configure`/`start` 失败时按步回滚并保留 Catalog 快照 | `src/plugin/loader.cc:196-320` |
-| §9 部分一致性用例 | 加载/卸载 1 000 次循环并断言映射已释放（`kStrict`）、arena 保留触发 quarantine 与释放后重试 | `src/plugin/plugin_test.cc:355-380`、`:382-430` |
+| §5.1 `step` 细节 | `IL_STEP_MORE` 计 `step_more_ignored`；零数据合法；背压/配额按 ABI 返回 | `src/plugin/lifecycle.cc:264`、`src/data/batch_builder.cc` |
+| §6.1 三层防线 | `in_flight` 计数 + `generation` 失效 + `cancel_all` 兜底；`cancel_all` 接到 `unschedule` | `src/plugin/host_services.h:19-27`、`src/cli/runtime.cc:506-508` |
+| §6.2/6.3 卸载策略 | `auto`/`quarantine`/`strict`；C1–C7 → `QuarantineReason` 位掩码；`max_quarantined` 上限 | `src/plugin/unload_policy.h:8-45`、`src/plugin/loader.h:15-19` |
+| §6.3 C6（arena 归零） | `weak_ptr` 观察 arena 生命周期 | `src/plugin/loader.cc:365-399` |
+| §6.4 卸载流程 | 置 `Quiescing` → `generation++` → 等 `in_flight==0` → `stop` → `destroy` → Catalog 移除 | `src/plugin/lifecycle.cc:200-235`、`src/plugin/loader.cc:330-360` |
+| §7 加载事务 | `dlopen`/校验/`create`/`configure`/`start` 失败按步回滚并保留 Catalog 快照 | `src/plugin/loader.cc:196-320` |
+| §7 第 8 步 WS 通知 | 状态变更经 `Hub` 推 `EVENT`（instance_state / watchdog_stall 等） | `src/cli/runtime.cc:861-900`、`src/server/ws/hub.cc` |
+| §9 一致性用例 | 1 000 次 `kStrict` 卸载循环、arena 保留触发 quarantine 与释放后重试 | `src/plugin/plugin_test.cc:355-430` |
+| 宿主 batch 通路 | `Hooks::batch` → runtime 有界队列（512）→ L1 线程 | `src/cli/runtime.cc:440-460`、`:506` |
 
-### 未实现
+### 未实现 / 未覆盖
 
-| 条目 | 归属 | 阻塞原因 |
-|------|------|----------|
-| **conformance 套件 K1–K17** | 待 M4 | `//src/testkit` 只有 `fake_host_test`，没有 `conformance_test` 目标，也没有 K1–K17 的逐项用例；`src/plugins` 不存在，套件无被测对象 |
-| K1 导出符号检查进 CI | 待 M4 | 命令已在 06 §3 定义，但 `//src/plugins/...` 为空，CI 里没有可跑的目标 |
-| §6.4 第 8–9 步的宽限期定时器 | 待 M4 | `Loader::next_deadline_ns()` 已提供（`src/plugin/loader.h:51`），但除单测外**无调用方**；把到期时间挂到 Reactor 定时器的编排不存在 |
-| 调度触发源撤销（§6.4 第 2 步 `scheduler 移除该实例的所有 timer`） | 待 M4 | 需要「实例 → timer 集合」的反向索引，`TimerService` 只有 `Cancel(TimerId)`；宿主侧编排未接线 |
-| 回调撤销的 Reactor 侧落地 | 待 M4 | `HostServices::Hooks::cancel_all` 已定义并被 `Lifecycle` 调用，但没有生产实现去真正 fence timer/fd/post |
-| 批次消费队列 | 待 M4/M5 | `Hooks::batch` sink 已提供，生产侧只有测试 lambda；没有把 `Batch` 投递给 Aggregator 的队列 |
-| §7 第 8 步 WS 通知 | 待 M5 | 依赖 `src/server` |
+| 条目 | 归属 | 说明 |
+|------|------|------|
+| **conformance 套件 K1–K17** | 未提供 | 没有 `conformance_test` 目标与逐项用例；`cpu_proc` 目前靠自身 `plugin_test` + 集成测试 |
+| K1 导出符号检查进 CI | 未接入 | 命令在 06 §3 定义，CI 未执行 |
+| §6.4 宽限期定时器 | 惰性判定 | 只在 `Loader::collect()` 被调用时比较 `last_unref_ns + unload_grace_ms`；`next_deadline_ns()` 无主动定时器调用方 |
+| **V6（`dlclose` 长循环）** | 未实测 | 现有回归是 1 000 次 `kStrict` 循环，不是 ASAN 10 000 次 |
 | **V7（峰值内存）** | 未实测 | 见 §11 |
-| **V6（`dlclose` 长循环）** | 未实测 | 现有回归是 1 000 次 `kStrict` 循环，不是 10 000 次 ASAN 循环；V6 仍待验证 |
 
 ### 与文档不一致的实现选择
 
 | 项 | 文档 | 实现 | 收口方 |
 |----|------|------|--------|
-| 卸载回归规模 | §11 与 [06 §6](06-engineering.md) 写「ASAN 10 000 次」 | 仓库内现有用例是 1 000 次 `kStrict` 循环（`plugin_test.cc:368`），非 ASAN、非 10 000 次 | 待 M4 补 ASAN 长循环任务；文档数字暂不改口，按未实测对待 |
-| 宽限期判定 | §6.3 C2「用 Reactor 定时器回调复查」 | 宽限期是**惰性判定**：只在 `collect()` 被调用时比较 `last_unref_ns + unload_grace_ms`；没有主动定时器 | plugin 层与 M4 的接线方；接口已留 `next_deadline_ns()` |
-| quarantine 的降级粒度 | §6.3「任一不满足即 quarantine，不再尝试 dlclose」 | 实现区分「永久原因」与「arena 未释放」：后者在引用全部释放后可由 `collect()` 重试卸载 | plugin 层；该行为更宽松，需在 04 的运维文档中说明 |
-| 同一插件串行 `dlopen` | §7「同一 `(id, abi_major, version)` 的并发 `load` 由 operation 序列化」 | operation 层不存在（`src/server`），当前靠 `Loader` 的 management 线程断言保证串行 | 待 M5 |
-| `IL_CAP_PROFILE` 置位 | §9 K4「允许，v1.0 无写入 API」 | 加载时打一条 `IL_LOG_WARN`（`src/plugin/loader.cc:226-228`），不拒载 | 与文档一致，仅记录在案 |
+| 卸载回归规模 | §11 与 [06 §6](06-engineering.md) 写「ASAN 10 000 次」 | 仓库内是 1 000 次 `kStrict` 循环（`plugin_test.cc:368`），非 ASAN | 未实测，文档按此口径 |
+| 宽限期判定 | §6.3 C2「用 Reactor 定时器回调复查」 | 惰性判定，无主动定时器 | 接口已留 `next_deadline_ns()` |
+| quarantine 的降级粒度 | §6.3「任一不满足即 quarantine」 | 「arena 未释放」类原因在引用全部释放后可由 `collect()` 重试卸载 | 行为更宽松，已记录 |
+| `IL_CAP_PROFILE` 置位 | §9 K4「允许，v1.0 无写入 API」 | 加载时打一条 `IL_LOG_WARN`，不拒载 | 与文档一致 |

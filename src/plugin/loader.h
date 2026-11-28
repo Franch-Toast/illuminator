@@ -39,10 +39,19 @@ class Loader {
     // removal, but no call can enter plugin code after the lifecycle gate
     // closes.
     [[nodiscard]] core::Status discover(std::string path);
+    [[nodiscard]] core::Status probe(std::string path);
+    [[nodiscard]] core::Status refresh();
+    [[nodiscard]] core::Status ensure_loaded(std::string path);
+    [[nodiscard]] core::Status unload_path(std::string path);
     [[nodiscard]] core::Status load(std::string path, InstanceOptions options,
                                     std::shared_ptr<Lifecycle>* instance);
     [[nodiscard]] core::Status remove(uint32_t instance,
                                       std::chrono::milliseconds timeout);
+    // Management-lane diagnostic: failed cancellation may keep the native
+    // instance and its hook context reachable. Retain that context until false.
+    bool has_instance(uint32_t instance) const noexcept {
+        return on_management() && instances_.count(instance) != 0;
+    }
     // Also retries a quarantine caused solely by arenas once all references
     // have been released. Other quarantine reasons are permanent.
     [[nodiscard]] core::Status collect();
@@ -96,6 +105,7 @@ class Loader {
     std::map<uint32_t, Active> instances_;
     size_t quarantined_ = 0;
     uint64_t arena_leak_unloads_ = 0;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> probe_cache_;
 };
 
 }  // namespace illuminator::plugin

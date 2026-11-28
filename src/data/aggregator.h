@@ -76,6 +76,8 @@ class Aggregator {
     uint64_t counter_resets(uint32_t instance, uint32_t series) const;
     static CounterRate counter_rate(uint64_t previous_ts, uint64_t previous,
                                     uint64_t ts, uint64_t value) noexcept;
+    uint64_t to_epoch(uint64_t steady_ns) const noexcept { return epoch(steady_ns); }
+    uint64_t to_steady(uint64_t epoch_ns) const noexcept;
 
    private:
     struct Window {

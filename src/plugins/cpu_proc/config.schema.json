@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "interval_ms": {"type": "integer", "minimum": 100, "maximum": 60000, "default": 1000, "title": "Sampling interval (ms)"},
+    "per_cpu": {"type": "boolean", "default": true, "title": "Per CPU usage"},
+    "raw_per_cpu": {"type": "boolean", "default": false, "title": "Per CPU jiffies"},
+    "proc_root": {"type": "string", "minLength": 1, "maxLength": 4095, "default": "/proc", "title": "Proc filesystem path"}
+  }
+}

@@ -36,7 +36,7 @@ cc_binary(
     srcs = ["fixture_plugin.c"],
     copts = ["-std=c99", "-fvisibility=hidden"],
     linkshared = True,
-    visibility = ["//src/plugin:__pkg__"],
+    visibility = ["//src/plugin:__pkg__", "//src/cli:__pkg__", "//src/server:__pkg__"],
     deps = ["//src/abi:il_plugin"],
 )
 
@@ -45,7 +45,7 @@ cc_binary(
     srcs = ["fixture_plugin.c"],
     copts = ["-std=c99", "-fvisibility=hidden", "-DIL_FIXTURE_NULL_ENTRY"],
     linkshared = True,
-    visibility = ["//src/plugin:__pkg__"],
+    visibility = ["//src/plugin:__pkg__", "//src/cli:__pkg__", "//src/server:__pkg__"],
     deps = ["//src/abi:il_plugin"],
 )
 
@@ -54,6 +54,6 @@ cc_binary(
     srcs = ["fixture_plugin.c"],
     copts = ["-std=c99", "-fvisibility=hidden", "-DIL_FIXTURE_NO_ENTRY"],
     linkshared = True,
-    visibility = ["//src/plugin:__pkg__"],
+    visibility = ["//src/plugin:__pkg__", "//src/cli:__pkg__", "//src/server:__pkg__"],
     deps = ["//src/abi:il_plugin"],
 )

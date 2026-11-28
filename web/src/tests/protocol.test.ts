@@ -37,7 +37,7 @@ function batch(type = ValueType.Gauge as number, absolute = false) {
 describe('binary stream', () => {
   it('checks the 16-byte header and exact payload length', () => {
     const buffer = encodeHeartbeat(Frame.Ping, 9, 123n)
-    expect(parseHeader(buffer)).toEqual({ type: 5, seq: 9, flags: 0 })
+    expect(parseHeader(buffer)).toEqual({ version: 2, type: 5, seq: 9, flags: 0 })
     expect(decodeFrame(buffer)).toEqual({ type: 'ping', time: 123n })
     expect(() => parseHeader(buffer.slice(0, 15))).toThrow(/帧头不完整/)
     expect(() => parseHeader(buffer.slice(0, -1))).toThrow(/负载长度/)
@@ -77,13 +77,13 @@ it('decodes mock HELLO, DICT and DATA using the production frame reader', async 
   transport.onmessage = ({ data }) => frames.push(data)
   try {
     await new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
-    expect(frames.map((frame) => parseHeader(frame).type)).toEqual([Frame.Hello, Frame.Dict])
+    expect(frames.map((frame) => parseHeader(frame).type)).toEqual([Frame.Hello, Frame.Dict, Frame.Dict])
     const hello = decodeFrame(frames[0])
     const dictionary = decodeFrame(frames[1])
     if (hello.type !== 'hello' || dictionary.type !== 'dict') throw new Error('expected HELLO and DICT')
     transport.send(encodeSubscribe(0, { instanceIds: [1], metrics: ['cpu.usage'], cadence: 1000, maxPoints: 2000, since: hello.time - 10_000_000_000n }))
     await new Promise<void>((resolve) => queueMicrotask(resolve))
-    const data = decodeFrame(frames[2], undefined, new Map(dictionary.entries.map((entry) => [entry.id, entry])))
+    const data = decodeFrame(frames[3], undefined, new Map(dictionary.entries.map((entry) => [entry.id, entry])))
     if (data.type !== 'data') throw new Error('expected DATA')
     expect(data.chunks).toHaveLength(9)
     expect(data.chunks[0].values.length).toBeGreaterThanOrEqual(10)

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "title": "CPU",
+  "group": "System",
+  "icon": "cpu",
+  "order": 10,
+  "summary": [
+    {"metric": "cpu.usage", "labels": {"cpu": "total"}, "unit": "percent", "stat": "last", "title": "CPU usage"},
+    {"metric": "system.load1", "unit": "count", "stat": "last", "title": "Load 1m"}
+  ],
+  "panels": [
+    {"id": "cpu.total", "type": "timeseries", "title": "Total CPU usage", "span": 6, "unit": "percent", "query": {"metric": "cpu.usage", "labels": {"cpu": "total"}}, "options": {"y_min": 0, "y_max": 100}},
+    {"id": "cpu.per", "type": "heatmap", "title": "Per CPU usage", "span": 6, "unit": "percent", "query": {"metric": "cpu.usage", "group_by": ["cpu"], "exclude_labels": {"cpu": "total"}}, "options": {"y_min": 0, "y_max": 100, "max_series": 128}},
+    {"id": "load1", "type": "stat", "title": "Load 1m", "span": 3, "unit": "count", "query": {"metric": "system.load1"}},
+    {"id": "load5", "type": "stat", "title": "Load 5m", "span": 3, "unit": "count", "query": {"metric": "system.load5"}},
+    {"id": "load15", "type": "stat", "title": "Load 15m", "span": 3, "unit": "count", "query": {"metric": "system.load15"}},
+    {"id": "context_switches", "type": "stat", "title": "Context switches /s", "span": 3, "unit": "per_second", "query": {"metric": "system.context_switch_rate"}},
+    {"id": "raw", "type": "table", "title": "All metrics", "span": 12, "query": {"metric": "*"}}
+  ],
+  "config_form": "auto"
+}

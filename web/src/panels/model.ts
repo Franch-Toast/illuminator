@@ -1,4 +1,4 @@
-import type { PanelSpec, UiSchema } from '../api/types'
+import type { PanelSpec, SummarySpec, UiSchema } from '../api/types'
 import type { Series, Gap } from '../ws/points'
 
 export const maxPoints = 2000
@@ -10,6 +10,7 @@ export function normalizeUiSchema(raw: unknown): UiSchema | undefined {
     if (!value || typeof value !== 'object') return
     const schema = value as UiSchema
     if (!Number.isInteger(schema.version) || !Array.isArray(schema.panels) || schema.panels.length > 64) return
+    if (schema.summary !== undefined && !Array.isArray(schema.summary)) return
     const ids = new Set<string>()
     for (const panel of schema.panels) {
       if (!panel || typeof panel.id !== 'string' || !panel.id || ids.has(panel.id) ||
@@ -26,7 +27,8 @@ export function matches(panel: PanelSpec, series: Series) {
   if (panel.query.metric === '*') {
     if (panel.type !== 'table' && panel.type !== 'list') return false
   } else if (panel.query.metric !== series.entry.metric) return false
-  return Object.entries(panel.query.labels ?? {}).every(([key, value]) => series.entry.labels[key] === value)
+  return Object.entries(panel.query.labels ?? {}).every(([key, value]) => series.entry.labels[key] === value) &&
+    !Object.entries(panel.query.exclude_labels ?? {}).some(([key, value]) => series.entry.labels[key] === value)
 }
 
 export function seriesName(panel: PanelSpec, series: Series) {
@@ -34,12 +36,13 @@ export function seriesName(panel: PanelSpec, series: Series) {
   return groups.map((key) => series.entry.labels[key]).filter(Boolean).join(' · ') || series.entry.metric
 }
 
-export function rangeSeries(panel: PanelSpec, series: Series[], range: number, frozen = false) {
-  const reference = frozen ? Math.max(...series.map((line) => line.points.at(-1)?.time ?? 0), 0) : Date.now() / 1000
+export function rangeSeries(panel: PanelSpec, series: Series[], range: number, frozen = false, instanceIds?: number[], now = Date.now() / 1000) {
+  const owned = instanceIds ? series.filter((line) => instanceIds.includes(line.entry.instanceId ?? 0)) : series
+  const reference = frozen ? Math.max(...owned.map((line) => line.points.at(-1)?.time ?? 0), 0) : now
   const cutoff = reference - range
   const limit = Math.max(1, Math.min(maxSeries, numericOption(panel, 'max_series') ?? maxSeries))
-  return series.filter((entry) => matches(panel, entry)).slice(0, limit)
-    .map(({ entry, points }) => ({ entry, points: points.filter((point) => point.time >= cutoff) }))
+  return owned.filter((entry) => matches(panel, entry)).slice(0, limit)
+    .map(({ entry, points, gaps }) => ({ entry, gaps, points: points.filter((point) => point.time >= cutoff) }))
     .filter((entry) => entry.points.length)
 }
 
@@ -54,8 +57,9 @@ export function aligned(series: Series[], gaps: Gap[], stack = false): [number[]
   for (const line of series) for (const point of line.points) timestamps.add(point.time)
   const times = [...timestamps].sort((a, b) => a - b).slice(-maxPoints)
   const values = series.map((line) => {
+    const ownBreaks = line.gaps ? new Set(line.gaps.flatMap(({ from, to }) => from !== undefined && to !== undefined && to > from ? [(from + to) / 2] : [])) : breaks
     const points = new Map(line.points.map(({ time, value }) => [time, typeof value === 'number' ? value : null]))
-    return times.map((time) => breaks.has(time) ? null : points.get(time) ?? null)
+    return times.map((time) => ownBreaks.has(time) ? null : points.get(time) ?? null)
   })
   if (stack) {
     for (let i = 1; i < values.length; i++) {
@@ -75,6 +79,7 @@ export function formatValue(value: number, unit?: string) {
     return `${(value / 1024 ** exp).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][exp]}`
   }
   const num = value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+  if (unit === 'per_second') return `${num}/s`
   if (unit === 'percent') return `${num}%`
   if (unit === 'seconds') return `${num} s`
   return unit && unit !== 'count' ? `${num} ${unit}` : num
@@ -88,4 +93,9 @@ export function mergePanels(previous: PanelSpec[], incoming: PanelSpec[]) {
     return match ? [match] : []
   })
   return [...existing, ...byId.values()]
+}
+
+export function summarySpecs(schema?: UiSchema): SummarySpec[] {
+  const raw = schema?.summary ?? schema?.panels.filter((p) => p.type === 'stat').map((p) => ({ ...p.query, title: p.title, unit: p.unit, stat: 'last' as const })) ?? []
+  return raw.filter((s) => typeof s?.metric === 'string' && ['last', 'max', 'avg'].includes(s.stat)).slice(0, 4)
 }

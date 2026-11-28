@@ -2,13 +2,13 @@
 
 > 读者：实现 `src/core` 的工程师、需要理解插件何时被调用的插件作者。
 > 前置：读完 [README](README.md)；Linux epoll/timerfd 基础。
-> 本文定义线程模型、事件循环、定时器、调度算法、预算、背压、慢插件隔离、生命周期状态机与启停顺序。
+> 本文定义线程模型、事件循环、定时器、调度算法、预算、背压、慢插件隔离、生命周期状态机与启停顺序。实现侧：`src/core` + `src/cli/runtime.cc` 的接线。
 
 ## 1. 设计目标与约束
 
 | 目标 | 量化口径 |
 |------|----------|
-| 线程数与插件数量解耦 | 默认 6~8 线程；100 个实例与 10 个实例用同一组线程 |
+| 线程数与插件数量解耦 | 默认 9 个线程（compute 2 + blocking 2 + server 2 + management 1 + timing 1 + L1 1）；100 个实例与 10 个实例用同一组线程 |
 | 每实例严格串行 | 任一实例同时在途 `step()` ≤ 1（硬不变量，靠调度器不靠锁） |
 | 公平性可计算上界 | 同 band 内 ready 实例的等待上界 ≈ 活跃实例数 × 单步预算 |
 | 慢插件不污染他人 | 长阻塞插件路由到独立 blocking 池；超预算被 watchdog 发现并停用 |
@@ -23,13 +23,17 @@
 
 | 车道 / 子池 | 默认线程数 | 运行什么 | 明确禁止 |
 |------|-----------|----------|----------|
-| **Reactor** | 1 | `epoll_wait`、timerfd 到期、eventfd 投递、inotify（插件目录） | 采集、序列化、阻塞 syscall、堆分配 |
+| **Reactor** | 1（设计车道；当前 runtime 未起独立线程，见下方说明） | `epoll_wait`、timerfd 到期、eventfd 投递、inotify（插件目录） | 采集、序列化、阻塞 syscall、堆分配 |
 | **compute**（子池 `compute`） | 2（`compute_threads`，1..N） | `step()`（普通插件）、L1 聚合、WS 帧编码 | 阻塞 syscall（read `/proc` 大文件、sleep） |
 | **compute**（子池 `blocking`） | 2（`blocking_threads`） | `step()`（声明 `IL_CAP_BLOCKING_STEP` 的插件） | 无限期阻塞（仍受 `step_timeout_ms` 约束） |
-| **server** | 2（`server_threads`，1~2）+ 每 WS 连接 1 writer | HTTP 解析与路由、WS 发送 | 触碰 Scheduler/Catalog 内部状态（只经快照与命令队列） |
+| **server** | 2（`server_threads`，1~2） | HTTP 解析与路由、WS 发送；WS 每连接一个 asio strand + 单在途 `async_write`，**不占独立线程** | 触碰 Scheduler/Catalog 内部状态（只经快照与命令队列） |
 | **management** | 1 | 生命周期状态机、配置应用、operation 推进、Catalog 重扫 | 执行插件业务逻辑 |
+| **timing** | 1 | `TimerService::DispatchDue` + watchdog 巡检（只写原子槽，不执行控制命令、不编码 EVENT） | 执行控制命令、编码数据帧 |
+| **L1** | 1 | `Aggregator::consume`（单写者）、字典增量、`Hub::publish` | 阻塞式 IO |
 
-线程总数 = `1 + compute_threads + blocking_threads + server_threads + #WS连接`。默认 = 1+2+2+2 = 7，加 1~N 个 WS writer。**与实例数无关**。
+实际线程数 = `compute_threads + blocking_threads + server_threads + 1(management) + 1(timing) + 1(L1)`，默认 **9**。WS 连接数不影响线程数（每连接只有 strand 与有界队列）。**与实例数无关**。
+
+> 实现取舍：当前 `src/cli/runtime.cc` 没有启动 `core::Reactor`，timerfd 由 timing 车道以 1 ms 周期调用 `DispatchDue` 驱动；`Reactor` 类与 one-shot/rearm 语义仍在 `//src/core/platform/posix` 中可用，留给需要 epoll 事件源（如 inotify）的路径。该差异记在文末状态表。
 
 ### 2.1 为什么不是「每插件一线程」
 
@@ -284,40 +288,37 @@ Complete(slot):                             # 任务返回后由 worker 调用
 ### 9.1 启动（严格顺序，任何一步失败即整体退出）
 
 ```
-1. 解析 CLI + illuminator.yaml（host 全局 schema 校验）
-2. 初始化日志（spdlog：stderr + 可选文件 sink）
-3. 创建 Clock / Reactor / TimerService
-4. 创建 compute 池、blocking 池、management 线程
-5. 创建 SeriesRegistry、BatchBuilder 池、Aggregator、Retention
-6. Catalog 首次扫描 plugin_dirs（同步扫描，异步加载）
+1. 解析 CLI + illuminator.yaml（host 全局字段校验，错误退出码 2）
+2. 初始化日志（stderr + 可选文件 sink）
+3. 启动 compute 池、blocking 池、scheduler runner、L1 线程
+4. management 线程内：创建 Catalog / Loader / TimerService / Scanner / Watchdog / timing 车道
+5. 同步扫描 plugin_dirs，逐个 probe（只取描述符，失败也发布原因）
+6. 发布首份快照（health/plugins/features），ready 返回
 7. 启动 server（bind + listen），注册 /api/v1/health 立即可用
-8. Reactor.run() 进入事件循环
-9. health 报告 ready=true；开始按配置加载 desired_state=Running 的实例
+8. 按配置 features[].enabled 与 instances[] 提交创建命令
 ```
 
 要点：
 - **health 先于插件可用**：前端可以立刻连上并展示加载进度，不必等所有插件就绪。
-- 插件按 `(priority, instance_id)` 排序后依次 `load → create → configure → start`，单实例失败不影响其他实例。
-- 启动阶段的失败写 `load_error`，实例进入 `Failed`，可后续手动重试。
+- 扫描与 `probe` 失败不阻塞启动：插件以 `failed`/`incompatible` 状态出现在 `/plugins` 与 `/features` 中，并带原因。
+- 启动期任何致命错误（端口占用、配置不可解析、监听地址非法）返回退出码 `70`，配置字段错误返回 `2`。
 
 ### 9.2 关闭（SIGTERM / SIGINT / `POST /api/v1/shutdown`）
 
 ```
-1. 置 shutting_down=true；health 返回 503，WS 推 EVENT(shutting_down)
-2. 停止接受新连接（server 层 close listen fd；已建立连接给 3 s 优雅期）
-3. Management：并行对所有实例执行 stop()（每个实例独立超时 step_timeout_ms，总超时 = 最大的那个 + 1 s）
-4. 等所有实例 in_flight==0；对未收敛的实例记 timeout 并跳过 destroy（进程即将退出，交给内核回收）
-5. flush L1 retention 到 sink（一期无 sink，仅打印统计）
-6. Reactor.stop()（写 eventfd，run() 返回）
-7. join compute → blocking → management → server 线程（顺序固定，避免析构期竞争）
-8. 按 unload_policy 处理句柄：auto/strict 在 in_flight==0 且无残留线程标记时 dlclose；quarantine 直接退出
-9. 日志 flush，退出码 0（有超时实例时为 0，但记录 warning）
+1. 置 shutting_down=true；health 返回 503，非 health 请求返回 503
+2. Runtime::stop()：通知 management 退出 → join management
+   （management 内停止 timing 与 watchdog、取消 pending operation）
+3. scheduler runner 停止；compute 池、blocking 池 Stop（排空在途任务）
+4. 置 L1 停止标志并唤醒，join L1 线程
+5. Server::stop()：关闭 acceptor 与已建立连接（WS 关闭码 1001）
+6. 退出码 0
 ```
 
 关键约束：
-- **先 stop 再 destroy 再 dlclose**，顺序不可颠倒；
-- `destroy` 必须在 `in_flight==0` 之后调用；`destroy` 本身不计入 `in_flight`（由 management 独占）；
-- 退出路径不调 `std::exit`（会跳过局部对象析构），用 `_exit` 仅在崩溃处理器中。
+- **先停管理面再停数据面**：停止期间不再接受新的 create/configure/start 命令；
+- `destroy` 必须在实例 `in_flight==0` 之后调用；`destroy` 本身不计入 `in_flight`；
+- 退出路径不调 `std::exit`（会跳过局部对象析构）；崩溃处理器是唯一使用 `_exit` 的地方。
 
 ## 10. 不变量与验收
 
@@ -333,56 +334,55 @@ Complete(slot):                             # 任务返回后由 worker 调用
 
 ## 11. 未覆盖与待验证
 
-- 单 Reactor 在 1000 实例规模的实际 CPU 占用（V3，M4 压测）。
+- 1000 实例规模的实际 CPU 占用（V3）：只做过 100 实例 × 1 Hz + 50 WS 的短压测，更大规模未测。
 - 优先级带的具体阈值（100 ms 分界）为初始取值，需按真实插件周期分布调整。
 - `band_reserve` 在极端洪泛下的效果未建模，只有定性保证。
 - 进程内无法抢占同步调用（已知边界，不在本期解决）。
 
-## 实现状态（2026-11-26）
+## 实现状态（2026-11-28）
 
-> 口径：`//src/core` 与 `//src/core/platform/*` 已实现且有单测；`src/server`、`src/cli`、`src/plugins` 不存在，凡依赖它们的条目均未接线。标「工作区未提交」的条目属于 `fix-core` 正在进行的改动，`HEAD` 上尚无。
+> 口径：`//src/core` 与 `//src/cli/runtime.cc` 的生产接线均已实现，本文以 runtime 的实际行为为准；`src/server`、`src/cli` 已存在，不再有「未接线」条目。测试目标名以仓库实际结果为准。
 
 ### 已实现
 
 | 文档章节 | 实现 | 位置 / 目标 |
 |----------|------|-------------|
-| §2 线程模型 | `ThreadPool` 分 `PoolKind{kCompute, kBlocking}` 两种池；按 `IL_CAP_BLOCKING_STEP` 选择池的 `PoolForCapabilities`/`RouteStep` | `src/core/thread_pool.h:17`、`:55-56`；`//src/core:core` |
-| §2 server / management 车道 | 无独立线程对象；management 车道以「创建线程 == 当前线程」断言表达 | `src/plugin/catalog.h:17`、`src/plugin/loader.h:86-88` |
-| §3 Reactor | `Watch/Rearm/Unwatch/Post/NowNs/Run/Stop`；one-shot + 显式 rearm | `src/core/reactor.h:45-58`、`src/core/platform/posix/posix_reactor.cc:127`；`//src/core/platform/posix:posix` |
+| §2 线程模型 | compute / blocking 两个 `ThreadPool`；management、timing、L1 各 1 线程；server 线程数来自 `server_threads` | `src/cli/runtime.cc:144-146`、`:971-977`、`src/server/server.h:10-14` |
+| §2 server 车道 | `io_context` 由 `server_threads`（默认 2）个线程 run；WS 每连接一个 asio strand + 单在途 `async_write`，**无每连接线程** | `src/server/server.cc:17`、`src/server/ws/session.cc:399-420` |
+| §2 timing / L1 车道 | timing 线程 1 ms 周期调用 `TimerService::DispatchDue`；L1 线程消费批次、增量字典并 `Hub::publish` | `src/cli/runtime.cc:119-133`、`:676-700` |
+| §3 Reactor | `Reactor` 类与 POSIX 实现（one-shot + 显式 rearm）可用；**runtime 未启动独立 Reactor 线程**（见下表取舍） | `src/core/reactor.h:45-58`、`src/core/platform/posix/posix_reactor.cc:127` |
 | §3 非 Linux 桩 | 接口先行，返回未实现 | `src/core/platform/null/null_platform.cc`；`//src/core/platform/null:null` |
 | §4.1 定时器 | timerfd + 最小堆，绝对 deadline + period 推进 | `src/core/timer_service.h:22-52`、`src/core/platform/posix/posix_timer_fd.cc` |
 | §4.2 misfire | `fire_once` / `skip` / `backfill` 三策略，`kMaxBackfill = 8` | `src/core/timer_service.h:20`、`:52`；`src/core/timer_service.cc:108-110` |
-| §4.3 tick 合并 | 一次 `DispatchDue` 只发一次 `EnqueueBatch`；单实例同 tick 去重 | `src/core/timer_service.cc:132-136`、`src/core/scheduler.cc:123-129`（工作区未提交） |
+| §4.3 tick 合并 | 一次 `DispatchDue` 只发一次 `EnqueueBatch`；单实例同 tick 去重 | `src/core/timer_service.cc:132-136`、`src/core/scheduler.cc:123-129` |
 | §5.1 执行上下文 | `Band` 枚举、per-slot 任务 FIFO（`kTasksPerInstance = 64`）、`in_flight` 原子闸 | `src/core/scheduler.h:73-91` |
-| §5.2 轮转与公平 | 出队在 `Complete` 后重新入队；`band_reserve` 已生效 | `src/core/scheduler.cc:139-170`、`:157`（工作区未提交） |
+| §5.2 轮转与公平 | 出队在 `Complete` 后重新入队；`band_reserve` 生效；`priority`（字符串或 0..3）映射到 `Band` | `src/core/scheduler.cc:139-170`、`src/cli/runtime.cc:481-489` |
 | §5.3 预算 | `Budget{max_step_us=300, max_bytes=64 KiB}`；超预算与预算耗尽分别计数 | `src/core/budget.h:11-14`、`src/core/scheduler.cc:179-180` |
 | §5.3 `IL_STEP_MORE` | 置位时计 `step_more_ignored` 并按「本步已完成」处理 | `src/plugin/lifecycle.h:38-40`、`src/plugin/lifecycle.cc:264` |
+| §5.4 HOL 对策 | blocking 子池按 `IL_CAP_BLOCKING_STEP` 路由（`scheduler_runner` 执行 step） | `src/cli/scheduler_runner.cc`、`src/core/thread_pool.h:55-56` |
 | §6 背压 | 记录数 / 字节 / 全局三级限额 + 0.8↑ 0.5↓ 滞回；全局量为进程级原子量 | `src/core/backpressure.h:12-19`、`src/core/backpressure.cc:10-19`、`:36-77` |
-| §7.1 watchdog | 1 s 周期巡检、`stall_limit`/`quarantine_after` 双阈值、`request_stop`/`request_quarantine` 两个独立钩子 | `src/core/watchdog.h:29-60`、`src/core/watchdog.cc:51-90` |
+| §7.1 watchdog | timing 车道启动 `Watchdog`；hooks 只写 per-slot 原子槽，management 循环消费后执行 stop/quarantine 并产生 `watchdog_stall` 事件 | `src/cli/runtime.cc:788-830`、`:861-880`、`src/core/watchdog.h:29-60` |
+| §7.2 崩溃处理 | `SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE` → `backtrace_symbols_fd` + `_exit(70)`；`SIGINT/SIGTERM` 置位优雅退出；`SIGPIPE` 忽略 | `src/cli/supervisor.cc:9-31` |
 | §8 状态分层 | 实例 9 态 + 库 4 态（见 §8.1） | `src/plugin/lifecycle_iface.h:12-22`、`src/plugin/catalog_iface.h:26` |
-| §10 验收 | `scheduler_test`（单在途/轮转/band_reserve/tick 去重）、`timer_service_test`（合并与 misfire）、`backpressure_test`（滞回）、`watchdog_test` | `//src/core:*_test`，共 7 个测试目标 |
+| §9 启停顺序 | `Runtime::start/stop` 与 `main` 的实际顺序；配置错误退出码 2、启动失败 70 | `src/cli/runtime.cc:959-997`、`src/cli/main.cc:100-119` |
+| §10 验收 | 实际目标：`scheduler_test`（单在途/轮转/band_reserve/tick 去重）、`timer_service_test`、`backpressure_test`、`watchdog_test`、`runtime_test` | `//src/core:*_test`、`//src/cli:runtime_test` |
 
-### 未实现
+### 未实现 / 未验证
 
-| 条目 | 归属 | 阻塞原因 |
-|------|------|----------|
-| inotify 目录热发现（§3、§4.3 的插件目录事件） | 待 M4 | 全仓无 `inotify` 使用；需同时补 Catalog 侧 rescan 与 500 ms 去抖 |
-| band 分类规则（`priority` → `Band`，§5.2） | 待 M4 | 全仓无 `Scheduler::Register` 的生产调用方，分类逻辑无处落地；当前 band 只由测试直接指定 |
-| blocking 子池路由接线 | 待 M4 | `RouteStep` 已提供但无调用方；插件实例尚未接入调度器 |
-| watchdog → 生命周期动作 | 待 M4 | 钩子已提供，`request_stop`/`request_quarantine` 无生产实现；没有 management 线程可投递 |
-| §7.2 崩溃处理器（`crash-*.txt`、`backtrace_symbols_fd`） | 待 M4/M5 | 无 `main()`，`src/cli` 不存在 |
-| §9 启动 / 关闭顺序 | 待 M5 | 依赖 `src/cli` 与 `src/server`，两者均不存在 |
-| §2 server 车道、每连接 WS writer | 待 M5 | `src/server` 不存在 |
-| §6 全局限额击穿后的「丢最旧 + RESYNC」 | 待 M5 | 依赖 WS 层 |
-| §10 的 `scheduler_serial_test`、`scheduler_fairness_test`、`timer_merge_test`、`shutdown_order_test` 等**名字** | — | 用例语义已被覆盖，但目标名不存在；以实际目标名为准（见上表），不为对齐文档另建空目标 |
-| 单 Reactor 1000 实例压测（V3） | 待 M4 | 未实测 |
+| 条目 | 归属 | 说明 |
+|------|------|------|
+| 独立 Reactor 线程（§2/§3） | 待定 | `core::Reactor` 未在 runtime 中启动；timerfd 由 timing 车道 1 ms 轮询驱动。语义未变（绝对 deadline + 合并投递），但 epoll 事件源（如 inotify）目前不走 Reactor |
+| inotify 事件源形态（§3、§4.3） | 已实现但非 Reactor 形态 | `Scanner` 用 `inotify_init1` + 500 ms 去抖，由 management 循环 `poll()`；容器不支持时告警并保留启动扫描（`src/cli/scanner.cc`） |
+| 单 Reactor 1000 实例压测（V3） | 未验证 | 仅做 100 实例 × 1 Hz + 50 WS 短压测（0.305 核 / 32.5 MiB / 丢弃 0）；15 分钟 soak 未做 |
+| §10 中 `scheduler_serial_test`、`scheduler_fairness_test`、`timer_merge_test`、`shutdown_order_test` 等**目标名** | — | 语义已被实际目标覆盖，不为对齐文档另建空目标 |
+| `band_reserve` 极端洪泛建模 | 未验证 | 只有定性保证 |
 
 ### 与文档不一致的实现选择
 
 | 项 | 文档 | 实现 | 收口方 |
 |----|------|------|--------|
-| 实例状态数量 | §8 画 12 个状态（含 Incompatible / Unloaded / Quarantined） | 实例态 9 种；`incompatible` 属库态，`unloaded`/`quarantined` 记为卸载结果而非状态 | 文档已按实现改写（§8），plugin 层后续无需改枚举 |
-| 背压全局限额键名 | `backpressure.max_global_bytes`（§6，已对齐） | `BackpressureLimits::max_global_bytes` | 已收敛：§6 与 04 §5.1、`illuminator.yaml` 三处同名 |
-| 背压限额的落地范围 | §6 描述为「每实例 inbox + 批次通道」 | 实现只有批次通道（`BatchPool::Account`），任务队列容量是编译期常量 `kTasksPerInstance` | 待 M4 接线调度器时确认是否需要可配置 |
-| `Discovered` 态 | §8.1 作为独立的「目录扫描发现」阶段 | `Lifecycle` 构造时即置 `kDiscovered`，`Loader::load` 在 `dlopen` 成功后立刻迁到 `kLoaded`，该态只在校验—发布路径内短暂出现 | plugin 层；当前行为可接受 |
-| watchdog 的动作语义 | §7.1 `on_stall: stop\|quarantine` 单一开关 | 实现是两个独立钩子 + 两个阈值（`stall_limit` 触发 stop，`quarantine_after` 触发 quarantine） | 已收敛：§7.1 与 04 §5.1 改为 `stall_limit` + `quarantine_after` 两个键 |
+| Reactor 车道 | §2/§3 为 1 个独立线程，epoll 驱动 timerfd | runtime 未启动 Reactor；timing 车道每 1 ms 调 `DispatchDue` 读取 timerfd | 文档已按实现标注；是否恢复 epoll 事件循环待裁决 |
+| 实例状态数量 | §8 画 12 个状态（含 Incompatible / Unloaded / Quarantined） | 实例态 9 种；`incompatible` 属库态，`unloaded`/`quarantined` 记为卸载结果而非状态 | 文档已按实现改写（§8） |
+| 背压限额的落地范围 | §6 描述为「每实例 inbox + 批次通道」 | 实现只有批次通道（`BatchPool::Account`），任务队列容量是编译期常量 `kTasksPerInstance` | 当前行为可接受；如需可配置随调度器调整 |
+| `Discovered` 态 | §8.1 作为独立「目录扫描发现」阶段 | `Lifecycle` 构造时即置 `kDiscovered`，`Load` 成功立刻迁到 `kLoaded`，该态只是短暂中间态 | plugin 层；当前行为可接受 |
+| watchdog 的动作语义 | §7.1 `on_stall: stop\|quarantine` 单一开关 | 两个独立钩子 + 两个阈值（`stall_limit` 触发 stop，`quarantine_after` 触发 quarantine） | 已收敛：§7.1 与 04 §5.1 为 `stall_limit` + `quarantine_after` 两个键 |

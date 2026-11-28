@@ -2,7 +2,7 @@
 
 > 读者：实现 illuminator 的 C++ / 前端工程师、架构评审者、后续维护者。
 > 前置：熟悉 Linux 系统编程（epoll/timerfd/dlopen）、C ABI、Bazel bzlmod、React。
-> 状态：设计已定稿；`src/{abi,core,data,plugin,testkit}` 与 `web/` 已有实现，`src/{server,cli,plugins}`、`build/` 尚未实现——每篇文档末尾的「实现状态（2026-11-26）」小节是当前唯一准确的口径。文中标「待验证」的条目仍需 spike 或实测确认。
+> 状态：一期 demo 已落地——`src/{abi,core,data,plugin,server,cli,testkit}`、`src/plugins/cpu_proc`、`build/plugin.bzl` 与 `web/` 均有实现；`cpu_ebpf`、`--persist`、浏览器自动化 E2E 等未实现。每篇文档末尾的「实现状态（2026-11-28）」小节是当前唯一准确的口径。文中标「待验证」的条目仍需实测确认。
 
 ## 1. 问题陈述
 
@@ -25,7 +25,7 @@
 2. **插件化监控组件**：同进程、版本化纯 C99 ABI 的 `.so`，只需新增一个目录 + 一个 BUILD 目标即可接入新的监控项。
 3. **热插拔**：实例级装载/卸载/重配在运行中完成；库级卸载按 `unload_policy` 决定是否真正 `dlclose`。
 4. **调度内核可控**：固定线程数、与插件数量解耦；每实例单在途、轮转公平、协作式预算、错过 tick 合并；慢插件不形成无界积压。
-5. **自带前后端**：REST 控制面 + WebSocket 二进制数据面；React 前端按插件声明的 `ui_schema` 动态渲染面板，布局支持插件持续新增。
+5. **自带前后端**：REST 控制面 + WebSocket 二进制数据面；`/features` 是用户入口，前端按插件声明的 `ui_schema` 动态渲染面板，布局支持插件持续新增。
 6. **现代工程标准**：Bazel 7.6.1 + bzlmod、C++17、四层测试、CI 五个 job（`build-test`/`sanitizers`/`lint`/`deps-policy`/`frontend`，eBPF 与发布为独立工作流）、clang-format/clang-tidy、ASAN/TSAN 回归。
 
 ### 2.2 非目标（一期明确不做）
@@ -113,13 +113,13 @@
         │                                                     ▼
         │                                          ┌──────────────────────────┐
         └──────────────────────────────────────────│ 每连接有界发送队列       │
-                    wakeup / 订阅注册               │ WS writer 线程           │
+                    wakeup / 订阅注册               │ 每连接 asio strand       │
                                                    └──────────┬───────────────┘
                                                               ▼
                                                    浏览器 (React + Worker)
 ```
 
-### 4.3 线程草图（默认配置，6~8 个线程，与插件数量无关）
+### 4.3 线程草图（默认配置，9 个线程，与插件数量无关）
 
 ```
 Reactor ─┬─ timerfd 到期 ──▶ Scheduler.enqueue(instance, DEADLINE)
@@ -127,9 +127,13 @@ Reactor ─┬─ timerfd 到期 ──▶ Scheduler.enqueue(instance, DEADLINE)
          └─ inotify       ──▶ Catalog.rescan()（去抖 500ms）
 compute pool  ──▶ il_plugin_v1::step()（非 blocking）→ arena → commit
 blocking pool ──▶ il_plugin_v1::step()（IL_CAP_BLOCKING_STEP）
-server        ──▶ HTTP 解析/路由；每 WS 连接一个 writer 线程
-management    ──▶ create/configure/start/stop/destroy、operation 推进
+server (2)    ──▶ HTTP 解析/路由；WS 连接各自一个 strand + 单 async_write
+management (1)──▶ create/configure/start/stop/destroy、operation 推进
+timing (1)    ──▶ TimerService::DispatchDue + watchdog 原子槽
+L1 (1)        ──▶ Aggregator::consume（单写者）→ 字典增量 → Hub::publish
 ```
+
+默认线程数 = Reactor 1 + compute 2 + blocking 2 + server 2 + management 1 + timing 1 + L1 1 = **9**。WS 连接不占独立线程：每连接一个 asio strand，同一时刻只有一个在途 `async_write`（见 [01 §2](01-runtime.md) 与 [07 ADR-016](07-decisions.md)）。
 
 车道划分与理由见 [01-runtime.md](01-runtime.md) 与 [07-decisions.md](07-decisions.md) 的 ADR-005。
 
@@ -146,18 +150,18 @@ management    ──▶ create/configure/start/stop/destroy、operation 推进
 │   │   └── platform/null/    # 非 Linux 桩：返回 kUnimplemented
 │   ├── data/                 # series registry、batch builder、aggregator、retention、downsampler、codec
 │   ├── plugin/               # catalog、loader（dlopen/dlclose 策略）、lifecycle、host services
-│   ├── server/               # http（Beast 适配）、routes、ws、op manager、query、web assets
+│   ├── server/               # http（Beast 适配）、router、ws（frames/hub/session）、op、query、web assets
 │   ├── plugins/
-│   │   ├── cpu_proc/         # /proc/stat 采样插件 → cpu_proc.so
-│   │   └── cpu_ebpf/         # eBPF ring 采样插件 → cpu_ebpf.so（条件构建）
-│   ├── cli/                  # illuminator 可执行文件（serve/ctl 子命令）
-│   └── testkit/              # FakeHost、ManualClock、ScriptedReactor、conformance 套件
-├── web/                      # React + Vite + Tailwind v4 + 手写 UI 基元（pnpm 独立构建）
+│   │   ├── cpu_proc/         # /proc/stat 采样插件 → cpu_proc.so（C11）
+│   │   └── cpu_ebpf/         # 二期：eBPF ring 采样插件（一期不做）
+│   ├── cli/                  # illuminator 可执行文件（serve/check/ctl/version）、运行时接线、扫描、runner
+│   └── testkit/              # FakeHost、ManualClock、ScriptedReactor、fixture 插件
+├── web/                      # React + Vite + Tailwind v4 + shadcn/ui 风格组件 + Radix（pnpm 独立构建）
 │   ├── src/
 │   ├── package.json
 │   ├── pnpm-lock.yaml
 │   └── vite.config.ts
-├── build/                    # plugin_so.bzl、web_assets.bzl、ebpf.bzl
+├── build/plugin.bzl          # plugin_so 宏（.gitignore 用 /build/* + !/build/plugin.bzl 保留）
 ├── docs/architecture/        # 本目录
 └── illuminator.yaml.example
 ```
@@ -168,15 +172,16 @@ management    ──▶ create/configure/start/stop/destroy、operation 推进
 |------|------|------|
 | ABI-1 | 纯 C99 ABI，唯一导出 `il_plugin_entry()`，`struct_size` + `abi_major/minor` 协商 | [02-plugin-abi.md](02-plugin-abi.md) |
 | RT-1 | 单 Reactor（epoll + timerfd + eventfd）+ 固定有界池 | [01-runtime.md](01-runtime.md) |
-| RT-2 | 四类车道：Reactor / compute（含 blocking 子池）/ server / management | [01-runtime.md](01-runtime.md) |
+| RT-2 | 四类车道：Reactor / compute（含 blocking 子池）/ server / management；另加 timing 与 L1 两个专用线程 | [01-runtime.md](01-runtime.md) |
 | RT-3 | timerfd + 用户态最小堆，`CLOCK_MONOTONIC`，默认 `fire_once` | [01-runtime.md](01-runtime.md) |
 | RT-4 | 协作式预算 300 µs / 64 KiB，保留 `IL_STEP_MORE` 但不实现多 turn 续跑 | [01-runtime.md](01-runtime.md) |
 | DM-1 | series 字典 + 类型化列式 payload，内存布局与线缆同构 | [03-data-model.md](03-data-model.md) |
 | DM-2 | L0 采样 / L1 core 聚合 / L2 查询降采样 / L3 持久化（一期空） | [03-data-model.md](03-data-model.md) |
 | CP-1 | REST 变更类 202 + Location + Idempotency-Key；If-Match 双版本（desired/applied） | [04-control-plane.md](04-control-plane.md) |
 | CP-2 | WS 16 B 帧头，seq 单调，慢订阅者丢最旧 DATA 并置 RESYNC | [03-data-model.md](03-data-model.md) / [04-control-plane.md](04-control-plane.md) |
+| CP-3 | `/features` 是用户入口：一期 `feature.id == plugin_id`，enable/disable 映射到实例 create/destroy | [04-control-plane.md](04-control-plane.md) |
 | PL-1 | 卸载策略 `auto`：引用计数归零 + 5 s 宽限 + in-flight==0 才真 `dlclose`，失败降级 quarantine | [02-plugin-abi.md](02-plugin-abi.md) |
-| SV-1 | Boost.Beast + asio（BCR 1.90.0），单 io_context，自管每连接有界写队列 | [04-control-plane.md](04-control-plane.md) |
+| SV-1 | Boost.Beast + asio（BCR 1.90.0），单 io_context，自管每连接有界写队列；每连接一个 strand + 单在途 `async_write` | [04-control-plane.md](04-control-plane.md) |
 | FE-1 | pnpm 独立构建 + Bazel genrule 打包 dist 嵌入二进制，不引入 aspect_rules_js | [05-frontend.md](05-frontend.md) / [06-engineering.md](06-engineering.md) |
 | SC-1 | 一期范围：核心运行时 + ABI + 数据模型 + REST/WS + React 前端 + 两个 CPU 插件 + 四层测试 + CI | 本文 §2.2 |
 
@@ -207,17 +212,20 @@ management    ──▶ create/configure/start/stop/destroy、operation 推进
 | 背压（backpressure） | 通道达到高水位时向插件返回 `IL_ERR_BACKPRESSURE` |
 | quarantine | 只销毁实例、不 `dlclose` 的降级策略 |
 | RESYNC | 客户端检测到 seq 缺口后重新订阅、丢弃本地已展示数据的协议动作 |
-| DICT | WS 增量字典帧，携带 `series_id → (metric, labels, type, unit)` |
+| DICT | WS 增量字典帧，携带 `series_id → (instance_id, metric, labels, type, unit)` |
+| feature | 用户可见的功能条目（插件 + 默认配置 + 展示元数据），经 `/api/v1/features` 勾选启停；一期与插件 1:1 |
+| strand | Boost.Asio 的执行序列：同一 strand 上的 handler 不并发，WS 用它替代「每连接一线程」 |
+| epoch ns | 自 Unix 纪元起的纳秒时间；WS 与 REST 对外统一用它，宿主内部仍用 monotonic |
 | conformance | 每个插件必须通过的一致性测试套件（ABI 协商、生命周期、背压、停止后无回调） |
 
 ## 9. 全局待验证项
 
 | 编号 | 待验证内容 | 影响 | 验证方式 |
 |------|-----------|------|----------|
-| V1 | Boost.Beast + asio 1.90.0 在本仓 Bazel 工具链下的编译成本（头文件重量、编译时间、gcc 9.4 兼容性） | 可能拉长 CI 与本地构建 | M0 阶段加一个最小 `cc_binary` 依赖 Beast，测冷编译耗时与内存 |
-| V2 | pnpm 独立构建 + Bazel genrule（`no-sandbox` + 网络）在容器内的可重复性与缓存命中 | 可能阻塞 CI 的 frontend job | M0 阶段用最小 Vite 工程跑通 `bazel build //web:dist` 两次，比较缓存 |
-| V3 | 单 Reactor 吞吐：1000 实例 × 1 Hz 下的 CPU 占用与定时精度（估算 < 5% CPU，未实测） | 决定是否需要 ReactorPool 分片 | M4 阶段用 `ScenarioRunner` 压测并记录 `perf stat` |
-| V4 | 无 root 环境无法真 attach eBPF（`perf_event_paranoid=4`、`unprivileged_bpf_disabled=2`） | 真实路径只能夜间验证 | fake backend 契约测试 + root-gated job（见 06） |
-| V5 | libbpf 0.5.0 对 CO-RE 特性的支持范围 | 限制 `cpu_ebpf` 可用的 BPF 特性 | 先用 `bpf_map__*` 稳定 API，必要时升级 libbpf（需裁决） |
+| V1 | Boost.Beast + asio 1.90.0 在本仓 Bazel 工具链下的编译成本（头文件重量、编译时间、gcc 9.4 兼容性） | 影响 CI 与本地构建时间 | **已落地**：server 已基于 Beast 构建并通过测试；编译耗时/体积未做基线记录 |
+| V2 | pnpm 独立构建 + Bazel genrule（`no-sandbox` + 网络）在容器内的可重复性与缓存命中 | 可能阻塞 CI 的 frontend job | `//web:dist` 与 `//src/server:web_assets` 仍非 hermetic；CI 用 `web_assets_stub` 规避网络 |
+| V3 | 单 Reactor 吞吐：1000 实例 × 1 Hz 下的 CPU 占用与定时精度 | 决定是否需要 ReactorPool 分片 | 已做短压测（100 实例 × 1 Hz + 50 WS，0.305 核 / 32.5 MiB）；1000 实例与 15 分钟 soak 未测 |
+| V4 | 无 root 环境无法真 attach eBPF（`perf_event_paranoid=4`、`unprivileged_bpf_disabled=2`） | 一期不做 `cpu_ebpf`，本条顺延到二期 | fake backend 契约测试 + root-gated job（见 06） |
+| V5 | libbpf 对 CO-RE 特性的支持范围 | 一期不做 `cpu_ebpf`，本条顺延到二期 | 二期先用 `bpf_map__*` 稳定 API，必要时升级 libbpf（需裁决） |
 
-> 本套文档覆盖**设计层**；具体的 M0–M5 里程碑排期与人力分配不在本目录范围（见实现仓库的进度记录）。
+> 本套文档覆盖**设计与当前实现**；里程碑排期与人力分配不在本目录范围（见实现仓库的进度记录）。

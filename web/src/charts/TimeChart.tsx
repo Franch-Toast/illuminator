@@ -12,8 +12,8 @@ type Model = {
 }
 export type ChartReader<T> = (update: (data: T) => void) => () => void
 
-export default function TimeChart({ read, unit, theme }: {
-  read: ChartReader<Model>; unit?: string; theme: string
+export default function TimeChart({ read, unit, theme, mini = false }: {
+  read: ChartReader<Model>; unit?: string; theme: string; mini?: boolean
 }) {
   const element = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -41,7 +41,8 @@ export default function TimeChart({ read, unit, theme }: {
       const options: uPlot.Options = {
         width: Math.max(1, mount.clientWidth), height: Math.max(1, mount.clientHeight),
         legend: { show: false },
-        axes: [
+        padding: mini ? [4, 2, 4, 2] : undefined,
+        axes: mini ? [{ show: false }, { show: false }] : [
           { stroke: axis, grid: { stroke: grid }, ticks: { stroke: grid } },
           { stroke: axis, grid: { stroke: grid }, ticks: { stroke: grid }, values: (_self, values) => values.map((v) => unit === 'percent' ? `${v}%` : String(v)) },
         ],
@@ -76,6 +77,6 @@ export default function TimeChart({ read, unit, theme }: {
       unsubscribe()
       chart?.destroy()
     }
-  }, [read, unit, theme])
+  }, [read, unit, theme, mini])
   return <div className="chart" ref={element} role="img" aria-label="实时指标时序图" />
 }
