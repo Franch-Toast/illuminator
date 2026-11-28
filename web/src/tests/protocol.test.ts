@@ -77,11 +77,15 @@ it('decodes mock HELLO, DICT and DATA using the production frame reader', async 
   transport.onmessage = ({ data }) => frames.push(data)
   try {
     await new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
-    expect(frames.map((frame) => parseHeader(frame).type)).toEqual([Frame.Hello, Frame.Dict, Frame.Dict])
+    expect(frames.map(parseHeader)).toMatchObject([
+      { type: Frame.Hello, seq: 1 },
+      { type: Frame.Dict, seq: 2 },
+      { type: Frame.Dict, seq: 3 },
+    ])
     const hello = decodeFrame(frames[0])
     const dictionary = decodeFrame(frames[1])
     if (hello.type !== 'hello' || dictionary.type !== 'dict') throw new Error('expected HELLO and DICT')
-    transport.send(encodeSubscribe(0, { instanceIds: [1], metrics: ['cpu.usage'], cadence: 1000, maxPoints: 2000, since: hello.time - 10_000_000_000n }))
+    transport.send(encodeSubscribe(1, { instanceIds: [1], metrics: ['cpu.usage'], cadence: 1000, maxPoints: 2000, since: hello.time - 10_000_000_000n }))
     await new Promise<void>((resolve) => queueMicrotask(resolve))
     const data = decodeFrame(frames[3], undefined, new Map(dictionary.entries.map((entry) => [entry.id, entry])))
     if (data.type !== 'data') throw new Error('expected DATA')

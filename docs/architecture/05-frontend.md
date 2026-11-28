@@ -207,7 +207,7 @@ export function resolvePanel(type: string): PanelComponent {
 // ws/client.ts（示意）
 class StreamClient {
   private ws: WebSocket;
-  private expectedSeq = 0;
+  private expectedSeq = 1;
   private sessionId = 0n;
 
   connect() { /* 握手 → HELLO → 存 session/caps → SUBSCRIBE */ }
@@ -221,6 +221,7 @@ class StreamClient {
 }
 ```
 
+- 每次连接从序号 1 开始接收和发送。收到 `HELLO(seq=1)` 后进入实时连接状态，等全量字典终帧到达再发送首个 `SUBSCRIBE`；
 - 断线重连：指数退避（0.5 s → 8 s，上限 8 s），重连后 `SUBSCRIBE(since_ns=最后可信点)`；
 - 单页面只维持**一个** WS 连接，所有面板共享订阅集合（页面卸载时统一取消）；
 - 订阅由 `web/src/ws/subscriptions.ts` 协调：每个 owner（功能页/概览卡）登记需求，合并去重后发送 SUBSCRIBE（整体替换语义）；`metrics=[]` 表示该实例全指标，`instance_ids=[]` 表示只要控制事件；
@@ -248,7 +249,7 @@ class StreamClient {
 ### 7.3 缺口语义
 
 - `seq` 不连续 → 立即 `requestResync()`，并在受影响的 panel 上标 `gap`（灰底），**不做线性插值**；
-- 收到 `RESYNC` 帧 → 清空该实例的未提交缓冲，重置 `expectedSeq = last_good_seq`；
+- 收到 `RESYNC` 帧 → 清空字典，下一帧按 `RESYNC` 的帧头序号加 1 接收，等字典同步完成再重新订阅；
 - 实例 `paused` → 面板显示「已暂停」遮罩，保留最后 N 个点做对照；
 - 实例 `failed`/`removed` → 面板变灰 + 提示，不自动删除（用户可能想看最后一次数据）。
 

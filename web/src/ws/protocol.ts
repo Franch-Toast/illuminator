@@ -6,6 +6,7 @@ export const Frame = {
 export const ValueType = { Counter: 1, Gauge: 2, Histogram: 3, Event: 4, Profile: 5 } as const
 
 export const PROTOCOL_VERSION = 2
+export const FIRST_FRAME_SEQUENCE = 1
 export class ProtocolError extends Error { readonly code = 'protocol_incompatible' }
 export interface Header { version: number; type: number; seq: number; flags: number }
 export interface Subscription { instanceIds: number[]; metrics: string[]; cadence: number; maxPoints: number; since: bigint }

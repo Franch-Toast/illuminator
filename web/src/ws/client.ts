@@ -1,7 +1,7 @@
 import { useView } from '../state/view'
 import type { WorkerInput, WorkerOutput } from '../workers/decode.worker'
 import {
-  encodeHeartbeat, encodeResync, encodeSubscribe, Frame,
+  encodeHeartbeat, encodeResync, encodeSubscribe, FIRST_FRAME_SEQUENCE, Frame,
   parseHeader, decodeFrame, ProtocolError, PROTOCOL_VERSION, type SeriesEntry, type Message,
 } from './protocol'
 import { StreamPoints } from './points'
@@ -45,7 +45,7 @@ export class StreamClient {
   private transport?: Transport
   private worker?: Worker
   private sequence = new Sequence()
-  private sendSequence = 0
+  private sendSequence = FIRST_FRAME_SEQUENCE
   private generation = 0
   private session?: bigint
   private subscription?: Demand
@@ -96,7 +96,7 @@ export class StreamClient {
     this.worker = worker
   }
   private connect() {
-    this.sequence = new Sequence(); this.sendSequence = 0
+    this.sequence = new Sequence(); this.sendSequence = FIRST_FRAME_SEQUENCE
     this.hello = false; this.dictionaryReady = false; this.dictionary.clear()
     this.generation++
     if (!this.worker) this.makeWorker()

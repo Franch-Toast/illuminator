@@ -2,7 +2,7 @@ import type { ConfigSchema, Feature, Instance, Operation, Plugin, UiSchema } fro
 import type { Fetcher } from './client'
 import { readConfigSchema, zodFromSchema } from '../forms/schema'
 import type { Transport } from '../ws/client'
-import { decodeSubscribe, encodeFrame, encodeHeartbeat, encodeResync, Frame, parseHeader, ValueType } from '../ws/protocol'
+import { decodeSubscribe, encodeFrame, encodeHeartbeat, encodeResync, FIRST_FRAME_SEQUENCE, Frame, parseHeader, ValueType } from '../ws/protocol'
 
 const cpuSchema: ConfigSchema = {
   type: 'object',
@@ -391,7 +391,7 @@ function writeData(seq: number, entries: ReturnType<typeof metricsFor>, from: bi
 }
 
 export function mockTransport(): Transport {
-  let seq = 0
+  let seq = FIRST_FRAME_SEQUENCE
   let interval: ReturnType<typeof setInterval> | undefined
   let subscribed = new Set<number>()
   let closed = false

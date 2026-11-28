@@ -172,7 +172,7 @@ padding：chunk 末尾补 0 到 8 字节边界；chunk_bytes 含 padding
 | 0 | `u8[2]` | `magic` | `'I','L'` |
 | 2 | `u8` | `proto_version` | **2**（当前生产版本；必须与 HELLO 的 `proto_version` 一致，否则 `protocol_incompatible`） |
 | 3 | `u8` | `type` | 见下表 |
-| 4 | `u32` | `seq` | 单调递增，每连接独立计数，从 1 开始 |
+| 4 | `u32` | `seq` | 每条连接的两个方向独立计数，各自从 1 开始，逐帧递增 |
 | 8 | `u32` | `payload_len` | 负载字节数（不含 16 B 头） |
 | 12 | `u32` | `flags` | 见 §6.3 |
 
@@ -222,7 +222,7 @@ SUBSCRIBE (client→server)
 
 RESYNC (server→client)
   u32 reason;          // 1 = seq 缺口  2 = 发送队列溢出  3 = 字典失效/客户端请求  4 = 实例重启
-  u64 last_good_seq;
+  u64 last_good_seq;   // 0 表示尚无确认的序号
   u32 dropped_data_frames;
 
 PING / PONG
@@ -244,15 +244,16 @@ PING / PONG
 
 ```
 client → server :  WebSocket 握手 /api/v1/stream
-server → client :  HELLO（seq=0）
-server → client :  DICT（全量字典快照，可能多帧）
-client → server :  SUBSCRIBE（instance_ids, metrics, cadence_ms, max_points, since_ns）
+server → client :  HELLO（seq=1）
+server → client :  DICT（从 seq=2 开始，可能多帧，最后发送空 DICT）
+client → server :  SUBSCRIBE（seq=1，instance_ids, metrics, cadence_ms, max_points, since_ns）
 server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  → 之后按 cadence 推送
 ```
 
 - **每连接一个 asio strand + 单在途 `async_write`**（server 车道），负责从该连接的有界发送队列取帧并写 socket；同一时刻只有一个在途写，等价于「串行写」但不占独立线程；
 - 同一订阅的多个连接各自独立队列，互不影响；
-- 客户端在收到 HELLO 之前不发任何帧；服务端在收到 SUBSCRIBE 之前不发 DATA（只发 DICT/EVENT）。
+- 客户端收到 HELLO 和字典终帧后发送首个 SUBSCRIBE。发生重连时，双方从 1 重新计数。
+- 服务端收到 SUBSCRIBE 后开始推送 DATA。
 
 ### 7.2 发送队列与慢订阅者
 
@@ -274,12 +275,11 @@ server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  �
 ### 7.3 客户端侧缺口检测
 
 ```
-期望 seq = 上次收到的 seq + 1
-若收到的 seq != 期望：
-    1. 丢弃本地未提交的增量缓冲
-    2. 清空该实例的绘图数据（或标记为 gap）
-    3. 发送 SUBSCRIBE(since_ns = 最后一个可信点的时间)
-    4. 收到 RESYNC 后，以 RESYNC.last_good_seq 为准重置期望 seq
+期望 seq 初始为 1，接收后推进到该帧的 seq + 1
+收到的 seq 小于期望值时忽略旧帧
+收到的 seq 大于期望值时标记数据缺口，并发送 RESYNC(last_good_seq = 最近一次连续收到的序号)
+收到服务端的 RESYNC 后，下一帧按 RESYNC 帧头的 seq + 1 接收
+全量 DICT 同步完成后发送 SUBSCRIBE(since_ns = 最后一个可信点的时间)
 ```
 
 - `seq` 是**每连接**的，不是每订阅的；只在真正写帧时分配，因此 RESYNC 不会插到旧 DATA 之前；

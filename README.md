@@ -63,18 +63,18 @@ VITE_MOCK=1 pnpm -C web dev
 ## 运行
 
 ```bash
-# 配置：复制示例（illuminator.yaml 已 gitignore，避免提交本机地址与密钥）
-cp illuminator.yaml.example illuminator.yaml
+# 首次运行时复制配置，已有配置可直接复用
+test -f illuminator.yaml || cp illuminator.yaml.example illuminator.yaml
 
-# 只含 REST/WS、不含前端资源的二进制
-bazel build //src/cli:illuminator
-./bazel-bin/src/cli/illuminator serve --config illuminator.yaml
-
-# 含内嵌前端资源的二进制（需要网络与 pnpm，构建较慢）
-bazel build //src/cli:illuminator_web
+# 构建内嵌前端的服务和 CPU 采集插件，并把插件放入默认扫描目录
+bazel build //src/cli:illuminator_web //src/plugins/cpu_proc:cpu_proc
+install -D -m 755 bazel-bin/src/plugins/cpu_proc/cpu_proc.so plugins/cpu_proc.so
 ./bazel-bin/src/cli/illuminator_web serve --config illuminator.yaml
+```
 
-# 或不重新构建，直接指向本地产物
+```bash
+# 单独构建前端并用 --web-root 加载
+bazel build //src/cli:illuminator
 pnpm -C web build
 ./bazel-bin/src/cli/illuminator serve --config illuminator.yaml --web-root web/dist
 
@@ -89,6 +89,8 @@ illuminator version
 常用参数：`--config`、`--listen`、`--plugin-dir`、`--web-root`、`--log-level`。`--persist` 在本次发布**未实现**，传入会打印提示并返回 2；运行期启用状态只在内存中，重启后按 YAML 恢复。
 
 典型闭环：浏览器打开 `http://127.0.0.1:8090` → 概览页 → 勾选 CPU 功能 → WS 收到 v2 DICT/DATA → 曲线出现 → 改配置（PATCH，带 revision）→ 取消勾选后实例销毁。
+
+页面反复显示「正在连接」或报「缺少 HELLO」时，检查浏览器的 `/api/v1/stream`。旧前端在 HTTP 升级成功后仍会错误地丢弃序号为 1 的首帧。重新构建并重启 `illuminator_web` 可更新内嵌前端。若页面显示「实时连接」且功能列表为空，检查 `/api/v1/features` 和配置的 `plugin_dirs`，确认其中有 `cpu_proc.so`。
 
 ## 编写插件
 

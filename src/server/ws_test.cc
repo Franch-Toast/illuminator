@@ -83,8 +83,10 @@ TEST(Wire, NetworkHelloResyncDictTerminalAndStrictSequence) {
     auto hello_bytes = read(socket), empty_dict = read(socket);
     EXPECT_EQ(hello_bytes[2], 2);
     EXPECT_EQ(hello_bytes[3], Hello);
+    EXPECT_EQ(get32(hello_bytes.data() + 4), 1u);
     EXPECT_EQ(get16(hello_bytes.data() + 16), 2);
     EXPECT_EQ(empty_dict[3], Dict);
+    EXPECT_EQ(get32(empty_dict.data() + 4), 2u);
     EXPECT_EQ(get32(empty_dict.data() + 16), 0u);
     uint32_t previous = get32(empty_dict.data() + 4);
     send(socket, resync(3, 0, 0), 1);
