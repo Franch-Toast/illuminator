@@ -420,7 +420,7 @@ const il_plugin_v1* il_plugin_entry(void) { return &kDesc; }
 
 ## 实现状态（2026-11-28）
 
-> 口径：`src/abi`、`src/plugin`、`src/cli/runtime.cc` 的接线均已实现；`src/plugins/cpu_proc` 是第一个真实插件（C11 + `plugin_so` 宏）。宿主的 batch sink、`cancel_all`、调度/定时器撤销均已接入 runtime。conformance 套件仍未提供。
+> 口径：`src/abi`、`src/plugin`、`src/runtime/runtime.cc` 的接线均已实现；`src/plugins/cpu_proc` 是第一个真实插件（C11 + `plugin_so` 宏）。宿主的 batch sink、`cancel_all`、调度/定时器撤销均已接入 runtime。conformance 套件仍未提供。
 
 ### 已实现
 
@@ -435,14 +435,14 @@ const il_plugin_v1* il_plugin_entry(void) { return &kDesc; }
 | §4 线程契约 | management 车道带线程断言；`step` 单在途由 `Lifecycle` 的 `in_flight` 与调度器 CAS 双重保证 | `src/plugin/loader.h:86-88`、`src/plugin/lifecycle.h:36`、`src/core/lifecycle.h:11-35` |
 | §5 生命周期语义 | `configure(dry=1/0)`、`start`、`pause`、`stop`、`destroy` 的状态校验与错误传播 | `src/plugin/lifecycle.cc:98-235` |
 | §5.1 `step` 细节 | `IL_STEP_MORE` 计 `step_more_ignored`；零数据合法；背压/配额按 ABI 返回 | `src/plugin/lifecycle.cc:264`、`src/data/batch_builder.cc` |
-| §6.1 三层防线 | `in_flight` 计数 + `generation` 失效 + `cancel_all` 兜底；`cancel_all` 接到 `unschedule` | `src/plugin/host_services.h:19-27`、`src/cli/runtime.cc:506-508` |
+| §6.1 三层防线 | `in_flight` 计数 + `generation` 失效 + `cancel_all` 兜底；`cancel_all` 接到 `unschedule` | `src/plugin/host_services.h:19-27`、`src/runtime/runtime.cc` |
 | §6.2/6.3 卸载策略 | `auto`/`quarantine`/`strict`；C1–C7 → `QuarantineReason` 位掩码；`max_quarantined` 上限 | `src/plugin/unload_policy.h:8-45`、`src/plugin/loader.h:15-19` |
 | §6.3 C6（arena 归零） | `weak_ptr` 观察 arena 生命周期 | `src/plugin/loader.cc:365-399` |
 | §6.4 卸载流程 | 置 `Quiescing` → `generation++` → 等 `in_flight==0` → `stop` → `destroy` → Catalog 移除 | `src/plugin/lifecycle.cc:200-235`、`src/plugin/loader.cc:330-360` |
 | §7 加载事务 | `dlopen`/校验/`create`/`configure`/`start` 失败按步回滚并保留 Catalog 快照 | `src/plugin/loader.cc:196-320` |
-| §7 第 8 步 WS 通知 | 状态变更经 `Hub` 推 `EVENT`（instance_state / watchdog_stall 等） | `src/cli/runtime.cc:861-900`、`src/server/ws/hub.cc` |
+| §7 第 8 步 WS 通知 | 状态变更经 `Hub` 推 `EVENT`（instance_state / watchdog_stall 等） | `src/runtime/runtime.cc`、`src/server/ws/hub.cc` |
 | §9 一致性用例 | 1 000 次 `kStrict` 卸载循环、arena 保留触发 quarantine 与释放后重试 | `src/plugin/plugin_test.cc:355-430` |
-| 宿主 batch 通路 | `Hooks::batch` → runtime 有界队列（512）→ L1 线程 | `src/cli/runtime.cc:440-460`、`:506` |
+| 宿主 batch 通路 | `Hooks::batch` → runtime 有界队列（512）→ L1 线程 | `src/runtime/runtime.cc` |
 
 ### 未实现 / 未覆盖
 

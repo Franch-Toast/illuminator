@@ -74,20 +74,17 @@ CounterRate Aggregator::counter_rate(uint64_t previous_ts, uint64_t previous,
 
 uint64_t Aggregator::to_steady(uint64_t epoch_ns) const noexcept {
     if (epoch_ns >= options_.epoch_anchor_ns)
-        return saturated_add(options_.steady_anchor_ns, epoch_ns - options_.epoch_anchor_ns);
+        return saturated_add(options_.steady_anchor_ns,
+                             epoch_ns - options_.epoch_anchor_ns);
     const auto delta = options_.epoch_anchor_ns - epoch_ns;
-    return delta > options_.steady_anchor_ns ? 0 : options_.steady_anchor_ns - delta;
+    return delta > options_.steady_anchor_ns
+               ? 0
+               : options_.steady_anchor_ns - delta;
 }
 
 uint64_t Aggregator::epoch(uint64_t steady_ns) const noexcept {
-    if (steady_ns >= options_.steady_anchor_ns) {
-        return saturated_add(options_.epoch_anchor_ns,
-                             steady_ns - options_.steady_anchor_ns);
-    }
-    const auto difference = options_.steady_anchor_ns - steady_ns;
-    return difference > options_.epoch_anchor_ns
-               ? 0
-               : options_.epoch_anchor_ns - difference;
+    return Codec::translate_timestamp(steady_ns, options_.steady_anchor_ns,
+                                      options_.epoch_anchor_ns);
 }
 
 Status Aggregator::consume(const BatchPool::Batch& batch) {

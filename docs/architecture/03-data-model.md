@@ -326,13 +326,15 @@ server → client :  DICT（since_ns 回补涉及的增量条目）→ DATA*  �
 | §3 counter / gauge / histogram | 差分 + 回退即重置；L1 保留 last + 窗口 `min/max/avg/sum/last`；histogram 逐桶合并 | `src/data/aggregator.h:12-43`、`:77`；`src/data/codec.cc` |
 | §4 Batch 布局 | 32 B `BatchHeader` + 16 B `ChunkHeader`，小端、8 字节对齐，`delta_u32_us` / `abs_u64_ns` 两种时间编码 | `src/data/codec.h:12-24`、`src/data/codec.cc` |
 | §5 L1 聚合与时间域 | `Aggregator::consume` 单写者消费；monotonic → epoch 用单锚点转换（`epoch_anchor_ns`/`steady_anchor_ns`），`delta_us` 只改基准、absolute 重写时间数组 | `src/data/aggregator.h:52-53`、`:79-90`；`src/data/aggregator.cc:75-90`、`:141` |
-| §5 L2 查询降采样 | `Downsampler::sample(...)` 按桶输出，`GET /api/v1/metrics` 已接线 | `src/data/downsampler.h:9-15`；`src/cli/runtime.cc:1004-1064` |
+| §5 L2 查询降采样 | `Downsampler::sample(...)` 按桶输出，`GET /api/v1/metrics` 已接线 | `src/data/downsampler.h`、`src/runtime/metric_store.cc` |
 | §6 WS 帧协议 v2 | 16 B 头（offset2=2）、HELLO(v2)、DICT（含 `instance_id`）、DATA、EVENT、RESYNC、PING/PONG 的编码与解析 | `src/server/ws/frames.cc`、`src/server/ws/frames.h:34-55` |
 | §6.2 DICT 分批 | 单帧按 entry 边界拆分，`entry_flags` bit1 表示还有后续；空字典发 `entry_count=0` 终帧 | `src/server/ws/session.cc:234-252` |
 | §7.1 连接建立 | HELLO → 全量 DICT → 等 SUBSCRIBE → 回补/live；每连接 strand + 单 `async_write` | `src/server/ws/session.cc:96-106`、`:399-420` |
 | §7.2 慢订阅者 | 连接有界队列（`ws_queue_bytes`/`ws_queue_frames`），队列满丢最旧 DATA 并置 RESYNC；控制帧不丢 | `src/server/ws/session.h:6-26`、`src/server/ws/session.cc:182-231` |
 | §7.3 缺口与 RESYNC | 前端 `Sequence` 期望值、gap 判定；服务端 reason 3/4 后主动推全量 DICT 再等新 SUBSCRIBE | `web/src/ws/sequence.ts`、`src/server/ws/session.cc:375-392` |
-| §8 查询接口 | JSON 返回、按 instance 分组、`max_points` 分桶 | `src/cli/runtime.cc:1004-1064` |
+| §8 查询接口 | JSON 返回、按 instance 分组、`max_points` 分桶 | `src/runtime/metric_store.cc` |
+
+L1 通过 `MetricStore` 消费批次。聚合校验后，`data::Codec` 就地完成时间域转换，再通过发布接口发送不可变批次。相对时间编码的偏移保持原样。C++ WS 编码与 TS 解码共用 `web/src/tests/fixtures/ws-v2-hello.hex` 验证握手首帧。
 
 ### 未实现 / 未验证
 

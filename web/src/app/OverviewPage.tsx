@@ -1,29 +1,16 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo } from 'react'
 import { Activity, ArrowUpRight, Clock3, Layers, ShieldCheck } from 'lucide-react'
 import type { Feature, Health, PanelSpec, SummarySpec } from '../api/types'
-import { useQuery } from '@tanstack/react-query'
 import { Button, Card, Status } from '../components/ui/primitives'
 import { formatValue, normalizeUiSchema, rangeSeries, summarySpecs } from '../panels/model'
 import { resolvePanel } from '../panels/registry'
 import { PanelBoundary } from '../panels/PanelBoundary'
 import { useView } from '../state/view'
-import { eventsQuery, stream } from './queries'
-export function useSamplingTick() {
-  const [tick, setTick] = useState(0)
-  useEffect(() => {
-    const update = () => setTick((value) => value + 1)
-    const unlisten = stream.points.listen(update)
-    const timer = setInterval(update, 5000)
-    return () => { unlisten(); clearInterval(timer) }
-  }, [])
-  return tick
-}
-export function EventList({ instanceIds }: { instanceIds?: number[] }) {
-  const events = useQuery(eventsQuery).data.filter((e) => !instanceIds || e.instanceId === 0 || instanceIds.includes(e.instanceId))
-  return events.length ? <ul className="event-list">{events.slice(0, 12).map((e, i) => <li key={`${e.time}-${i}`}><time className="mono muted">{new Date(Number(e.time / 1_000_000n)).toLocaleTimeString()}</time><strong>{e.code}</strong><span>{e.message}</span></li>)}</ul> : <p className="muted">暂无事件</p>
-}
+import { stream } from '../api/queries'
+import { EventList } from '../components/EventList'
+import { useSamplingTick } from '../ws/useSamplingTick'
 export function OverviewPage({ features, health, open }: { features: Feature[]; health?: Health; open: (id: string) => void }) {
-  useSamplingTick()
+  useSamplingTick(stream.points)
   const enabled = features.filter((f) => f.instances.some((i) => i.state === 'running'))
   const demand = JSON.stringify(enabled.map((f) => ({ ids: f.instances.flatMap((i) => i.stream_id ?? []), metrics: summarySpecs(normalizeUiSchema(f.ui_schema)).map((s) => s.metric) })))
   useEffect(() => {

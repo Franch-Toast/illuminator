@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react'
 import { useIsMutating, useMutation, useQuery } from '@tanstack/react-query'
-import { ApiError, randomId } from '../api/client'
-import type { Feature, Operation } from '../api/types'
-import { api, featureQuery, invalidateResources, operationQuery, queryClient, stream, waitForOperation, OperationError } from './queries'
+import { ApiError, randomId } from '../../api/client'
+import type { Feature, Operation } from '../../api/types'
+import { api, featureQuery, invalidateResources, operationQuery, queryClient, stream, waitForOperation, OperationError } from '../../api/queries'
 
 export function useFeatureAction(feature: Feature) {
   const lock = useRef(false)

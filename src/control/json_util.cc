@@ -1,8 +1,8 @@
-#include "src/server/json_util.h"
+#include "src/control/json_util.h"
 #include <chrono>
 #include <ctime>
 #include <cstdio>
-namespace illuminator::server {
+namespace illuminator::control {
 uint64_t epoch_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -40,4 +40,4 @@ Json config_defaults(const Json& schema) {
                 result[it.key()] = it.value()["default"];
     return result;
 }
-}  // namespace illuminator::server
+}  // namespace illuminator::control

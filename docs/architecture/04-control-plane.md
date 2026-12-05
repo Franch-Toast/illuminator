@@ -37,7 +37,7 @@ Base：`http://127.0.0.1:8090/api/v1`（顶层 `listen` 可配）。
 
 ### 2.2 功能（features）
 
-用户入口。一期 `feature.id == plugin_id`（1:1），响应保留 `instances[]` 数组以便二期 1:N。feature = 插件 + 默认配置 + 展示元数据；元数据唯一真相是插件描述符的 `ui_schema_json`，`illuminator.yaml` 的 `features:` 段只做覆盖（`default_config`/`enabled`/`group`/`icon`/`order`）。
+用户入口。一期 `feature.id == plugin_id`（1:1），响应保留 `instances[]` 数组以便二期 1:N。Feature 管理自己的启停意图、配置及所属实例。独立实例通过实例资源创建；元数据唯一真相是插件描述符的 `ui_schema_json`，`illuminator.yaml` 的 `features:` 段只做覆盖（`default_config`/`enabled`/`group`/`icon`/`order`）。
 
 | 方法 | 路径 | 请求 | 响应 | 错误码 |
 |------|------|------|------|--------|
@@ -48,8 +48,8 @@ Base：`http://127.0.0.1:8090/api/v1`（顶层 `listen` 可配）。
 | PATCH | `/features/{id}` | `{config, revision}` + 头 `If-Match: "rev-N"` | `202` + `Location` | 404、409 `revision_conflict`、412 `precondition_failed`、422 |
 
 - `state ∈ disabled | enabling | enabled | disabling | failed`；`enabling`/`disabling` 由在途 operation 推导，不单独持久化；`availability` 与 `available` 同源（`can_enable == available`），`reason_code ∈ permission_required | file_missing | incompatible | load_error`。
-- enable：确保插件 loaded → `instance_create(id=feature_id, config=merge(default, body))` → start；失败不盲回滚，`state` 按实际快照推导（实例不存在且记录过错误 → `failed`），`desired_enabled` 只记录意图。
-- disable：默认只 stop + destroy 本 feature 实例，插件保持 loaded、配置保留；`purge=1` 才 unload 并删除已保存配置。普通 UI 不暴露 purge。
+- enable 加载插件，分配并绑定功能实例，再启动采集。首选 ID 为 feature ID，已占用时尝试 `feature-<id>` 及其编号后缀。客户端读取 `X-Instance-Id` 或 `instances[]` 获取实际实例 ID。实例快照用 `owner_feature` 表达显式归属，独立实例该字段为 `null`。
+- disable 停止并销毁所属实例，保留已生效配置及 revision。`purge=1` 额外卸载插件并清除已保存配置，revision 仍单调递增。
 - 幂等与并发：同 key 同请求返回原 operation（`200` + `Idempotent-Replayed: true`）；同 key 不同内容 `409 idempotency_key_reuse`；同一 feature 有在途 operation 时 `409 operation_in_flight` 并附已有 operation。
 
 ### 2.3 实例
@@ -79,6 +79,8 @@ Base：`http://127.0.0.1:8090/api/v1`（顶层 `listen` 可配）。
 - 错误体：`{type, title, status, detail, instance?, errors?:[{path, message}], current_revision?}`；
 - 时间：全部 ISO-8601 UTC（`2026-11-26T03:20:00Z`），毫秒精度；
 - 所有变更类请求的响应头包含 `X-Request-Id`，与日志的 request id 一致。
+
+API 响应使用 `Cache-Control: no-store`，客户端轮询直接读取当前操作状态。幂等重放的 `200` 带原操作的 `Location`，首次和重放请求通过同一个操作资源跟踪结果。
 
 ### 2.6 错误码表
 
@@ -159,7 +161,7 @@ Base：`http://127.0.0.1:8090/api/v1`（顶层 `listen` 可配）。
 | `applied_revision` | 插件实例当前实际生效的版本 | `configure(dry_run=0)` 或 `start()` 成功返回后 |
 
 - 两者不等即表示「有变更未应用」，REST 与前端都显示 `pending_revision`；
-- **feature 的 revision 复用实例的 `applied_revision`**；实例不存在（disabled）时由宿主保存最近一次配置与 revision，enable 时以它为准；
+- 功能的 `revision` 和 `config` 表示当前生效版本与配置。通过功能或其所属实例更新时共享同一基线，停用后仍保留。禁用状态下的功能 PATCH 更新下一次启用使用的配置。功能响应另提供 `desired_revision` 和 `desired_config`。
 - **Resume 失败也要递增 `applied_revision`**：配置已写入实例，只是运行状态是 `Failed`；状态与版本分离上报，避免前端无限重试同一配置；
 - **接收时与执行时各校验一次**：PATCH 入口校验一次（快速失败），management 线程执行前再校验一次（防止提交后配置 schema 变化或实例状态变化）。
 
@@ -183,7 +185,7 @@ body.revision 与 If-Match 不一致 → 400 invalid_argument
 ### 4.4 并发上限
 
 - 同时 pending 的 operation ≤ `server.max_pending_ops`（默认 64），超出 429；
-- 同一 target 的 operation 不并发：新请求在 target 已有 pending/running 时返回 409 `operation_in_flight` 并给出已有 operation id（前端可轮询）。
+- 操作按资源类型及 ID 占用。同一功能和其所属实例的写操作共享占用，启用请求同时占用待创建的实例 ID。同名独立实例使用单独的资源入口。管理线程执行前重新比较 revision，实例命令同时核对 stream ID。
 
 ## 5. 配置校验：三处一致
 
@@ -364,27 +366,27 @@ REST 与 WS 用两套标识，必须显式映射，不能靠隐式推断：
 
 ## 实现状态（2026-11-28）
 
-> 口径：`//src/server` 与 `//src/cli` 已实现；本文第 1–7 章描述的资源、状态机、幂等、扫描与 WS 均有对应代码。配置 schema 以实现侧 `illuminator.yaml.example` 与 `src/cli/config.cc` 为准；`--persist` 未实现。
+> 当前代码基线为 `src/control`、`src/runtime` 与 `src/server`。宿主配置见 `illuminator.yaml.example` 和 `src/runtime/config.cc`。运行时配置目前保存在内存中。
 
 ### 已实现
 
 | 文档章节 | 实现 | 位置 / 目标 |
 |----------|------|-------------|
 | §1 传输栈 | Beast HTTP/1.1 + WS；单 `io_context` + `server_threads`；每连接 strand + 单 `async_write`；请求体/头部限额、15 s 超时 | `src/server/server.{h,cc}`、`src/server/http_session.cc`、`src/server/ws/session.cc` |
-| §2.1 健康与元信息 | `/health`、`/plugins`、`/plugins/{id}`、`:load`、`:unload` | `src/server/router.cc:126-201` |
-| §2.2 功能 | `/features` 列表/单项、`:enable`、`:disable?purge`、`PATCH`；`availability`、`active_operation`、`summary`、`revision` | `src/server/router.cc:202-295`、`src/cli/runtime.cc:208-305` |
-| §2.3 实例 | `/instances` 列表/创建、`/{id}` 查询/`PATCH`/`DELETE`；`priority` 校验；`X-Instance-Id` | `src/server/router.cc:296-391` |
-| §2.4 操作与查询 | `/operations`、`/operations/{id}`、`/metrics`、`/catalog/series`、`/config`、`/shutdown` | `src/server/router.cc:126-157`、`src/cli/runtime.cc:1004-1064` |
+| §2.1 健康与元信息 | `/health`、`/plugins`、`/plugins/{id}`、`:load`、`:unload` | `src/server/router.cc` |
+| §2.2 功能 | `/features` 列表/单项、`:enable`、`:disable?purge`、`PATCH`；`availability`、`active_operation`、`summary`、`revision` | `src/server/router.cc`、`src/runtime/runtime.cc`、`src/control/features.cc` |
+| §2.3 实例 | `/instances` 列表/创建、`/{id}` 查询/`PATCH`/`DELETE`；`priority` 校验；`X-Instance-Id` | `src/server/router.cc` |
+| §2.4 操作与查询 | `/operations`、`/operations/{id}`、`/metrics`、`/catalog/series`、`/config`、`/shutdown` | `src/server/router.cc`、`src/runtime/runtime.cc` |
 | §2.5/2.6 响应与错误码 | `application/problem+json`；400/404/409/412/413/422/429/503 均有测试覆盖 | `src/server/problem.{h,cc}`、`src/server/control_test.cc` |
-| §3 Operation | 环形 200 条、`pending/running/succeeded/failed/cancelled`、per-target 串行、超时转失败、`active()` 查询 | `src/server/commands.{h,cc}` |
-| §4.1 幂等 | `Idempotency-Key` + 指纹；重放返回 `200` + `Idempotent-Replayed: true`；同 key 异体 409；记录上限 200 → 429 | `src/server/commands.cc:38-90` |
-| §4.2 双版本 | 实例 `applied_revision`；feature revision 复用；PATCH 入口与执行前各校验一次 | `src/server/router.cc:54-82`、`src/cli/runtime.cc:558-588` |
-| §4.3 冲突 | 缺 revision/If-Match → 409；body 与 `If-Match` 不一致 → 400；不匹配 → 412 + 当前快照 + 顶层 config diff；`If-Match: *` 需 `?force=1` | `src/server/router.cc:54-82` |
+| §3 Operation | 环形 200 条、`pending/running/succeeded/failed/cancelled`、per-target 串行、超时转失败、`active()` 查询 | `src/control/commands.{h,cc}` |
+| §4.1 幂等 | `Idempotency-Key` + 指纹；重放返回 `200` + `Idempotent-Replayed: true`；同 key 异体 409；记录上限 200 → 429 | `src/control/commands.cc` |
+| §4.2 双版本 | 实例 `applied_revision`；feature revision 复用；PATCH 入口与执行前各校验一次 | `src/server/router.cc`、`src/runtime/runtime.cc` |
+| §4.3 冲突 | 缺 revision/If-Match → 409；body 与 `If-Match` 不一致 → 400；不匹配 → 412 + 当前快照 + 顶层 config diff；`If-Match: *` 需 `?force=1` | `src/server/router.cc` |
 | §5 三处一致 | REST 入口用宿主 JSON Schema 子集校验（`422 schema_validation_failed` + `errors[]`）；插件 `configure(dry_run)` 二次校验；前端 zod 用同一组 fixture | `src/plugin/schema.h`、`src/plugin/config_validator.cc`、`src/plugins/cpu_proc/config.schema.json` |
-| §5.1 配置 | YAML → `HostConfig`，字段校验带路径，配置错退出码 2；示例与本节逐字段一致 | `src/cli/config.{h,cc}`、`illuminator.yaml.example` |
-| §5.2 实例映射 | `stream_id` 由运行时分配，REST 快照暴露，DICT 条目携带 `instance_id` | `src/cli/runtime.cc`、`src/server/ws/frames.cc:68-100` |
-| §6.1 扫描 | 启动同步扫描 + `probe`；inotify 增量 + 500 ms 去抖；`plugin_glob`；1000 条上限；不支持 inotify 时告警 | `src/cli/scanner.{h,cc}` |
-| §6.3 四态 | `available/loaded/incompatible/failed` + 原因与 `file_missing` | `src/plugin/catalog_iface.h`、`src/cli/runtime.cc:210-290` |
+| §5.1 配置 | YAML → `HostConfig`，字段校验带路径，配置错退出码 2；示例与本节逐字段一致 | `src/runtime/config.{h,cc}`、`illuminator.yaml.example` |
+| §5.2 实例映射 | `stream_id` 由运行时分配，REST 快照暴露，DICT 条目携带 `instance_id` | `src/runtime/runtime.cc`、`src/server/ws/frames.cc:68-100` |
+| §6.1 扫描 | 启动同步扫描 + `probe`；inotify 增量 + 500 ms 去抖；`plugin_glob`；1000 条上限；不支持 inotify 时告警 | `src/runtime/scanner.{h,cc}` |
+| §6.3 四态 | `available/loaded/incompatible/failed` + 原因与 `file_missing` | `src/plugin/catalog_iface.h`、`src/runtime/runtime.cc` |
 | §7 WS 服务端 | 握手、订阅、heartbeat、关闭码、有界队列、RESYNC、全量 DICT 重推 | `src/server/ws/{session,hub,frames}.cc` |
 
 ### 未实现 / 未覆盖
@@ -397,6 +399,8 @@ REST 与 WS 用两套标识，必须显式映射，不能靠隐式推断：
 | 鉴权与多用户 | 一期假设本机可信 | 监听默认 `127.0.0.1`，无认证 |
 | 跨实例聚合查询语法 | 一期不做 | `/metrics` 按 instance 分组返回 |
 | **V9（HTTP/WS 尾延迟）** | 已短压测 | 50 WS + 100 实例短压测通过；未做 1 kHz 与长时间尾延迟测量 |
+
+补充验收由 `//src/control:commands_test` 与 `//src/server:runtime_integration_test` 覆盖，包含同名独立实例、跨入口配置修改、停用与重新启用、幂等、过期及资源占用。
 
 ### 与文档不一致的实现选择
 

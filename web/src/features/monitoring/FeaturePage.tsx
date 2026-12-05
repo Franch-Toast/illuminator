@@ -1,17 +1,16 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { ArrowDown, ArrowUp, GripVertical, Settings2, SlidersHorizontal } from 'lucide-react'
-import type { Feature, PanelSpec } from '../api/types'
-import { Alert, Button, Card, Checkbox, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Status } from '../components/ui/primitives'
-import { loadLayout, saveLayout } from '../state/layout'
-import { normalizeUiSchema, rangeSeries } from '../panels/model'
-import { resolvePanel } from '../panels/registry'
-import { PanelBoundary } from '../panels/PanelBoundary'
-import { useView } from '../state/view'
-import { stream } from './queries'
+import type { Feature, PanelSpec } from '../../api/types'
+import { Alert, Button, Card, Checkbox, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Status } from '../../components/ui/primitives'
+import { loadLayout, saveLayout } from '../../state/layout'
+import { normalizeUiSchema, rangeSeries } from '../../panels/model'
+import { resolvePanel } from '../../panels/registry'
+import { PanelBoundary } from '../../panels/PanelBoundary'
+import { useView } from '../../state/view'
 import { useFeatureAction } from './featureActions'
 import { featureStatus } from './FeatureSidebar'
-import { OperationProgress } from './operation'
-import { useSamplingTick } from './OverviewPage'
+import { OperationProgress } from '../../components/operation'
+import { useFeatureStream } from './useFeatureStream'
 export function FeaturePage({ feature, settings }: { feature: Feature; settings: () => void }) {
   const action = useFeatureAction(feature)
   const schema = useMemo(() => normalizeUiSchema(feature.ui_schema), [feature.ui_schema])
@@ -20,7 +19,6 @@ export function FeaturePage({ feature, settings }: { feature: Feature; settings:
   const [panels, setPanels] = useState<PanelSpec[]>(() => loadLayout(feature.id, schema?.panels ?? [], feature.instances[0]?.id))
   const [dragging, setDragging] = useState<string>()
   const [announcement, setAnnouncement] = useState('')
-  useSamplingTick()
   useEffect(() => { setPanels(loadLayout(feature.id, schema?.panels ?? [], feature.instances[0]?.id)) }, [feature.id, schema, feature.instances[0]?.id])
   const update = (next: PanelSpec[]) => { setPanels(next); saveLayout(feature.id, next) }
   const move = (index: number, destination: number) => {
@@ -28,22 +26,8 @@ export function FeaturePage({ feature, settings }: { feature: Feature; settings:
     const next = [...panels]; const [item] = next.splice(index, 1); next.splice(destination, 0, item); update(next)
     setAnnouncement(`${item.title} 已移至第 ${destination + 1} 位`)
   }
-  const runningIds = useMemo(() => feature.instances.filter((i) => i.state === 'running').flatMap((i) => i.stream_id ?? []), [feature.instances])
-  const allIds = useMemo(() => feature.instances.flatMap((i) => i.stream_id ?? []), [feature.instances])
-  const frozen = !runningIds.length
-  const retired = stream.retired.get(feature.id)
-  const ids = retired && frozen ? retired.instanceIds : allIds
-  const points = retired && frozen ? retired.points : stream.points
-  const demand = JSON.stringify({ ids: runningIds, metrics: panels.filter((p) => !p.hidden).map((p) => p.query.metric) })
-  useEffect(() => {
-    const request = JSON.parse(demand) as { ids: number[]; metrics: string[] }
-    if (request.ids.length) stream.subscriptions.set(`feature:${feature.id}`, { instanceIds: request.ids, metrics: request.metrics.includes('*') ? [] : request.metrics, cadence: 1000, maxPoints: 2000, historySeconds: Math.max(600, range) })
-    else stream.subscriptions.release(`feature:${feature.id}`)
-    return () => stream.subscriptions.release(`feature:${feature.id}`)
-  }, [demand, feature.id, range])
-  useEffect(() => () => { stream.releaseFrozen(feature.id) }, [feature.id])
+  const { ids, points, frozen, retired, hasRun } = useFeatureStream(feature, panels, range)
   const [label, tone] = featureStatus[feature.state]
-  const hasRun = allIds.length || !!retired
   return <>
     <div className="dashboard-head"><div><p className="eyebrow">{feature.group ?? 'MONITORING'}</p><div className="headline"><h1>{schema?.title ?? feature.title ?? feature.id}</h1><Status tone={tone}>{label}</Status></div><p className="muted intro">{feature.description ?? feature.id}</p></div>
       <div className="actions"><Button variant="outline" onClick={() => setEditing(!editing)} disabled={!schema || !hasRun}><SlidersHorizontal />{editing ? '完成布局' : '编辑布局'}</Button><Button variant="outline" onClick={settings}><Settings2 />功能设置</Button></div></div>

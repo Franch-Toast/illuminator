@@ -1,7 +1,8 @@
 #pragma once
-#include "src/server/json_util.h"
+#include "src/control/json_util.h"
 #include <map>
 namespace illuminator::server {
+using control::Json;
 struct Reply {
     unsigned status = 200;
     Json body = Json::object();

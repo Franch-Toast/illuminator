@@ -3,7 +3,7 @@
 #include <vector>
 #include <optional>
 #include <cstdint>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 class Scanner {
    public:
     Scanner(std::vector<std::string> dirs, std::string glob);
@@ -19,4 +19,4 @@ class Scanner {
     std::optional<uint64_t> changed_;
     uint64_t rescans_ = 0;
 };
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

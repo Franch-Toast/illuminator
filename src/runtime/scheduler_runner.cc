@@ -1,7 +1,7 @@
-#include "src/cli/scheduler_runner.h"
-#include "src/server/json_util.h"
+#include "src/runtime/scheduler_runner.h"
+#include "src/control/json_util.h"
 #include <chrono>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 struct SchedulerRunner::Work {
     SchedulerRunner* owner;
     core::ScheduledWork work;
@@ -15,7 +15,7 @@ SchedulerRunner::~SchedulerRunner() {
 void SchedulerRunner::execute(void* ptr) {
     std::unique_ptr<Work> w(static_cast<Work*>(ptr));
     auto& self = *w->owner;
-    const auto begin = server::steady_ns();
+    const auto begin = control::steady_ns();
     auto started = self.watchdog_.StepStarted(w->work.instance_id, begin);
     (void)started;
     try {
@@ -27,7 +27,7 @@ void SchedulerRunner::execute(void* ptr) {
     (void)finished;
     auto completed = self.scheduler_.Complete(
         w->work.instance,
-        uint32_t(std::min<uint64_t>((server::steady_ns() - begin) / 1000,
+        uint32_t(std::min<uint64_t>((control::steady_ns() - begin) / 1000,
                                     UINT32_MAX)),
         0);
     (void)completed;
@@ -75,4 +75,4 @@ void SchedulerRunner::stop() {
     if (runner_.joinable())
         runner_.join();
 }
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

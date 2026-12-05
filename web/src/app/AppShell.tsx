@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Alert, Button, Skeleton, TooltipProvider } from '../components/ui/primitives'
 import { useView } from '../state/view'
-import { featuresQuery, healthQuery, stream } from './queries'
-import { FeatureSidebar } from './FeatureSidebar'
+import { featuresQuery, healthQuery, stream } from '../api/queries'
+import { FeatureSidebar } from '../features/monitoring/FeatureSidebar'
 import { TopBar } from './TopBar'
 import { OverviewPage } from './OverviewPage'
-import { FeaturePage } from './FeaturePage'
-import { FeatureSettingsSheet } from './FeatureSettingsSheet'
+import { FeaturePage } from '../features/monitoring/FeaturePage'
+import { FeatureSettingsSheet } from '../features/monitoring/FeatureSettingsSheet'
 export function AppShell() {
   const catalog = useQuery(featuresQuery)
   const health = useQuery(healthQuery)

@@ -27,8 +27,10 @@
 | `src/core/platform/posix` | `:posix`（epoll/timerfd/eventfd/proc/dlopen 封装） | `//src/core:__subpackages__` |
 | `src/core/platform/null` | `:null`（桩，返回 `kUnimplemented`） | `//src/core:__subpackages__` |
 | `src/data` | `:data`（series/batch/aggregator/retention/downsampler/codec） | public |
-| `src/plugin` | `:plugin`（catalog/loader/lifecycle/host_services）、`:catalog_iface`、`:lifecycle_iface`、`:schema` | `:plugin` 只对 `//src/cli` 可见 |
-| `src/server` | `:server`、`:control`（http/router/commands/ws/query）、`:web_assets` / `:web_assets_stub` | `//src/cli` |
+| `src/plugin` | `:plugin`（catalog/loader/lifecycle/host_services）、`:schema` | `:plugin` 只对 `//src/runtime` 可见 |
+| `src/control` | `:control`（功能状态、命令、操作记录、读取接口） | runtime / server |
+| `src/runtime` | `:runtime`、`:publication`（发布接口） | cli / server |
+| `src/server` | `:server`、`:control`（HTTP 路由适配）、`:web_assets` / `:web_assets_stub` | cli |
 | `src/plugins/cpu_proc` | `:cpu_proc`（`plugin_so`） | public |
 | `src/plugins/cpu_ebpf` | 一期不做 | — |
 | `src/cli` | `:illuminator`（hermetic，链 `web_assets_stub`）、`:illuminator_web`（链 `web_assets`，`manual`） | public |
@@ -38,60 +40,17 @@
 
 ### 2.1 依赖边界（CI 强制）
 
-| 目标 | 允许依赖 | 禁止 |
-|------|----------|------|
-| `//src/abi` | 仅 C/C++ 标准库头（`stddef.h`、`stdint.h`） | 任何项目内目标、任何 STL 容器 |
-| `//src/core` | `//src/abi` | `//src/data`、`//src/plugin`、`//src/server` |
-| `//src/data` | `//src/abi`、`//src/core` | `//src/server`、`//src/plugin` |
-| `//src/plugin` | `//src/abi`、`//src/core`、`//src/data` | `//src/server` |
-| `//src/server` | `//src/data`、`//src/plugin` 的**接口目标**（`catalog_iface`、`lifecycle_iface`） | `//src/plugin:plugin`（实现） |
-| `//src/plugins/*` | **仅** `//src/abi` | 其余一切 |
-| `//src/cli` | 全部（实现桥接放在这里：`runtime.cc` 把 Loader/Catalog/Scheduler 接到 server 的 `RuntimeView`/`CommandSink`） | — |
+| 目标 | 项目内依赖与职责 |
+|------|----------------|
+| `//src/abi` | 独立 C 接口 |
+| `//src/core`、`//src/data`、`//src/plugin` | 核心设施、指标基础与插件宿主依次复用下层 |
+| `//src/control:control` | 独立控制模型与读取接口 |
+| `//src/runtime:runtime` | 使用控制面、数据与插件设施 |
+| `//src/server:server` | 使用控制面、指标数据、schema 校验和发布接口 |
+| `//src/plugins/*` | 编译依赖限于插件目录和 C ABI 边界 |
+| `//src/cli` | 装配运行时与服务端 |
 
-守护手段（两道）：
-
-```bash
-# 1. Bazel visibility（编译期）
-#    //src/abi 设为 public；//src/plugin:plugin 只对 //src/cli 可见
-# 2. 依赖白名单脚本（CI lint job）
-bazel query 'kind("cc_.*", //src/plugins/...) ' --output=label |
-  while read -r t; do
-    bazel query "deps($t) except //src/abi:* except //src/plugins/..." \
-      | grep -q . && { echo "DEP VIOLATION: $t"; exit 1; }
-  done
-```
-
-脚本落在 `scripts/check_plugin_deps.sh`，只允许出现 `//src/abi` 与标准库；任何违规直接 fail。
-
-### 2.2 关键 BUILD 片段
-
-```python
-# src/abi/BUILD
-cc_library(
-    name = "il_plugin",
-    hdrs = ["il_plugin.h"],
-    includes = [".."],        # 使插件可以 #include "src/abi/il_plugin.h"
-    visibility = ["//visibility:public"],
-)
-
-# src/core/BUILD
-cc_library(
-    name = "core",
-    srcs = glob(["*.cc"]),
-    hdrs = glob(["*.h"]),
-    # core 只用 spdlog 与 //src/abi；Boost.Asio 归 //src/server，不在此层出现。
-    deps = ["//src/abi:il_plugin", "@spdlog"],
-    visibility = ["//visibility:public"],
-)
-
-# src/cli/BUILD
-cc_binary(
-    name = "illuminator",
-    srcs = ["main.cc"],
-    deps = ["//src/server:server", "//src/plugin:plugin", "//src/data:data",
-            "//src/core:core", "@yaml-cpp//:yaml-cpp"],
-)
-```
+`scripts/check_architecture_deps.sh` 在 CI 检查控制面、生产运行时和服务端目标的传递依赖。`scripts/check_plugin_deps.sh` 检查插件边界。Bazel visibility 限制插件宿主实现的调用方，服务端集成测试通过独立测试目标接入完整运行时。
 
 ## 3. `plugin_so` 宏
 
@@ -227,9 +186,9 @@ cc_library(
 
 | 层 | 目标 | 覆盖 | 触发 | 验收 |
 |----|------|------|------|------|
-| **单测** | `//src/core/...`、`//src/data/...`、`//src/plugin/...`、`//src/server/...`、`//src/cli:config_test` | reactor 语义、timer 边界、调度公平性与单在途、背压滞回、batch 编解码、rate 回绕/重置、降采样、schema 校验、HTTP/WS、operation 语义、配置解析 | 每次 build | 全绿；`--config=tsan` 无告警 |
+| **单测** | `//src/core/...`、`//src/data/...`、`//src/plugin/...`、`//src/server/...`、`//src/runtime:config_test` | reactor 语义、timer 边界、调度公平性与单在途、背压滞回、batch 编解码、rate 回绕/重置、降采样、schema 校验、HTTP/WS、operation 语义、配置解析 | 每次 build | 全绿；`--config=tsan` 无告警 |
 | **契约（conformance）** | 规划 `//src/plugins/<p>:conformance_test` | [02 §9](02-plugin-abi.md) 的 K1–K17 | 未提供 | — |
-| **集成** | `//src/server:integration_test`、`//src/cli:runtime_test` | fixture 插件走 load→create→start→批次增长→stop→destroy；HTTP/WS 全流程、RESYNC、关闭顺序 | 每次 build | 全绿；主工作区已连续跑通 |
+| **集成** | `//src/server:integration_test`、`//src/server:runtime_integration_test` | fixture 插件走 load→create→start→批次增长→stop→destroy；HTTP/WS 全流程、RESYNC、关闭顺序、实例归属与跨入口版本一致性 | 每次 build | 全绿；主工作区已连续跑通 |
 | **端到端** | `//src/plugins/cpu_proc:plugin_test` + `src/cli/e2e_cpu.py` | 真实 `/proc` 采样；真实 serve → enable → WS DATA → PATCH → disable | 每次 build / 手工 | 曲线在数秒内出现；脚本化 E2E 已由主工作区验证 |
 | **稳定性** | 规划 `soak_test`、`unload_stress_test` | 100 实例 × 1 Hz + 50 WS 短压测（已做）；15 分钟 soak 与 10 000 次卸载回归未做 | 手工 / 夜间 | 无崩溃、无 dropped 失控 |
 
@@ -443,7 +402,7 @@ bazel build //src/cli:illuminator_web
 | §1 sanitizer 配置 | `--config=asan`、`--config=tsan`、`--config=opt`、`--config=dbg`、`--config=ci`、`--config=ebpf`（eBPF 仅配置位，无目标） | `.bazelrc` |
 | §2 目标划分 | `//src/abi`、`//src/core`、`//src/core/platform/{posix,null}`、`//src/data`、`//src/plugin:{plugin,catalog_iface,lifecycle_iface,schema}`、`//src/server:{server,control,web_assets,web_assets_stub}`、`//src/cli:{illuminator,illuminator_web,runtime}`、`//src/plugins/cpu_proc`、`//src/testkit`、`//tools:json_to_c_header` | 各 `BUILD` |
 | §2 abi 依赖边界 | `//src/abi:il_plugin` 无 `deps`，`hdrs` 只有 `il_plugin.h` | `src/abi/BUILD` |
-| §2.1 server 边界 | `//src/server` 只依赖 `catalog_iface`/`lifecycle_iface`；`//src/plugin:plugin` 只对 `//src/cli` 可见；实现桥接在 `src/cli/runtime.cc` | `src/server/BUILD`、`src/plugin/BUILD`、`src/cli/BUILD` |
+| §2.1 依赖边界 | 控制面独立编译。运行时依赖控制面与插件宿主，服务端仅使用发布接口、只读视图与命令入口 | `src/control/BUILD`、`src/runtime/BUILD`、`scripts/check_architecture_deps.sh` |
 | §2.1 依赖白名单脚本 | `scripts/check_plugin_deps.sh`（`bazel query` + `except //src/abi/...`）；`plugins/` 非空，已生效 | `scripts/check_plugin_deps.sh` |
 | §3 `plugin_so` 宏 | `cc_binary(<name>.so)` + `--no-undefined`（Linux）+ `-fno-exceptions/-fno-rtti/-fvisibility=hidden`，并提供同名 alias | `build/plugin.bzl`；被 `src/plugins/cpu_proc/BUILD` 使用 |
 | §3 导出符号判据 | `nm -D --defined-only` + 去重后只允许 `il_plugin_entry` | 见 §3 命令；用于手工/CI 校验 |

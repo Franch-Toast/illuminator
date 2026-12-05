@@ -1,3 +1,4 @@
+import helloHex from './fixtures/ws-v2-hello.hex?raw'
 import { describe, expect, it } from 'vitest'
 import {
   decodeFrame, decodeSubscribe, encodeFrame, encodeHeartbeat, encodeSubscribe, Frame, parseHeader, ValueType, type SeriesEntry,
@@ -35,6 +36,17 @@ function batch(type = ValueType.Gauge as number, absolute = false) {
 }
 
 describe('binary stream', () => {
+  it('decodes the same HELLO bytes verified by the C++ encoder test', () => {
+    const bytes = Uint8Array.from(helloHex.trim().match(/../g)!, (pair) => Number.parseInt(pair, 16))
+    const header = parseHeader(bytes.buffer)
+    expect(header).toEqual({ version: 2, type: Frame.Hello, seq: 1, flags: 0 })
+    expect(decodeFrame(bytes.buffer, header)).toMatchObject({
+      type: 'hello',
+      session: 0x1122334455667788n,
+      time: 0x8877665544332211n,
+    })
+  })
+
   it('checks the 16-byte header and exact payload length', () => {
     const buffer = encodeHeartbeat(Frame.Ping, 9, 123n)
     expect(parseHeader(buffer)).toEqual({ version: 2, type: 5, seq: 9, flags: 0 })

@@ -4,16 +4,22 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/websocket.hpp>
 #include <gtest/gtest.h>
+#include <fstream>
 namespace illuminator::server {
 namespace {
 using namespace ws;
 TEST(Wire, V2GoldenAndDictionaryOwner) {
     auto h = hello(0x1122334455667788ULL, 0x8877665544332211ULL);
-    auto bytes = header(h, 7);
-    std::array<uint8_t, 16> expected{0x49, 0x4c, 2, 1, 7, 0, 0, 0,
-                                     28,   0,    0, 0, 0, 0, 0, 0};
-    EXPECT_EQ(bytes, expected);
-    EXPECT_EQ(get16(h.payload.data), 2);
+    const auto first = header(h, 1);
+    Bytes frame(first.begin(), first.end());
+    frame.insert(frame.end(), h.payload.data, h.payload.data + h.payload.size);
+    std::ifstream fixture("web/src/tests/fixtures/ws-v2-hello.hex");
+    std::string hex;
+    ASSERT_TRUE(fixture >> hex);
+    ASSERT_EQ(hex.size(), frame.size() * 2);
+    for (size_t i = 0; i < frame.size(); ++i)
+        EXPECT_EQ(frame[i], std::stoul(hex.substr(2 * i, 2), nullptr, 16)) << i;
+
     auto e = std::make_shared<data::SeriesEntry>();
     e->id = 11;
     e->instance = 42;
@@ -46,13 +52,12 @@ TEST(Wire, QueueBoundsRetainControlAndHeartbeat) {
     EXPECT_FALSE(heartbeat_expired(14999999999ULL, 0));
     EXPECT_TRUE(heartbeat_expired(15000000000ULL, 0));
 }
-class View : public RuntimeView {
+class TestView : public control::View {
    public:
     Json snapshot() const override { return {{"health", {{"status", "ok"}}}}; }
-    Json metrics(const std::map<std::string, std::string>&) const override {
+    Json metrics(const control::MetricQuery&) const override {
         return Json::object();
     }
-    data::SeriesRegistry::Dictionary dictionary() const override { return {}; }
 };
 Bytes read(boost::beast::websocket::stream<boost::beast::tcp_stream>& socket) {
     boost::beast::flat_buffer buffer;
@@ -68,7 +73,7 @@ void send(boost::beast::websocket::stream<boost::beast::tcp_stream>& socket,
     socket.write(boost::asio::buffer(b));
 }
 TEST(Wire, NetworkHelloResyncDictTerminalAndStrictSequence) {
-    View view;
+    TestView view;
     Commands commands;
     Hub hub;
     Server server(view, commands, &hub);

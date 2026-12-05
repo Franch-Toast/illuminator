@@ -1,10 +1,12 @@
 #include "src/server/ws/session.h"
-#include "src/server/json_util.h"
+#include "src/control/json_util.h"
 #include <boost/beast/websocket.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/post.hpp>
 #include <optional>
 namespace illuminator::server::ws {
+using control::epoch_ns;
+using control::steady_ns;
 int Outbox::push(Frame f) {
     int drops = 0;
     while (bytes_ + f.payload.size + 16 > max_bytes_ ||

@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type { PendingOperation } from '../api/client'
 import type { Operation } from '../api/types'
-import { invalidateResources, waitForOperation } from './queries'
+import { invalidateResources, waitForOperation } from '../api/queries'
 
 const operationText: Record<Operation['state'], string> = {
   pending: '排队中', running: '执行中', succeeded: '已完成', failed: '失败', cancelled: '已取消',

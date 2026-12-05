@@ -10,7 +10,7 @@ vi.hoisted(() => vi.stubEnv('VITE_MOCK', '1'))
 vi.mock('../charts/TimeChart', () => ({ default: () => <div role="img" aria-label="趋势图" /> }))
 vi.mock('../charts/HeatChart', () => ({ default: () => <div role="img" aria-label="热力图" /> }))
 import { AppShell } from '../app/AppShell'
-import { api, queryClient, stream } from '../app/queries'
+import { api, queryClient, stream } from '../api/queries'
 import { mockControl } from '../api/mock'
 import { useView } from '../state/view'
 class DecodeWorker {
@@ -96,7 +96,7 @@ it('shows disabled guidance without subscriptions and keyboard layout alternativ
 })
 
 it('shows waiting for the first sample before data arrives', async () => {
-  const { FeaturePage } = await import('../app/FeaturePage')
+  const { FeaturePage } = await import('../features/monitoring/FeaturePage')
   const feature = await api.feature('cpu_proc')
   stream.points.clear()
   render(<QueryClientProvider client={queryClient}><FeaturePage feature={feature} settings={() => {}} /></QueryClientProvider>)

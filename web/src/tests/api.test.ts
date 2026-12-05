@@ -45,3 +45,17 @@ it('runs the mock 202 operation lifecycle and updates the REST catalog', async (
     expect((await api.plugin('cpu_ebpf', '0.4.0')).state).toBe('loaded')
   } finally { vi.useRealTimers() }
 })
+
+it('follows the original operation on an idempotent feature replay', async () => {
+  const fetcher = vi.fn(async (path: string, _request?: RequestInit) =>
+    path.endsWith(':enable') ? Response.json({ id: 'op-1', state: 'pending' }, {
+      headers: { Location: '/api/v1/operations/op-1', 'Idempotent-Replayed': 'true' },
+    }) : Response.json({ id: 'op-1', state: 'succeeded' }),
+  )
+  const api = createApi(fetcher)
+  const result = await api.enableFeature('cpu_proc', {}, 'same-operation')
+  expect(result).toMatchObject({ kind: 'accepted', location: '/api/v1/operations/op-1' })
+  if (result.kind !== 'accepted') throw new Error('expected operation replay')
+  expect((await api.operation(result.location)).state).toBe('succeeded')
+  expect(fetcher.mock.calls[1][1]?.cache).toBe('no-store')
+})

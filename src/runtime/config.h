@@ -1,9 +1,9 @@
 #pragma once
-#include "src/server/json_util.h"
+#include "src/control/json_util.h"
 #include <stdexcept>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 struct HostConfig {
-    server::Json value;
+    control::Json value;
     std::string listen = "127.0.0.1:8090", web_root, plugin_glob = "*.so";
     std::vector<std::string> plugin_dirs{"./plugins",
                                          "/usr/lib/illuminator/plugins"};
@@ -22,4 +22,4 @@ struct HostConfig {
     std::vector<uint32_t> rollup_windows{1, 10, 60};
 };
 HostConfig parse_config(const std::string& path);
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

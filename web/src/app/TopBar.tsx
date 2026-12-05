@@ -1,7 +1,7 @@
 import { Activity, Moon, Sun } from 'lucide-react'
 import { Badge, Button, Select, SelectContent, SelectItem, SelectTrigger, SelectValue, Status } from '../components/ui/primitives'
 import { useView } from '../state/view'
-import { mock } from './queries'
+import { mock } from '../api/queries'
 export function TopBar() {
   const { range, theme, connection } = useView()
   const labels = { connecting: '正在连接', connected: '实时连接', reconnecting: '重连中', disconnected: '已断开', protocol_incompatible: '协议不兼容' }

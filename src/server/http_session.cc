@@ -96,6 +96,7 @@ class Session : public std::enable_shared_from_this<Session> {
         response_ = http::response<http::string_body>{
             http::status(reply.status), version};
         response_.set(http::field::content_type, "application/json");
+        response_.set(http::field::cache_control, "no-store");
         for (const auto& [k, v] : reply.headers)
             response_.set(k, v);
         response_.set("X-Request-Id", id);

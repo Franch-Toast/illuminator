@@ -4,7 +4,7 @@
 #include "src/core/watchdog.h"
 #include <atomic>
 #include <functional>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 class SchedulerRunner {
    public:
     SchedulerRunner(core::Scheduler&, core::ThreadPool&, core::ThreadPool&,
@@ -27,4 +27,4 @@ class SchedulerRunner {
     std::atomic<bool> stopped_{false};
     std::thread runner_;
 };
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

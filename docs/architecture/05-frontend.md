@@ -28,7 +28,8 @@ web/
 ├── tsconfig.json
 └── src/
     ├── main.tsx
-    ├── app/                 # AppShell、TopBar、FeatureSidebar、OverviewPage、FeaturePage、SettingsSheet、queries
+    ├── app/                 # AppShell、TopBar、OverviewPage
+    ├── features/monitoring/ # 功能导航、详情、设置、操作和订阅生命周期
     ├── api/                 # REST 客户端、类型定义、mock
     ├── ws/                  # 连接、帧解析、订阅协调、points、sequence
     ├── workers/             # decode.worker.ts（二进制解码）
@@ -344,17 +345,17 @@ class StreamClient {
 | 文档章节 | 实现 | 位置 |
 |----------|------|------|
 | §2 目录与构建 | pnpm 独立构建、`vite.config.ts` 代理 `/api` 到 `127.0.0.1:8090`、Tailwind v4 经 `@tailwindcss/vite` | `web/package.json`、`web/vite.config.ts`、`web/BUILD` |
-| §3 布局 | AppShell + TopBar + FeatureSidebar（勾选与导航分离）+ OverviewPage（健康/功能卡/迷你趋势/事件）+ FeaturePage + FeatureSettingsSheet | `web/src/app/AppShell.tsx`、`FeatureSidebar.tsx`、`OverviewPage.tsx`、`FeaturePage.tsx`、`FeatureSettingsSheet.tsx` |
+| §3 布局 | AppShell + TopBar + FeatureSidebar（勾选与导航分离）+ OverviewPage（健康/功能卡/迷你趋势/事件）+ FeaturePage + FeatureSettingsSheet | `web/src/app/`、`web/src/features/monitoring/` |
 | §4 `ui_schema` 协议 | `normalizeUiSchema` 校验 panels/span/query；`summary` 解析；`per_second` 单位；`query.exclude_labels` 过滤 | `web/src/panels/model.ts`、`web/src/api/types.ts`、`web/src/lib/utils.ts` |
 | §5 注册表与回落 | `panelRegistry`（Map）覆盖 timeseries/heatmap/stat/gauge/bar/pie/table/list/flamegraph；未知类型回落 `JsonPanel`；`PanelBoundary` 隔离面板异常 | `web/src/panels/registry.tsx`、`PanelBoundary.tsx` |
 | §6 图表分工 | uPlot 时序/迷你趋势；ECharts 热力/仪表/柱/饼，按需 `use([...])` | `web/src/charts/TimeChart.tsx`、`HeatChart.tsx` |
 | §7.1 连接与订阅 | 16 B 头解析、seq 期望、RESYNC、版本不匹配终止重试；`subscriptions.ts` 合并去重 | `web/src/ws/client.ts`、`sequence.ts`、`subscriptions.ts` |
 | §7.2 Worker 解码 | 二进制在 Worker 解码并 transfer；按 generation 过滤旧回调 | `web/src/workers/decode.worker.ts`、`web/src/ws/protocol.ts` |
 | §7.3 隔离与缺口 | 按 `(instanceId, metric, labels)` 隔离 points，局部增删不清空；gap 区间不插值 | `web/src/ws/points.ts`、`web/src/panels/model.ts` |
-| §8 状态管理 | zustand 存连接态/字典/布局/时间/主题；react-query 管 `/features`、`/instances`、`/operations` | `web/src/state/view.ts`、`web/src/app/queries.ts` |
-| §9 配置闭环 | 表单（react-hook-form + zod）→ `PATCH /features/{id}`（If-Match + revision）→ operation 轮询；409/412 提供重新加载/强制覆盖 | `web/src/forms/*`、`web/src/app/featureActions.ts`、`web/src/app/operation.tsx` |
+| §8 状态管理 | zustand 存连接态/字典/布局/时间/主题；react-query 管 `/features`、`/instances`、`/operations` | `web/src/state/view.ts`、`web/src/api/queries.ts` |
+| §9 配置闭环 | 表单（react-hook-form + zod）→ `PATCH /features/{id}`（If-Match + revision）→ operation 轮询；409/412 提供重新加载/强制覆盖 | `web/src/forms/*`、`web/src/features/monitoring/featureActions.ts`、`web/src/components/operation.tsx` |
 | §10 布局持久化 | `il.layout.feature.<featureId>`、version 2、`order/span/hidden/height`、v1→v2 一次性迁移、localStorage 不可用退回内存 | `web/src/state/layout.ts` |
-| §12 测试 | 11 个测试文件、约 50 个用例；RTL + jsdom + user-event 组件测试 | `web/src/tests/*` |
+| §12 测试 | Vitest、共享 WS 握手样本；RTL + jsdom + user-event 组件测试 | `web/src/tests/*` |
 
 ### 未实现 / 未覆盖
 

@@ -11,7 +11,7 @@ class Server {
         std::string listen = "127.0.0.1:8090", web_root;
         size_t threads = 2;
     };
-    Server(RuntimeView& view, Commands& commands, ws::Hub* hub = nullptr);
+    Server(View& view, Commands& commands, ws::Hub* hub = nullptr);
     ~Server();
     std::string start(Options options);
     void stop();

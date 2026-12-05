@@ -3,13 +3,19 @@ load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
 cc_library(
     name = "catalog_iface",
     hdrs = ["catalog_iface.h"],
-    visibility = ["//src/server:__pkg__", "//src/cli:__pkg__"],
+    visibility = [
+        "//src/runtime:__pkg__",
+        "//src/server:__pkg__",
+    ],
 )
 
 cc_library(
     name = "lifecycle_iface",
     hdrs = ["lifecycle_iface.h"],
-    visibility = ["//src/server:__pkg__", "//src/cli:__pkg__"],
+    visibility = [
+        "//src/runtime:__pkg__",
+        "//src/server:__pkg__",
+    ],
 )
 
 cc_library(
@@ -32,11 +38,11 @@ cc_library(
         "@platforms//os:linux": ["-ldl"],
         "//conditions:default": [],
     }),
-    visibility = ["//src/cli:__pkg__"],
+    visibility = ["//src/runtime:__pkg__"],
     deps = [
-        ":schema",
         ":catalog_iface",
         ":lifecycle_iface",
+        ":schema",
         "//src/abi:il_plugin",
         "//src/core",
         "//src/data",
@@ -45,10 +51,19 @@ cc_library(
 
 cc_library(
     name = "schema",
-    srcs = ["schema.cc", "config_validator.cc"],
+    srcs = [
+        "config_validator.cc",
+        "schema.cc",
+    ],
     hdrs = ["schema.h"],
-    visibility = ["//src/server:__pkg__", "//src/cli:__pkg__"],
-    deps = ["//src/data", "@nlohmann_json//:json"],
+    visibility = [
+        "//src/runtime:__pkg__",
+        "//src/server:__pkg__",
+    ],
+    deps = [
+        "//src/data",
+        "@nlohmann_json//:json",
+    ],
 )
 
 cc_test(

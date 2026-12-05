@@ -9,13 +9,12 @@
 #include <cstdlib>
 namespace illuminator::server {
 namespace {
-class View : public RuntimeView {
+class TestView : public control::View {
    public:
     Json snapshot() const override { return {{"health", {{"status", "ok"}}}}; }
-    Json metrics(const std::map<std::string, std::string>&) const override {
+    Json metrics(const control::MetricQuery&) const override {
         return Json::object();
     }
-    data::SeriesRegistry::Dictionary dictionary() const override { return {}; }
 };
 boost::beast::http::response<boost::beast::http::string_body> get_root(
     Server& server) {
@@ -32,7 +31,7 @@ boost::beast::http::response<boost::beast::http::string_body> get_root(
     return response;
 }
 TEST(Http, KeepAliveLimitsAndRequestId) {
-    View view;
+    TestView view;
     Commands commands;
     Server server(view, commands);
     ASSERT_TRUE(server.start({"127.0.0.1:0", "", 2}).empty());
@@ -50,6 +49,7 @@ TEST(Http, KeepAliveLimitsAndRequestId) {
         http::read(socket, buffer, res);
         EXPECT_EQ(res.result_int(), 200);
         EXPECT_EQ(res["X-Request-Id"], "test-request");
+        EXPECT_EQ(res[http::field::cache_control], "no-store");
         EXPECT_TRUE(res.keep_alive());
     }
     std::string too_big =
@@ -81,7 +81,7 @@ TEST(Http, FallbackIndexAndExplicitWebRootPriority) {
     std::ofstream(fallback / "index.html") << "<html>fallback index</html>";
     std::ofstream(explicit_root / "index.html")
         << "<html>explicit index</html>";
-    View view;
+    TestView view;
     Commands commands;
     const auto selected = select_web_root("", false, fallback.string());
     EXPECT_EQ(selected.root, fallback.string());
@@ -118,7 +118,7 @@ TEST(Http, MissingWebSourcesReturnActionableError) {
     EXPECT_TRUE(selected.root.empty());
     EXPECT_NE(selected.message.find("index.html"), std::string::npos);
     EXPECT_NE(selected.message.find("--web-root"), std::string::npos);
-    View view;
+    TestView view;
     Commands commands;
     Server server(view, commands);
     ASSERT_TRUE(server.start({"127.0.0.1:0", selected.root, 2}).empty());

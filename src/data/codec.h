@@ -45,6 +45,13 @@ struct DecodedBatch {
 
 class Codec {
    public:
+    // 在发布前就地平移已通过 decode 校验的批次，保留相对时间差。
+    static void translate_timestamps(uint8_t* bytes, size_t size,
+                                     uint64_t source_anchor,
+                                     uint64_t target_anchor) noexcept;
+    static uint64_t translate_timestamp(uint64_t timestamp,
+                                        uint64_t source_anchor,
+                                        uint64_t target_anchor) noexcept;
     static uint64_t gauge_bits(double value) noexcept;
     static double gauge_value(uint64_t bits) noexcept;
 

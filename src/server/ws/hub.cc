@@ -21,6 +21,15 @@ std::vector<std::shared_ptr<Peer>> Hub::peers() const {
 size_t Hub::clients() const {
     return peers().size();
 }
+runtime::PublicationStats Hub::stats() const {
+    return {clients(), dropped_data_frames.load(),
+            dropped_history_frames.load(), dropped_control_frames.load(),
+            dropped_retired_batches.load()};
+}
+void Hub::event(uint8_t severity, uint32_t instance, uint64_t timestamp,
+                const std::string& code, const std::string& message) {
+    control(ws::event(severity, instance, timestamp, code, message));
+}
 void Hub::publish(std::shared_ptr<const data::BatchPool::Batch> batch) {
     const auto dict = batch->series().snapshot();
     auto copy = payload(Bytes(batch->data(), batch->data() + batch->size()));

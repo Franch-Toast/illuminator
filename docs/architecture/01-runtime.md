@@ -2,7 +2,7 @@
 
 > 读者：实现 `src/core` 的工程师、需要理解插件何时被调用的插件作者。
 > 前置：读完 [README](README.md)；Linux epoll/timerfd 基础。
-> 本文定义线程模型、事件循环、定时器、调度算法、预算、背压、慢插件隔离、生命周期状态机与启停顺序。实现侧：`src/core` + `src/cli/runtime.cc` 的接线。
+> 本文定义线程模型、事件循环、定时器、调度算法、预算、背压、慢插件隔离、生命周期状态机与启停顺序。实现侧：`src/core` + `src/runtime/runtime.cc` 的接线。
 
 ## 1. 设计目标与约束
 
@@ -33,7 +33,7 @@
 
 实际线程数 = `compute_threads + blocking_threads + server_threads + 1(management) + 1(timing) + 1(L1)`，默认 **9**。WS 连接数不影响线程数（每连接只有 strand 与有界队列）。**与实例数无关**。
 
-> 实现取舍：当前 `src/cli/runtime.cc` 没有启动 `core::Reactor`，timerfd 由 timing 车道以 1 ms 周期调用 `DispatchDue` 驱动；`Reactor` 类与 one-shot/rearm 语义仍在 `//src/core/platform/posix` 中可用，留给需要 epoll 事件源（如 inotify）的路径。该差异记在文末状态表。
+> 实现取舍：当前 `src/runtime/runtime.cc` 没有启动 `core::Reactor`，timerfd 由 timing 车道以 1 ms 周期调用 `DispatchDue` 驱动；`Reactor` 类与 one-shot/rearm 语义仍在 `//src/core/platform/posix` 中可用，留给需要 epoll 事件源（如 inotify）的路径。该差异记在文末状态表。
 
 ### 2.1 为什么不是「每插件一线程」
 
@@ -341,38 +341,38 @@ Complete(slot):                             # 任务返回后由 worker 调用
 
 ## 实现状态（2026-11-28）
 
-> 口径：`//src/core` 与 `//src/cli/runtime.cc` 的生产接线均已实现，本文以 runtime 的实际行为为准；`src/server`、`src/cli` 已存在，不再有「未接线」条目。测试目标名以仓库实际结果为准。
+> 口径：`//src/core` 与 `//src/runtime/runtime.cc` 的生产接线均已实现，本文以 runtime 的实际行为为准；`src/server`、`src/cli` 已存在，不再有「未接线」条目。测试目标名以仓库实际结果为准。
 
 ### 已实现
 
 | 文档章节 | 实现 | 位置 / 目标 |
 |----------|------|-------------|
-| §2 线程模型 | compute / blocking 两个 `ThreadPool`；management、timing、L1 各 1 线程；server 线程数来自 `server_threads` | `src/cli/runtime.cc:144-146`、`:971-977`、`src/server/server.h:10-14` |
+| §2 线程模型 | compute / blocking 两个 `ThreadPool`；management、timing、L1 各 1 线程；server 线程数来自 `server_threads` | `src/runtime/runtime.cc`、`src/server/server.h:10-14` |
 | §2 server 车道 | `io_context` 由 `server_threads`（默认 2）个线程 run；WS 每连接一个 asio strand + 单在途 `async_write`，**无每连接线程** | `src/server/server.cc:17`、`src/server/ws/session.cc:399-420` |
-| §2 timing / L1 车道 | timing 线程 1 ms 周期调用 `TimerService::DispatchDue`；L1 线程消费批次、增量字典并 `Hub::publish` | `src/cli/runtime.cc:119-133`、`:676-700` |
+| §2 timing / L1 车道 | timing 线程 1 ms 周期调用 `TimerService::DispatchDue`；L1 线程消费批次、增量字典并 `Hub::publish` | `src/runtime/runtime.cc` |
 | §3 Reactor | `Reactor` 类与 POSIX 实现（one-shot + 显式 rearm）可用；**runtime 未启动独立 Reactor 线程**（见下表取舍） | `src/core/reactor.h:45-58`、`src/core/platform/posix/posix_reactor.cc:127` |
 | §3 非 Linux 桩 | 接口先行，返回未实现 | `src/core/platform/null/null_platform.cc`；`//src/core/platform/null:null` |
 | §4.1 定时器 | timerfd + 最小堆，绝对 deadline + period 推进 | `src/core/timer_service.h:22-52`、`src/core/platform/posix/posix_timer_fd.cc` |
 | §4.2 misfire | `fire_once` / `skip` / `backfill` 三策略，`kMaxBackfill = 8` | `src/core/timer_service.h:20`、`:52`；`src/core/timer_service.cc:108-110` |
 | §4.3 tick 合并 | 一次 `DispatchDue` 只发一次 `EnqueueBatch`；单实例同 tick 去重 | `src/core/timer_service.cc:132-136`、`src/core/scheduler.cc:123-129` |
 | §5.1 执行上下文 | `Band` 枚举、per-slot 任务 FIFO（`kTasksPerInstance = 64`）、`in_flight` 原子闸 | `src/core/scheduler.h:73-91` |
-| §5.2 轮转与公平 | 出队在 `Complete` 后重新入队；`band_reserve` 生效；`priority`（字符串或 0..3）映射到 `Band` | `src/core/scheduler.cc:139-170`、`src/cli/runtime.cc:481-489` |
+| §5.2 轮转与公平 | 出队在 `Complete` 后重新入队；`band_reserve` 生效；`priority`（字符串或 0..3）映射到 `Band` | `src/core/scheduler.cc:139-170`、`src/runtime/runtime.cc` |
 | §5.3 预算 | `Budget{max_step_us=300, max_bytes=64 KiB}`；超预算与预算耗尽分别计数 | `src/core/budget.h:11-14`、`src/core/scheduler.cc:179-180` |
 | §5.3 `IL_STEP_MORE` | 置位时计 `step_more_ignored` 并按「本步已完成」处理 | `src/plugin/lifecycle.h:38-40`、`src/plugin/lifecycle.cc:264` |
-| §5.4 HOL 对策 | blocking 子池按 `IL_CAP_BLOCKING_STEP` 路由（`scheduler_runner` 执行 step） | `src/cli/scheduler_runner.cc`、`src/core/thread_pool.h:55-56` |
+| §5.4 HOL 对策 | blocking 子池按 `IL_CAP_BLOCKING_STEP` 路由（`scheduler_runner` 执行 step） | `src/runtime/scheduler_runner.cc`、`src/core/thread_pool.h:55-56` |
 | §6 背压 | 记录数 / 字节 / 全局三级限额 + 0.8↑ 0.5↓ 滞回；全局量为进程级原子量 | `src/core/backpressure.h:12-19`、`src/core/backpressure.cc:10-19`、`:36-77` |
-| §7.1 watchdog | timing 车道启动 `Watchdog`；hooks 只写 per-slot 原子槽，management 循环消费后执行 stop/quarantine 并产生 `watchdog_stall` 事件 | `src/cli/runtime.cc:788-830`、`:861-880`、`src/core/watchdog.h:29-60` |
+| §7.1 watchdog | timing 车道启动 `Watchdog`；hooks 只写 per-slot 原子槽，management 循环消费后执行 stop/quarantine 并产生 `watchdog_stall` 事件 | `src/runtime/runtime.cc`、`src/core/watchdog.h:29-60` |
 | §7.2 崩溃处理 | `SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE` → `backtrace_symbols_fd` + `_exit(70)`；`SIGINT/SIGTERM` 置位优雅退出；`SIGPIPE` 忽略 | `src/cli/supervisor.cc:9-31` |
 | §8 状态分层 | 实例 9 态 + 库 4 态（见 §8.1） | `src/plugin/lifecycle_iface.h:12-22`、`src/plugin/catalog_iface.h:26` |
-| §9 启停顺序 | `Runtime::start/stop` 与 `main` 的实际顺序；配置错误退出码 2、启动失败 70 | `src/cli/runtime.cc:959-997`、`src/cli/main.cc:100-119` |
-| §10 验收 | 实际目标：`scheduler_test`（单在途/轮转/band_reserve/tick 去重）、`timer_service_test`、`backpressure_test`、`watchdog_test`、`runtime_test` | `//src/core:*_test`、`//src/cli:runtime_test` |
+| §9 启停顺序 | `Runtime::start/stop` 与 `main` 的实际顺序；配置错误退出码 2、启动失败 70 | `src/runtime/runtime.cc`、`src/cli/main.cc:100-119` |
+| §10 验收 | 实际目标：`scheduler_test`（单在途/轮转/band_reserve/tick 去重）、`timer_service_test`、`backpressure_test`、`watchdog_test`、`runtime_test` | `//src/core:*_test`、`//src/runtime:runtime_test` |
 
 ### 未实现 / 未验证
 
 | 条目 | 归属 | 说明 |
 |------|------|------|
 | 独立 Reactor 线程（§2/§3） | 待定 | `core::Reactor` 未在 runtime 中启动；timerfd 由 timing 车道 1 ms 轮询驱动。语义未变（绝对 deadline + 合并投递），但 epoll 事件源（如 inotify）目前不走 Reactor |
-| inotify 事件源形态（§3、§4.3） | 已实现但非 Reactor 形态 | `Scanner` 用 `inotify_init1` + 500 ms 去抖，由 management 循环 `poll()`；容器不支持时告警并保留启动扫描（`src/cli/scanner.cc`） |
+| inotify 事件源形态（§3、§4.3） | 已实现但非 Reactor 形态 | `Scanner` 用 `inotify_init1` + 500 ms 去抖，由 management 循环 `poll()`；容器不支持时告警并保留启动扫描（`src/runtime/scanner.cc`） |
 | 单 Reactor 1000 实例压测（V3） | 未验证 | 仅做 100 实例 × 1 Hz + 50 WS 短压测（0.305 核 / 32.5 MiB / 丢弃 0）；15 分钟 soak 未做 |
 | §10 中 `scheduler_serial_test`、`scheduler_fairness_test`、`timer_merge_test`、`shutdown_order_test` 等**目标名** | — | 语义已被实际目标覆盖，不为对齐文档另建空目标 |
 | `band_reserve` 极端洪泛建模 | 未验证 | 只有定性保证 |

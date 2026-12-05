@@ -3,7 +3,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/sinks/rotating_file_sink.h>
 namespace illuminator::cli {
-void configure_logging(const HostConfig& config) {
+void configure_logging(const runtime::HostConfig& config) {
     std::vector<spdlog::sink_ptr> sinks{
         std::make_shared<spdlog::sinks::stderr_color_sink_mt>()};
     if (!config.log_file.empty())

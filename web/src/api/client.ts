@@ -69,7 +69,7 @@ export function createApi(fetcher: Fetcher = (path, request) => fetch(path, requ
   }
 
   const get = async <T>(path: string, signal?: AbortSignal): Promise<T> =>
-    (await request(path, { signal })).json() as Promise<T>
+    (await request(path, { signal, cache: 'no-store' })).json() as Promise<T>
 
   async function change(path: string, method: string, body?: unknown, extra?: Record<string, string>): Promise<PendingOperation> {
     const headers = new Headers(extra)
@@ -87,8 +87,10 @@ export function createApi(fetcher: Fetcher = (path, request) => fetch(path, requ
     const response = await request(`${base}/features/${encodeURIComponent(id)}${action}`, {
       method, headers, body: body === undefined ? undefined : JSON.stringify(body),
     })
-    if (response.status === 200) return { kind: 'completed', resource: await response.json() as Feature }
-    if (response.status !== 202) throw new Error('变更请求返回未知状态')
+    if (response.status === 200 && response.headers.get('Idempotent-Replayed') !== 'true') {
+      return { kind: 'completed', resource: await response.json() as Feature }
+    }
+    if (response.status !== 202 && response.status !== 200) throw new Error('变更请求返回未知状态')
     return { kind: 'accepted', location: operationPath(response.headers.get('Location')), instanceId: response.headers.get('X-Instance-Id') }
   }
 

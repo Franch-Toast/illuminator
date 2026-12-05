@@ -1,9 +1,9 @@
-#include "src/cli/config.h"
+#include "src/runtime/config.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 TEST(Config, ParsesConfiguredPoliciesAndRejectsFieldErrors) {
     auto path = std::filesystem::path(std::getenv("TEST_TMPDIR")) / "host.yaml";
     std::ofstream(path) << R"(listen: 127.0.0.1:8090
@@ -35,8 +35,8 @@ features: {cpu_proc: {enabled: true}}
     std::ofstream(path) << "logging: {level: nope}\n";
     EXPECT_THROW(parse_config(path), std::invalid_argument);
 }
-}  // namespace illuminator::cli
-namespace illuminator::cli {
+}  // namespace illuminator::runtime
+namespace illuminator::runtime {
 TEST(Config, PreservesConfiguredWebRootForServeSelection) {
     const auto path =
         std::filesystem::path(std::getenv("TEST_TMPDIR")) / "web-config.yaml";
@@ -45,4 +45,4 @@ TEST(Config, PreservesConfiguredWebRootForServeSelection) {
     EXPECT_EQ(config.web_root, "/configured/dist");
     EXPECT_EQ(config.value["web_root"], "/configured/dist");
 }
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

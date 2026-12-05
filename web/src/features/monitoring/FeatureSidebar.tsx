@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { Activity, LayoutDashboard, Search } from 'lucide-react'
-import type { Feature } from '../api/types'
-import { Button, Checkbox, Input, Status, Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/primitives'
+import type { Feature } from '../../api/types'
+import { Button, Checkbox, Input, Status, Tooltip, TooltipContent, TooltipTrigger } from '../../components/ui/primitives'
 import { useFeatureAction } from './featureActions'
-import { OperationProgress } from './operation'
+import { OperationProgress } from '../../components/operation'
 
 export const featureStatus = {
   enabled: ['已启用', 'ok'], disabled: ['未启用', 'muted'], enabling: ['启用中', 'info'], disabling: ['停用中', 'warning'], failed: ['失败', 'error'],

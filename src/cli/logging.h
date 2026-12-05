@@ -1,5 +1,5 @@
 #pragma once
-#include "src/cli/config.h"
+#include "src/runtime/config.h"
 namespace illuminator::cli {
-void configure_logging(const HostConfig&);
+void configure_logging(const runtime::HostConfig&);
 }

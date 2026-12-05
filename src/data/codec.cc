@@ -54,6 +54,38 @@ Status invalid(const char* message) {
 
 }  // namespace
 
+uint64_t Codec::translate_timestamp(uint64_t timestamp, uint64_t source,
+                                    uint64_t target) noexcept {
+    if (timestamp >= source)
+        return target + std::min(timestamp - source, UINT64_MAX - target);
+    return target - std::min(source - timestamp, target);
+}
+
+void Codec::translate_timestamps(uint8_t* bytes, size_t size, uint64_t source,
+                                 uint64_t target) noexcept {
+    if (!bytes || size < kBatchHeaderBytes)
+        return;
+    put(bytes + 16,
+        translate_timestamp(get<uint64_t>(bytes + 16), source, target));
+    size_t at = kBatchHeaderBytes;
+    for (uint32_t n = 0;
+         n < get<uint32_t>(bytes + 8) && size - at >= kChunkHeaderBytes; ++n) {
+        const auto count = get<uint32_t>(bytes + at + 4);
+        const auto extent = get<uint32_t>(bytes + at + 8);
+        if (extent < kChunkHeaderBytes || extent > size - at)
+            return;
+        if (bytes[at + 12] == uint8_t(TimestampEncoding::kAbsoluteNs)) {
+            if (count > (extent - kChunkHeaderBytes) / sizeof(uint64_t))
+                return;
+            auto* timestamps = bytes + at + kChunkHeaderBytes;
+            for (uint32_t j = 0; j < count; ++j, timestamps += sizeof(uint64_t))
+                put(timestamps, translate_timestamp(get<uint64_t>(timestamps),
+                                                    source, target));
+        }
+        at += extent;
+    }
+}
+
 uint64_t Codec::gauge_bits(double value) noexcept {
     static_assert(sizeof(double) == 8 &&
                   std::numeric_limits<double>::is_iec559);

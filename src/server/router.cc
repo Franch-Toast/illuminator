@@ -1,9 +1,95 @@
 #include "src/server/router.h"
 #include "src/plugin/schema.h"
+#include "src/control/features.h"
+#include "src/control/read_model.h"
 #include <algorithm>
 #include <cctype>
 namespace illuminator::server {
+using control::Command;
+using control::CommandKind;
+using control::Resource;
+using control::RunState;
 namespace {
+
+Reply submission_reply(const control::Submission& result,
+                       const std::string& instance_id = {}) {
+    switch (result.state) {
+        case control::SubmissionState::kAccepted:
+        case control::SubmissionState::kReplayed: {
+            const auto& operation = *result.operation;
+            const bool replay =
+                result.state == control::SubmissionState::kReplayed;
+            Reply reply{replay ? 200u : 202u,
+                        control::operation_json(operation),
+                        {{"Location", "/api/v1/operations/" + operation.id},
+                         {"Idempotent-Replayed", replay ? "true" : "false"}}};
+            if (!replay && !instance_id.empty())
+                reply.headers["X-Instance-Id"] = instance_id;
+            return reply;
+        }
+        case control::SubmissionState::kKeyConflict:
+            return problem(409, "idempotency_key_reuse",
+                           "key belongs to a different request");
+        case control::SubmissionState::kBusy:
+            return problem(
+                409, "operation_in_flight", "target has an active operation",
+                {{"operation", control::operation_json(*result.operation)}});
+        case control::SubmissionState::kFull:
+            return problem(429, "too_many_requests",
+                           "operation capacity exhausted");
+    }
+    std::abort();
+}
+
+control::MetricQuery metric_query(
+    const std::map<std::string, std::string>& params, bool catalog) {
+    control::MetricQuery query;
+    query.catalog_only = catalog;
+    if (const auto it = params.find("instance"); it != params.end())
+        query.instance = it->second;
+    if (const auto it = params.find("metric"); it != params.end())
+        query.metric = it->second;
+    if (const auto it = params.find("from"); it != params.end())
+        query.from = std::stoull(it->second);
+    if (const auto it = params.find("to"); it != params.end())
+        query.to = std::stoull(it->second);
+    if (query.from > query.to)
+        throw std::invalid_argument("from exceeds to");
+    if (const auto it = params.find("max_points"); it != params.end())
+        query.max_points =
+            std::min<uint64_t>(query.max_points, std::stoull(it->second));
+    if (!query.max_points)
+        throw std::invalid_argument("max_points must be positive");
+    if (const auto it = params.find("step"); it != params.end()) {
+        query.step = std::stoull(it->second);
+        if (!query.step)
+            throw std::invalid_argument("step must be positive nanoseconds");
+    }
+    return query;
+}
+
+void instance_identity(Command& command, const Json& instance) {
+    if (const auto owner = instance.find("owner_feature");
+        owner != instance.end() && owner->is_string())
+        command.owner_feature = owner->get<std::string>();
+    if (instance.contains("stream_id"))
+        command.stream_id = instance.at("stream_id").get<uint32_t>();
+}
+
+void feature_identity(Command& command, const Json& feature) {
+    if (feature.contains("instances") && !feature["instances"].empty())
+        command.instance_id =
+            feature["instances"][0].at("id").get<std::string>();
+}
+
+void revision_fields(Command& command, const Request& request,
+                     uint64_t current) {
+    command.from_rev = current;
+    command.to_rev = current + 1;
+    if (request.header("if-match") != "*")
+        command.expected_revision = current;
+}
+
 std::string decode(std::string s) {
     std::string out;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -121,7 +207,7 @@ Reply Router::handle(const Request& r) {
             r.method == "POST" || r.method == "PATCH" || r.method == "DELETE";
         if (mutating)
             if (auto replay = commands_.replay(key, fp))
-                return *replay;
+                return submission_reply(*replay);
         const auto snap = view_.snapshot();
         if (resource == "health" && r.method == "GET")
             return {200, snap.value("health", Json::object()), {}};
@@ -131,30 +217,31 @@ Reply Router::handle(const Request& r) {
             return {200, snap.value("config", Json::object()), {}};
         if (resource == "operations" && r.method == "GET") {
             size_t limit = q.count("limit") ? std::stoull(q.at("limit")) : 200;
-            return {200,
-                    {{"operations",
-                      commands_.operations(
-                          q.count("state") ? q.at("state") : "", limit)}},
-                    {}};
+            auto items = Json::array();
+            for (const auto& op : commands_.operations(
+                     q.count("state") ? q.at("state") : "", limit))
+                items.push_back(control::operation_json(op));
+            return {200, {{"operations", items}}, {}};
         }
         if (resource.rfind("operations/", 0) == 0 && r.method == "GET") {
             auto op = commands_.get(decode(resource.substr(11)));
-            return op.is_null() ? problem(404, "operation_not_found",
-                                          "unknown operation")
-                                : Reply{200, op, {}};
+            return op ? Reply{200, control::operation_json(*op), {}}
+                      : problem(404, "operation_not_found",
+                                "unknown operation");
         }
         if ((resource == "metrics" || resource == "catalog/series") &&
-            r.method == "GET") {
-            auto query = q;
-            if (resource == "catalog/series")
-                query["_catalog"] = "1";
-            return {200, view_.metrics(query), {}};
-        }
-        auto submit = [&](Command c) {
-            return commands_.submit(std::move(c), key, fp);
+            r.method == "GET")
+            return {
+                200,
+                view_.metrics(metric_query(q, resource == "catalog/series")),
+                {}};
+        auto submit = [&](Command command,
+                          const std::string& instance_id = {}) {
+            return submission_reply(
+                commands_.submit(std::move(command), key, fp), instance_id);
         };
         if (resource == "shutdown" && r.method == "POST")
-            return submit({"", "shutdown", "global", b});
+            return submit(Command(CommandKind::kShutdown, "global"));
         auto plugins = snap.value("plugins", Json::array());
         auto instances = snap.value("instances", Json::array());
         if (resource == "plugins" && r.method == "GET") {
@@ -192,27 +279,31 @@ Reply Router::handle(const Request& r) {
                     return problem(422, "incompatible",
                                    "plugin is incompatible");
                 if (action == "load" || action == "unload") {
-                    b["plugin_id"] = id;
-                    if (!b.contains("path") && !p.is_null())
-                        b["path"] = p["path"];
-                    return submit({"", "plugin_" + action, "plugin:" + id, b});
+                    Command command(action == "load"
+                                        ? CommandKind::kLoadPlugin
+                                        : CommandKind::kUnloadPlugin,
+                                    id);
+                    command.path =
+                        b.value("path", p.is_null() ? "" : p.value("path", ""));
+                    command.force = b.value("force", false);
+                    return submit(std::move(command));
                 }
             }
         }
         auto features = snap.value("features", Json::array());
         for (auto& f : features) {
+            const auto op = commands_.active({Resource::kFeature, f["id"]});
             f["active_operation"] =
-                commands_.active(f["id"].get<std::string>());
-            if (!f["active_operation"].is_null()) {
-                const auto kind = f["active_operation"].value("kind", "");
-                if (kind == "feature_enable") {
-                    f["state"] = "enabling";
-                    f["desired_enabled"] = true;
-                }
-                if (kind == "feature_disable") {
-                    f["state"] = "disabling";
-                    f["desired_enabled"] = false;
-                }
+                op ? control::operation_json(*op) : Json(nullptr);
+            if (!op || op->state == control::OperationState::kFailed)
+                continue;
+            if (op->kind == CommandKind::kEnableFeature) {
+                f["state"] = "enabling";
+                f["desired_enabled"] = true;
+            }
+            if (op->kind == CommandKind::kDisableFeature) {
+                f["state"] = "disabling";
+                f["desired_enabled"] = false;
             }
         }
         if (resource == "features" && r.method == "GET")
@@ -229,11 +320,10 @@ Reply Router::handle(const Request& r) {
                 return problem(404, "feature_not_found", "unknown feature");
             if (r.method == "GET" && colon == std::string::npos)
                 return {200, f, {}};
-            if (auto active = commands_.active(id);
-                !active.is_null() && mutating)
-                return problem(409, "operation_in_flight",
-                               "feature has an active operation",
-                               {{"operation", active}});
+            if (auto active = commands_.active({Resource::kFeature, id});
+                active && mutating)
+                return submission_reply(
+                    {control::SubmissionState::kBusy, active});
             if (r.method == "POST" && colon != std::string::npos) {
                 const auto action = name.substr(colon + 1);
                 if (action == "enable") {
@@ -246,12 +336,9 @@ Reply Router::handle(const Request& r) {
                     }
                     auto cfg = f.value(
                         "config", f.value("default_config", Json::object()));
-                    if (b.contains("config")) {
-                        if (cfg.is_object() && b["config"].is_object())
-                            cfg.update(b["config"]);
-                        else
-                            cfg = b["config"];
-                    }
+                    if (b.contains("config"))
+                        cfg =
+                            control::merge_config(std::move(cfg), b["config"]);
                     auto v =
                         validate(f.value("config_schema", Json::object()), cfg);
                     if (v.status != 200)
@@ -262,20 +349,27 @@ Reply Router::handle(const Request& r) {
                         return problem(
                             409, "conflict",
                             "use PATCH to configure enabled feature");
-                    b["config"] = cfg;
-                    auto result = submit({"", "feature_enable", id, b,
-                                          f.value("revision", 0ULL),
-                                          f.value("revision", 0ULL) + 1});
-                    if (result.status == 202)
-                        result.headers["X-Instance-Id"] = id;
-                    return result;
+                    std::set<std::string> occupied;
+                    for (const auto& i : instances)
+                        occupied.insert(i.at("id").get<std::string>());
+                    const auto instance_id =
+                        control::feature_instance_id(id, occupied);
+                    Command command(CommandKind::kEnableFeature, id);
+                    command.instance_id = instance_id;
+                    command.version = f.value("plugin_version", "");
+                    command.config = std::move(cfg);
+                    revision_fields(command, r, f.value("revision", 0ULL));
+                    return submit(std::move(command), instance_id);
                 }
                 if (action == "disable") {
-                    if (f["state"] == "disabled" &&
-                        !(q.count("purge") && q.at("purge") == "1"))
+                    const bool purge = q.count("purge") && q.at("purge") == "1";
+                    if (f["state"] == "disabled" && !purge)
                         return {200, f, {}};
-                    b["purge"] = q.count("purge") && q.at("purge") == "1";
-                    return submit({"", "feature_disable", id, b});
+                    Command command(CommandKind::kDisableFeature, id);
+                    feature_identity(command, f);
+                    command.version = f.value("plugin_version", "");
+                    command.purge = purge;
+                    return submit(std::move(command));
                 }
             }
             if (r.method == "PATCH" && colon == std::string::npos) {
@@ -288,9 +382,12 @@ Reply Router::handle(const Request& r) {
                                   b["config"]);
                 if (v.status != 200)
                     return v;
-                return submit({"", "feature_update", id, b,
-                               f.value("revision", 0ULL),
-                               f.value("revision", 0ULL) + 1});
+                Command command(CommandKind::kUpdateFeature, id);
+                feature_identity(command, f);
+                command.version = f.value("plugin_version", "");
+                command.config = b["config"];
+                revision_fields(command, r, f.value("revision", 0ULL));
+                return submit(std::move(command));
             }
         }
         if (resource == "instances") {
@@ -323,42 +420,32 @@ Reply Router::handle(const Request& r) {
                 if (p.value("needs_root_unmet", false))
                     return problem(409, "permission_required",
                                    "plugin requires root");
-                auto cfg =
-                    config_defaults(p.value("config_schema", Json::object()));
-                if (b.contains("config")) {
-                    if (cfg.is_object() && b["config"].is_object())
-                        cfg.update(b["config"]);
-                    else
-                        cfg = b["config"];
-                }
+                auto cfg = control::config_defaults(
+                    p.value("config_schema", Json::object()));
+                if (b.contains("config"))
+                    cfg = control::merge_config(std::move(cfg), b["config"]);
                 auto v =
                     validate(p.value("config_schema", Json::object()), cfg);
                 if (v.status != 200)
                     return v;
-                b["config"] = cfg;
-                b["version"] = p["version"];
-                if (b.contains("priority")) {
-                    if (b["priority"].is_number_integer()) {
-                        const auto band = b["priority"].get<int>();
-                        if (band < 0 || band > 3)
-                            return problem(400, "invalid_argument",
-                                           "priority must be 0..3");
-                    } else if (b["priority"] != "control" &&
-                               b["priority"] != "realtime" &&
-                               b["priority"] != "normal" &&
-                               b["priority"] != "background")
-                        return problem(400, "invalid_argument",
-                                       "invalid priority band");
-                }
-                b["instance_id"] = id;
-                if (b.value("desired_state", "running") != "running" &&
-                    b["desired_state"] != "paused")
+                const auto priority =
+                    control::priority_band(b.value("priority", Json("normal")));
+                if (!priority)
+                    return problem(400, "invalid_argument",
+                                   "invalid priority band");
+                const auto desired = b.value("desired_state", "running");
+                if (desired != "running" && desired != "paused")
                     return problem(400, "invalid_argument",
                                    "invalid desired_state");
-                auto result = submit({"", "instance_create", id, b, 0, 1});
-                if (result.status == 202)
-                    result.headers["X-Instance-Id"] = id;
-                return result;
+                Command command(CommandKind::kCreateInstance, id);
+                command.plugin_id = b.value("plugin_id", "");
+                command.version = p["version"];
+                command.config = std::move(cfg);
+                command.priority = *priority;
+                command.run_state = desired == "paused" ? RunState::kPaused
+                                                        : RunState::kRunning;
+                command.to_rev = 1;
+                return submit(std::move(command), id);
             }
         }
         if (resource.rfind("instances/", 0) == 0) {
@@ -368,8 +455,11 @@ Reply Router::handle(const Request& r) {
                 return problem(404, "instance_not_found", "unknown instance");
             if (r.method == "GET")
                 return {200, i, {}};
-            if (r.method == "DELETE")
-                return submit({"", "instance_delete", id, b});
+            if (r.method == "DELETE") {
+                Command command(CommandKind::kDeleteInstance, id);
+                instance_identity(command, i);
+                return submit(std::move(command));
+            }
             if (r.method == "PATCH") {
                 if (auto error = revision(r, b, i, q))
                     return *error;
@@ -384,9 +474,16 @@ Reply Router::handle(const Request& r) {
                     b["desired_state"] != "paused")
                     return problem(400, "invalid_argument",
                                    "invalid desired_state");
-                return submit({"", "instance_update", id, b,
-                               i.value("applied_revision", 0ULL),
-                               i.value("applied_revision", 0ULL) + 1});
+                Command command(CommandKind::kUpdateInstance, id);
+                instance_identity(command, i);
+                revision_fields(command, r, i.value("applied_revision", 0ULL));
+                if (b.contains("config"))
+                    command.config = b["config"];
+                if (b.contains("desired_state"))
+                    command.run_state = b["desired_state"] == "paused"
+                                            ? RunState::kPaused
+                                            : RunState::kRunning;
+                return submit(std::move(command));
             }
         }
         return problem(404, "not_found", "unknown route");

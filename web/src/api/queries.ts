@@ -1,10 +1,10 @@
 import { QueryClient, queryOptions } from '@tanstack/react-query'
-import { createApi, type PendingOperation } from '../api/client'
-import type { Operation, Plugin } from '../api/types'
+import { createApi, type PendingOperation } from './client'
+import type { Operation, Plugin } from './types'
 import { StreamClient, webSocketTransport } from '../ws/client'
 
 export const mock = import.meta.env.VITE_MOCK === '1'
-const mockBackend = import.meta.env.VITE_MOCK === '1' ? await import('../api/mock') : undefined
+const mockBackend = import.meta.env.VITE_MOCK === '1' ? await import('./mock') : undefined
 export const api = createApi(mockBackend?.mockFetch)
 
 export const queryClient = new QueryClient({

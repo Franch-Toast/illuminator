@@ -1,11 +1,11 @@
-#include "src/cli/scanner.h"
+#include "src/runtime/scanner.h"
 #include "src/core/logging.h"
 #include <filesystem>
 #include <set>
 #include <fnmatch.h>
 #include <sys/inotify.h>
 #include <unistd.h>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 Scanner::Scanner(std::vector<std::string> d, std::string g)
     : dirs_(std::move(d)), glob_(std::move(g)) {
     fd_ = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
@@ -62,4 +62,4 @@ bool Scanner::poll(uint64_t now) {
     }
     return false;
 }
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

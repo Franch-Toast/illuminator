@@ -1,18 +1,24 @@
-#include "src/cli/runtime.h"
-#include "src/cli/scanner.h"
-#include "src/cli/scheduler_runner.h"
+#include "src/runtime/runtime.h"
+#include "src/control/features.h"
+#include "src/control/read_model.h"
+#include "src/data/codec.h"
+#include "src/runtime/scanner.h"
+#include "src/runtime/scheduler_runner.h"
 #include "src/plugin/loader.h"
 #include "src/plugin/schema.h"
 #include "src/core/platform/posix/posix_clock.h"
 #include "src/core/platform/posix/posix_timer_fd.h"
 #include "src/core/timer_service.h"
-#include "src/data/downsampler.h"
+#include "src/runtime/metric_store.h"
 #include "src/core/logging.h"
 #include <condition_variable>
 #include <future>
 #include <set>
-namespace illuminator::cli {
-using server::Json;
+namespace illuminator::runtime {
+using control::Command;
+using control::CommandKind;
+using control::Json;
+using control::RunState;
 namespace {
 using core::Status;
 using core::StatusCode;
@@ -27,15 +33,16 @@ std::string state(plugin::CatalogState s) {
                                   "failed"};
     return names[unsigned(s)];
 }
-Json error(Status s) {
-    return s.ok() ? Json(nullptr)
-                  : Json{{"code", s.code() == StatusCode::kTimeout ? "timeout"
-                                  : s.code() == StatusCode::kConfiguration
-                                      ? "config"
-                                  : s.code() == StatusCode::kPermission
-                                      ? "permission_required"
-                                      : "runtime"},
-                         {"message", s.message()}};
+std::optional<control::OperationError> error(const Status& s) {
+    if (s.ok())
+        return {};
+    const char* code =
+        s.code() == StatusCode::kTimeout            ? "timeout"
+        : s.code() == StatusCode::kConfiguration    ? "config"
+        : s.code() == StatusCode::kPermission       ? "permission_required"
+        : s.code() == StatusCode::kRevisionConflict ? "revision_conflict"
+                                                    : "runtime";
+    return control::OperationError{code, s.message()};
 }
 uint64_t interval(const Json& cfg) {
     return cfg.is_object()
@@ -43,15 +50,11 @@ uint64_t interval(const Json& cfg) {
                      1000000ULL
                : 1000000000ULL;
 }
-void put64(uint8_t* out, uint64_t v) {
-    for (int i = 0; i < 8; ++i)
-        out[i] = v >> (8 * i);
-}
 }  // namespace
 struct Runtime::Impl {
     HostConfig config;
-    server::Commands commands;
-    server::ws::Hub hub;
+    control::Commands commands;
+    std::shared_ptr<Publication> publication;
     core::platform::posix::PosixClock clock;
     data::SeriesRegistry registry;
     data::BatchPool pool;
@@ -60,35 +63,17 @@ struct Runtime::Impl {
     core::ThreadPool compute, blocking;
     SchedulerRunner runner;
     std::thread manager, l1;
-    std::atomic<bool> stopping{false}, l1_stopping{false}, shutdown{false};
+    std::atomic<bool> stopping{false}, shutdown{false};
     bool unsafe_resident = false;
     std::shared_ptr<const Json> snapshot =
         std::make_shared<const Json>(Json::object());
-    std::mutex l1_mutex;
-    std::condition_variable l1_ready;
-    struct Item {
-        std::optional<data::BatchPool::Batch> batch;
-        uint32_t erase = 0;
-    };
-    std::deque<Item> batches;
-    std::atomic<uint64_t> dropped_batches{0}, consumed_batches{0},
-        dropped_retired_batches{0}, pending_cleanups{0};
-    std::shared_ptr<const std::set<uint32_t>> retired_streams =
-        std::make_shared<const std::set<uint32_t>>();
-    const uint64_t steady_anchor = server::steady_ns(),
-                   epoch_anchor = server::epoch_ns();
-    const uint64_t started = steady_anchor;
-    data::Aggregator aggregator;
-    struct MetricRecord {
-        std::shared_ptr<const data::SeriesEntry> entry;
-        std::vector<data::RawPoint> points;
-    };
-    using MetricMap = std::map<uint32_t, std::shared_ptr<const MetricRecord>>;
-    std::shared_ptr<const MetricMap> metric_snapshot =
-        std::make_shared<const MetricMap>();
+    const uint64_t steady_anchor = control::steady_ns(),
+                   epoch_anchor = control::epoch_ns();
+    MetricStore metrics;
     struct Instance {
         std::atomic<bool> wakeup{false};
-        std::string id, plugin_id, path, version, desired = "running";
+        std::string id, plugin_id, path, version, owner_feature;
+        RunState desired = RunState::kRunning;
         core::Band band = core::Band::kNormal;
         uint32_t stream = 0;
         Json config, config_schema, ui_schema;
@@ -103,9 +88,7 @@ struct Runtime::Impl {
     std::map<std::string, std::unique_ptr<Instance>> instances;
     std::set<uint32_t> used_streams;
     uint64_t next_stream = 1;
-    std::map<std::string, Json> saved_config, feature_errors;
-    std::map<std::string, uint64_t> revisions;
-    std::map<std::string, bool> desired_enabled;
+    std::map<std::string, control::Feature> feature_state;
     std::shared_ptr<const std::map<uint32_t, uint64_t>> capabilities =
         std::make_shared<const std::map<uint32_t, uint64_t>>();
     plugin::Catalog* catalog = nullptr;
@@ -138,20 +121,20 @@ struct Runtime::Impl {
         ~Timing() { stop(); }
     };
 
-    explicit Impl(HostConfig c)
+    Impl(HostConfig c, std::shared_ptr<Publication> output)
         : config(std::move(c)),
           commands(config.max_pending_ops,
                    config.idempotency_ttl_s * 1000000000ULL),
-          hub({config.ws_queue_bytes, config.ws_queue_frames, 32 * 1024 * 1024,
-               2048}),
+          publication(std::move(output)),
           registry({config.max_series_per_instance, config.max_series_total}),
           pool(256, config.step_budget_bytes,
                {config.max_records, config.max_bytes, config.max_global_bytes}),
           compute(config.compute_threads, 512),
           blocking(config.blocking_threads, 512, core::PoolKind::kBlocking),
           runner(scheduler, compute, blocking, watchdog),
-          aggregator({config.retention_points, config.rollup_windows,
-                      steady_anchor, epoch_anchor}) {
+          metrics({config.retention_points, config.rollup_windows,
+                   steady_anchor, epoch_anchor},
+                  *publication) {
         runner.capabilities = [this](uint32_t id) {
             auto map = std::atomic_load(&capabilities);
             auto it = map->find(id);
@@ -159,8 +142,8 @@ struct Runtime::Impl {
         };
     }
     uint64_t epoch(uint64_t ts) const {
-        return ts >= steady_anchor ? epoch_anchor + (ts - steady_anchor)
-                                   : epoch_anchor - (steady_anchor - ts);
+        return data::Codec::translate_timestamp(ts, steady_anchor,
+                                                epoch_anchor);
     }
     Json plugin_json(const plugin::CatalogEntry& e) {
         return {{"id", e.key.plugin_id},
@@ -177,38 +160,40 @@ struct Runtime::Impl {
                 {"update_available", e.update_available},
                 {"needs_root_unmet", e.needs_root_unmet},
                 {"load_error", e.reason},
-                {"config_schema", server::parse_json(e.config_schema_json)},
-                {"metric_schema", server::parse_json(e.metric_schema_json)},
-                {"ui_schema", server::parse_json(e.ui_schema_json)}};
+                {"config_schema", control::parse_json(e.config_schema_json)},
+                {"metric_schema", control::parse_json(e.metric_schema_json)},
+                {"ui_schema", control::parse_json(e.ui_schema_json)}};
     }
-    Json instance_json(const Instance& i) {
-        size_t series_count = 0;
-        for (const auto& e : hub.dictionary())
-            series_count += e->instance == i.stream;
-        return {{"id", i.id},
-                {"plugin_id", i.plugin_id},
-                {"version", i.version},
-                {"stream_id", i.stream},
-                {"state", state(i.life->state())},
-                {"desired_state", i.desired},
-                {"applied_revision", i.life->applied_revision()},
-                {"desired_revision", i.desired_revision},
-                {"priority", unsigned(i.band)},
-                {"band",
-                 std::array<const char*, 4>{"control", "realtime", "normal",
-                                            "background"}[unsigned(i.band)]},
-                {"config", i.config},
-                {"config_schema", i.config_schema},
-                {"ui_schema", i.ui_schema},
-                {"stats",
-                 {{"steps", i.steps.load()},
-                  {"step_us_ewma", 0},
-                  {"step_overruns", scheduler.over_budget_steps(i.handle)},
-                  {"dropped_samples", i.life->dropped_samples()},
-                  {"series_overflow", i.life->series_overflow()},
-                  {"dropped_data_frames", hub.dropped_data_frames.load()},
-                  {"series_count", series_count},
-                  {"stalled_count", watchdog.consecutive_stalls(i.stream)}}}};
+    Json instance_json(const Instance& i, size_t series_count,
+                       uint64_t dropped_frames) {
+        return {
+            {"id", i.id},
+            {"plugin_id", i.plugin_id},
+            {"version", i.version},
+            {"stream_id", i.stream},
+            {"state", state(i.life->state())},
+            {"desired_state",
+             i.desired == RunState::kRunning ? "running" : "paused"},
+            {"owner_feature",
+             i.owner_feature.empty() ? Json(nullptr) : Json(i.owner_feature)},
+            {"applied_revision", i.life->applied_revision()},
+            {"desired_revision", i.desired_revision},
+            {"priority", unsigned(i.band)},
+            {"band",
+             std::array<const char*, 4>{"control", "realtime", "normal",
+                                        "background"}[unsigned(i.band)]},
+            {"config", i.config},
+            {"config_schema", i.config_schema},
+            {"ui_schema", i.ui_schema},
+            {"stats",
+             {{"steps", i.steps.load()},
+              {"step_us_ewma", 0},
+              {"step_overruns", scheduler.over_budget_steps(i.handle)},
+              {"dropped_samples", i.life->dropped_samples()},
+              {"series_overflow", i.life->series_overflow()},
+              {"dropped_data_frames", dropped_frames},
+              {"series_count", series_count},
+              {"stalled_count", watchdog.consecutive_stalls(i.stream)}}}};
     }
     Json override_for(const std::string& id) const {
         auto features = config.value.value("features", Json::object());
@@ -217,9 +202,12 @@ struct Runtime::Impl {
     void publish() {
         Json plugins = Json::array(), items = Json::array(),
              features = Json::array();
+        const auto stats = publication->stats();
+        auto series_counts = metrics.series_counts();
         size_t running = 0, paused = 0, failed = 0;
         for (const auto& [id, i] : instances) {
-            auto item = instance_json(*i);
+            auto item =
+                instance_json(*i, series_counts[i->stream], stats.dropped_data);
             running += item["state"] == "running";
             paused += item["state"] == "paused";
             failed += item["state"] == "failed";
@@ -242,15 +230,20 @@ struct Runtime::Impl {
         for (const auto& [id, p] : selected) {
             const auto schema = p["config_schema"], ui = p["ui_schema"],
                        over = override_for(id);
-            auto defaults = server::config_defaults(schema);
-            if (over.contains("default_config") && defaults.is_object())
-                defaults.update(over["default_config"]);
-            const auto config_value =
-                saved_config.count(id) ? saved_config[id] : defaults;
-            const auto in = instances.find(id);
+            auto defaults = control::config_defaults(schema);
+            if (over.contains("default_config"))
+                defaults = control::merge_config(std::move(defaults),
+                                                 over["default_config"]);
+            const auto& feature = feature_state[id];
+            const auto config_value = feature.config.value_or(defaults);
+            const auto in = feature.instance_id
+                                ? instances.find(*feature.instance_id)
+                                : instances.end();
             Json owned = Json::array();
             if (in != instances.end())
-                owned.push_back(instance_json(*in->second));
+                owned.push_back(instance_json(*in->second,
+                                              series_counts[in->second->stream],
+                                              stats.dropped_data));
             std::string reason;
             if (p.value("needs_root_unmet", false))
                 reason = "permission_required";
@@ -269,7 +262,7 @@ struct Runtime::Impl {
                              ? "enabled"
                          : s == plugin::InstanceState::kFailed ? "failed"
                                                                : "disabled";
-            } else if (feature_errors.count(id))
+            } else if (feature.error)
                 status = "failed";
             Json f = {
                 {"id", id},
@@ -280,7 +273,7 @@ struct Runtime::Impl {
                 {"icon", over.value("icon", ui.value("icon", "activity"))},
                 {"order", over.value("order", ui.value("order", 0))},
                 {"state", status},
-                {"desired_enabled", desired_enabled[id]},
+                {"desired_enabled", feature.desired_enabled},
                 {"available", available},
                 {"availability",
                  {{"can_enable", available},
@@ -289,18 +282,17 @@ struct Runtime::Impl {
                 {"needs_root_unmet", p["needs_root_unmet"]},
                 {"default_config", defaults},
                 {"config", config_value},
-                {"revision", in == instances.end()
-                                 ? revisions[id]
-                                 : in->second->life->applied_revision()},
+                {"revision", feature.revision},
+                {"desired_revision", feature.desired_revision},
+                {"desired_config",
+                 feature.desired_config.value_or(config_value)},
                 {"config_schema", schema},
                 {"ui_schema", ui},
                 {"summary", ui.value("summary", Json::array())},
                 {"instances", owned},
-                {"active_operation", commands.active(id)},
-                {"error",
-                 feature_errors.count(id) ? feature_errors[id] : Json(nullptr)},
-                {"last_error", feature_errors.count(id) ? feature_errors[id]
-                                                        : Json(nullptr)}};
+                {"active_operation", nullptr},
+                {"error", control::error_json(feature.error)},
+                {"last_error", control::error_json(feature.error)}};
             features.push_back(std::move(f));
         }
         Json out = {
@@ -315,17 +307,17 @@ struct Runtime::Impl {
                          : failed ? "degraded"
                                   : "ok"},
               {"version", "0.1.0"},
-              {"uptime_s", (server::steady_ns() - started) / 1e9},
+              {"uptime_s", (control::steady_ns() - steady_anchor) / 1e9},
               {"instances",
                {{"running", running}, {"paused", paused}, {"failed", failed}}},
-              {"ws_clients", hub.clients()},
-              {"dropped_batches", dropped_batches.load()},
-              {"consumed_batches", consumed_batches.load()},
+              {"ws_clients", stats.clients},
+              {"dropped_batches", metrics.dropped_batches.load()},
+              {"consumed_batches", metrics.consumed_batches.load()},
               {"dropped_tasks",
                runner.dropped_tasks.load() + scheduler.dropped_tasks()},
-              {"dropped_data_frames", hub.dropped_data_frames.load()},
-              {"dropped_history_frames", hub.dropped_history_frames.load()},
-              {"dropped_control_frames", hub.dropped_control_frames.load()}}}};
+              {"dropped_data_frames", stats.dropped_data},
+              {"dropped_history_frames", stats.dropped_history},
+              {"dropped_control_frames", stats.dropped_control}}}};
         std::atomic_store(&snapshot,
                           std::make_shared<const Json>(std::move(out)));
         auto caps = std::make_shared<std::map<uint32_t, uint64_t>>();
@@ -427,8 +419,8 @@ struct Runtime::Impl {
         auto canceled = scheduler.Cancel(i.handle);
         (void)canceled;
         const auto until =
-            server::steady_ns() + uint64_t(config.step_timeout_ms) * 1000000;
-        while (scheduler.IsInFlight(i.handle) && server::steady_ns() < until)
+            control::steady_ns() + uint64_t(config.step_timeout_ms) * 1000000;
+        while (scheduler.IsInFlight(i.handle) && control::steady_ns() < until)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (scheduler.IsInFlight(i.handle))
             return false;
@@ -443,51 +435,16 @@ struct Runtime::Impl {
         i.registered = false;
         return true;
     }
-    void batch(data::BatchPool::Batch b) {
-        std::lock_guard<std::mutex> l(l1_mutex);
-        if (batches.size() >= 512) {
-            ++dropped_batches;
-            return;
-        }
-        if (std::atomic_load(&retired_streams)->count(b.series().id())) {
-            ++dropped_retired_batches;
-            return;
-        }
-        batches.push_back({std::move(b), 0});
-        l1_ready.notify_one();
-    }
-    void erase(uint32_t stream) {
-        // 删除先发布 tombstone；L1 清理仅登记，不阻塞 management。
-        auto retired = std::make_shared<std::set<uint32_t>>(
-            *std::atomic_load(&retired_streams));
-        retired->insert(stream);
-        std::atomic_store(&retired_streams,
-                          std::shared_ptr<const std::set<uint32_t>>(retired));
-        hub.erase(stream);
-        {
-            std::lock_guard<std::mutex> lock(l1_mutex);
-            for (auto it = batches.begin(); it != batches.end();) {
-                if (it->batch && it->batch->series().id() == stream) {
-                    it = batches.erase(it);
-                    ++dropped_retired_batches;
-                } else
-                    ++it;
-            }
-            ++pending_cleanups;
-            batches.push_front({{}, stream});
-        }
-        l1_ready.notify_one();
-    }
     Status create(const std::string& id, const std::string& plugin_id, Json cfg,
-                  bool running, uint64_t revision,
-                  const std::string& version = "", Json priority = "normal") {
+                  bool running, uint64_t revision, const std::string& version,
+                  uint8_t priority, std::string owner = {}) {
         if (instances.count(id))
             return Status::Error(StatusCode::kState, "instance exists");
         auto e = entry(plugin_id, version);
         if (!e)
             return Status::Error(StatusCode::kInvalidArgument,
                                  "unknown plugin");
-        if (!plugin::validate_config(server::parse_json(e->config_schema_json),
+        if (!plugin::validate_config(control::parse_json(e->config_schema_json),
                                      cfg, nullptr))
             return Status::Error(StatusCode::kConfiguration,
                                  "schema changed before execution");
@@ -500,22 +457,16 @@ struct Runtime::Impl {
         i->stream = allocate(id);
         if (!i->stream)
             return Status::Error(StatusCode::kQuota, "stream id unavailable");
-        if (priority.is_number_integer())
-            i->band = core::Band(priority.get<int>());
-        else if (priority == "control")
-            i->band = core::Band::kControl;
-        else if (priority == "realtime")
-            i->band = core::Band::kRealtime;
-        else if (priority == "background")
-            i->band = core::Band::kBackground;
+        i->band = core::Band(priority);
+        i->owner_feature = std::move(owner);
         i->path = e->path;
         i->version = e->key.version;
         i->config = cfg;
-        i->desired = running ? "running" : "paused";
+        i->desired = running ? RunState::kRunning : RunState::kPaused;
         i->desired_revision = revision;
         i->capabilities = e->capabilities;
-        i->config_schema = server::parse_json(e->config_schema_json);
-        i->ui_schema = server::parse_json(e->ui_schema_json);
+        i->config_schema = control::parse_json(e->config_schema_json);
+        i->ui_schema = control::parse_json(e->ui_schema_json);
         auto* ptr = i.get();
         plugin::Loader::InstanceOptions options;
         const auto text = cfg.dump();
@@ -525,7 +476,9 @@ struct Runtime::Impl {
         options.run = true;
         options.step_timeout =
             std::chrono::milliseconds(config.step_timeout_ms);
-        options.hooks.host.batch = [this](auto b) { batch(std::move(b)); };
+        options.hooks.host.batch = [this](auto b) {
+            metrics.batch(std::move(b));
+        };
         options.hooks.host.cancel_all = [this, ptr](uint32_t) {
             return unschedule(*ptr);
         };
@@ -545,13 +498,12 @@ struct Runtime::Impl {
             ptr->wakeup.store(true);
         };
         options.hooks.host.notify = [this](plugin::HostEvent e) {
-            hub.control(server::ws::event(e.severity, e.instance,
-                                          epoch(e.ts_ns), e.code, e.message));
+            publication->event(e.severity, e.instance, epoch(e.ts_ns), e.code,
+                               e.message);
         };
         options.hooks.state_changed = [this](plugin::LifecycleEvent e) {
-            hub.control(server::ws::event(e.error ? IL_SEV_ERROR : IL_SEV_INFO,
-                                          e.id, epoch(e.ts_ns), "lifecycle",
-                                          state(e.to)));
+            publication->event(e.error ? IL_SEV_ERROR : IL_SEV_INFO, e.id,
+                               epoch(e.ts_ns), "lifecycle", state(e.to));
         };
         auto s = loader->load(e->path, std::move(options), &i->life);
         if (!s.ok())
@@ -561,10 +513,15 @@ struct Runtime::Impl {
                 std::chrono::milliseconds(config.step_timeout_ms));
         if (running)
             s = schedule(*i);
+        if (!i->owner_feature.empty()) {
+            auto& feature = feature_state.at(i->owner_feature);
+            feature.instance_id = id;
+            feature.apply(i->config, i->life->applied_revision());
+        }
         instances[id] = std::move(i);
         return s;
     }
-    Status remove(const std::string& id) {
+    Status remove(const std::string& id, bool preserve_intent = false) {
         auto it = instances.find(id);
         if (it == instances.end())
             return Status::Ok();
@@ -574,199 +531,172 @@ struct Runtime::Impl {
                                  "scheduled work did not drain");
         auto s = loader->remove(
             i.stream, std::chrono::milliseconds(config.step_timeout_ms));
-        // Lifecycle may report a stop failure after successfully destroying the
-        // native instance. Preserve an unsafe/in-flight instance for diagnosis.
+        // 销毁后即撤销关联。超时仍在执行时保留实例和回调上下文。
         if (loader->has_instance(i.stream))
             return s;
-        erase(i.stream);
+        if (!i.owner_feature.empty()) {
+            auto& feature = feature_state.at(i.owner_feature);
+            if (preserve_intent)
+                feature.instance_id.reset();
+            else
+                feature.detach();
+        }
+        metrics.erase(i.stream);
         instances.erase(it);
         return s;
     }
-    Status update(const std::string& id, const Json& b, uint64_t revision) {
-        auto it = instances.find(id);
-        if (it == instances.end())
-            return Status::Error(StatusCode::kState, "unknown instance");
-        auto& i = *it->second;
-        auto cfg = b.value("config", i.config);
+    Status update(Instance& i, const Command& command) {
+        const auto& cfg = command.config ? *command.config : i.config;
         if (!plugin::validate_config(i.config_schema, cfg, nullptr))
             return Status::Error(StatusCode::kConfiguration,
                                  "invalid configuration");
-        if (revision && i.life->applied_revision() != revision - 1)
-            return Status::Error(StatusCode::kState,
+        const auto current = i.life->applied_revision();
+        if (command.expected_revision && *command.expected_revision != current)
+            return Status::Error(StatusCode::kRevisionConflict,
                                  "revision changed before execution");
-        i.desired = b.value("desired_state", i.desired);
+        const auto revision = current + 1;
+        commands.set_revisions(command.id, current, revision);
+        i.desired = command.run_state.value_or(i.desired);
         i.desired_revision = revision;
+        auto* feature = i.owner_feature.empty()
+                            ? nullptr
+                            : &feature_state.at(i.owner_feature);
+        if (feature)
+            feature->request(cfg, revision);
         if (!unschedule(i))
             return Status::Error(StatusCode::kTimeout,
                                  "scheduled work did not drain");
-        auto timeout = std::chrono::milliseconds(config.step_timeout_ms);
-        Status s = Status::Ok();
+        const auto timeout = std::chrono::milliseconds(config.step_timeout_ms);
+        auto s = Status::Ok();
         if (i.life->state() == plugin::InstanceState::kRunning)
             s = i.life->pause(timeout);
         if (s.ok())
             s = i.life->configure(cfg.dump(), true, revision, timeout);
         if (s.ok())
             s = i.life->configure(cfg.dump(), false, revision, timeout);
-        if (s.ok())
+        if (s.ok()) {
             i.config = cfg;
-        if (s.ok() && i.desired == "running")
+            if (feature)
+                feature->apply(i.config, revision);
+        }
+        if (s.ok() && i.desired == RunState::kRunning)
             s = i.life->start();
-        if (s.ok() && i.desired == "running")
+        if (s.ok() && i.desired == RunState::kRunning)
             s = schedule(i);
+        if (feature)
+            feature->error = error(s);
         return s;
     }
-    Status execute(const server::Command& c) {
-        if (server::steady_ns() > c.deadline_ns)
-            return Status::Error(StatusCode::kTimeout,
-                                 "command expired before execution");
-        const auto& b = c.payload;
-        if (c.kind == "shutdown") {
-            shutdown = true;
-            return Status::Ok();
-        }
-        if (c.kind == "plugin_load")
-            return loader->ensure_loaded(b.at("path").get<std::string>());
-        if (c.kind == "plugin_unload") {
-            if (b.value("force", false)) {
-                std::vector<std::string> ids;
-                for (const auto& [id, i] : instances)
-                    if (i->plugin_id == b.value("plugin_id", ""))
-                        ids.push_back(id);
-                for (const auto& id : ids) {
-                    auto s = remove(id);
-                    if (!s.ok())
-                        return s;
+    std::optional<control::OperationError> execute_feature(
+        const Command& command) {
+        auto& feature = feature_state[command.target];
+        if (auto invalid = feature.check(command))
+            return invalid;
+
+        Status result = Status::Ok();
+        switch (command.kind) {
+            case CommandKind::kEnableFeature: {
+                const auto revision = feature.revision + 1;
+                commands.set_revisions(command.id, feature.revision, revision);
+                feature.desired_enabled = true;
+                feature.request(*command.config, revision);
+                result =
+                    create(command.instance_id, command.target, *command.config,
+                           true, revision, command.version, command.priority,
+                           command.target);
+                break;
+            }
+            case CommandKind::kDisableFeature: {
+                feature.desired_enabled = false;
+                const auto owned = feature.instance_id;
+                const auto descriptor =
+                    command.purge ? entry(command.target, command.version)
+                                  : std::nullopt;
+                const auto path = owned        ? instances.at(*owned)->path
+                                  : descriptor ? descriptor->path
+                                               : "";
+                if (owned)
+                    result = remove(*owned);
+                if (result.ok() && command.purge) {
+                    if (!path.empty())
+                        result = loader->unload_path(path);
+                    if (result.ok())
+                        feature.purge_config();
                 }
+                break;
             }
-            return loader->unload_path(b.at("path").get<std::string>());
+            case CommandKind::kUpdateFeature:
+                if (feature.instance_id) {
+                    result =
+                        update(*instances.at(*feature.instance_id), command);
+                } else {
+                    const auto descriptor =
+                        entry(command.target, command.version);
+                    if (!descriptor ||
+                        !plugin::validate_config(
+                            control::parse_json(descriptor->config_schema_json),
+                            *command.config, nullptr))
+                        return control::OperationError{
+                            "config",
+                            "configuration schema changed before execution"};
+                    const auto revision = feature.revision + 1;
+                    commands.set_revisions(command.id, feature.revision,
+                                           revision);
+                    feature.request(*command.config, revision);
+                    feature.apply(*command.config, revision);
+                }
+                break;
+            default:
+                std::abort();
         }
-        if (c.kind == "instance_create")
-            return create(c.target, b.at("plugin_id").get<std::string>(),
-                          b.value("config", Json::object()),
-                          b.value("desired_state", "running") == "running",
-                          c.to_rev, b.value("version", ""),
-                          b.value("priority", Json("normal")));
-        if (c.kind == "instance_update")
-            return update(c.target, b, c.to_rev);
-        if (c.kind == "instance_delete")
-            return remove(c.target);
-        if (c.kind == "feature_enable") {
-            desired_enabled[c.target] = true;
-            saved_config[c.target] = b.at("config");
-            revisions[c.target] = c.to_rev;
-            auto s = create(c.target, c.target, b.at("config"), true, c.to_rev);
-            if (!s.ok())
-                feature_errors[c.target] = error(s);
-            else
-                feature_errors.erase(c.target);
-            return s;
-        }
-        if (c.kind == "feature_disable") {
-            desired_enabled[c.target] = false;
-            auto s = remove(c.target);
-            if (s.ok() && b.value("purge", false)) {
-                auto e = entry(c.target);
-                if (e)
-                    s = loader->unload_path(e->path);
-                if (s.ok())
-                    saved_config.erase(c.target);
-            }
-            if (!s.ok())
-                feature_errors[c.target] = error(s);
-            else
-                feature_errors.erase(c.target);
-            return s;
-        }
-        if (c.kind == "feature_update") {
-            auto it = instances.find(c.target);
-            if (it == instances.end()) {
-                saved_config[c.target] = b.at("config");
-                revisions[c.target] = c.to_rev;
-                return Status::Ok();
-            }
-            auto s = update(c.target, b, c.to_rev);
-            saved_config[c.target] = it->second->config;
-            revisions[c.target] = it->second->life->applied_revision();
-            if (!s.ok())
-                feature_errors[c.target] = error(s);
-            else
-                feature_errors.erase(c.target);
-            return s;
-        }
-        return Status::Error(StatusCode::kInvalidArgument, "unknown command");
+        feature.error = error(result);
+        return feature.error;
     }
-    void l1_loop() {
-        while (true) {
-            Item item;
-            {
-                std::unique_lock<std::mutex> l(l1_mutex);
-                l1_ready.wait(
-                    l, [this] { return l1_stopping || !batches.empty(); });
-                if (batches.empty() && l1_stopping)
-                    break;
-                item = std::move(batches.front());
-                batches.pop_front();
-            }
-            data::SeriesRegistry::Dictionary affected;
-            auto metrics = std::make_shared<MetricMap>(
-                *std::atomic_load(&metric_snapshot));
-            if (item.erase) {
-                for (auto it = metrics->begin(); it != metrics->end();)
-                    if (it->second->entry->instance == item.erase)
-                        it = metrics->erase(it);
-                    else
-                        ++it;
-                aggregator.erase_instance(item.erase);
-            }
-            if (item.batch) {
-                auto& b = *item.batch;
-                if (std::atomic_load(&retired_streams)
-                        ->count(b.series().id())) {
-                    ++dropped_retired_batches;
-                    continue;
+    std::optional<control::OperationError> execute(const Command& c) {
+        if (control::steady_ns() >= c.deadline_ns)
+            return control::OperationError{"timeout",
+                                           "command expired before execution"};
+        switch (c.kind) {
+            case CommandKind::kShutdown:
+                shutdown = true;
+                return {};
+            case CommandKind::kLoadPlugin:
+                return error(loader->ensure_loaded(c.path));
+            case CommandKind::kUnloadPlugin:
+                if (c.force) {
+                    std::vector<std::string> ids;
+                    for (const auto& [id, i] : instances)
+                        if (i->plugin_id == c.target)
+                            ids.push_back(id);
+                    for (const auto& id : ids) {
+                        auto s = remove(id);
+                        if (!s.ok())
+                            return error(s);
+                    }
                 }
-                affected = *b.series().snapshot();
-                auto s = aggregator.consume(b);
-                if (!s.ok()) {
-                    ++dropped_batches;
-                    continue;
-                }
-                uint8_t* bytes = b.mutable_data();
-                put64(bytes + 16,
-                      aggregator.to_epoch(server::ws::get64(bytes + 16)));
-                size_t at = 32;
-                for (uint32_t n = 0; n < server::ws::get32(bytes + 8); ++n) {
-                    auto count = server::ws::get32(bytes + at + 4);
-                    auto size = server::ws::get32(bytes + at + 8);
-                    if (bytes[at + 12] ==
-                        uint8_t(data::TimestampEncoding::kAbsoluteNs))
-                        for (uint32_t j = 0; j < count; ++j)
-                            put64(bytes + at + 16 + j * 8,
-                                  aggregator.to_epoch(server::ws::get64(
-                                      bytes + at + 16 + j * 8)));
-                    at += size;
-                }
-                ++consumed_batches;
-                hub.publish(std::make_shared<const data::BatchPool::Batch>(
-                    std::move(b)));
+                return error(loader->unload_path(c.path));
+            case CommandKind::kCreateInstance:
+                return error(create(c.target, c.plugin_id,
+                                    c.config.value_or(Json::object()),
+                                    c.run_state != RunState::kPaused, 1,
+                                    c.version, c.priority));
+            case CommandKind::kUpdateInstance:
+            case CommandKind::kDeleteInstance: {
+                const auto it = instances.find(c.target);
+                if (it == instances.end() ||
+                    (c.stream_id && *c.stream_id != it->second->stream))
+                    return control::OperationError{
+                        "conflict", "instance changed before execution"};
+                return error(c.kind == CommandKind::kUpdateInstance
+                                 ? update(*it->second, c)
+                                 : remove(c.target, !c.stream_id));
             }
-            // L1 只发布有界 typed raw 快照；JSON 按查询构建，避免每批
-            // 重建所有历史点的大量 map/string 分配拖延清理。
-            const auto retired = std::atomic_load(&retired_streams);
-            for (const auto& entry : affected) {
-                if (retired->count(entry->instance))
-                    continue;
-                auto record = std::make_shared<MetricRecord>();
-                record->entry = entry;
-                record->points = aggregator.raw(entry->instance, entry->id);
-                (*metrics)[entry->id] = std::move(record);
-            }
-            std::atomic_store(
-                &metric_snapshot,
-                std::shared_ptr<const MetricMap>(std::move(metrics)));
-            if (item.erase)
-                --pending_cleanups;
+            case CommandKind::kEnableFeature:
+            case CommandKind::kDisableFeature:
+            case CommandKind::kUpdateFeature:
+                return execute_feature(c);
         }
+        std::abort();
     }
     void management(std::promise<std::string> ready) {
         try {
@@ -827,41 +757,45 @@ struct Runtime::Impl {
                 throw std::runtime_error(w.message());
             Timing timing(*this);
             publish();
-            ready.set_value("");
-            for (const auto& b :
-                 config.value.value("instances", Json::array())) {
-                auto e = entry(b.value("plugin", ""));
-                auto cfg = e ? server::config_defaults(
-                                   server::parse_json(e->config_schema_json))
+            auto defaults = config.value.value("instances", Json::array());
+            std::set<std::string> reserved;
+            for (const auto& b : defaults) {
+                const auto id = b.value("id", b.value("plugin", "instance"));
+                Command command(CommandKind::kCreateInstance, id);
+                command.plugin_id = b.value("plugin", "");
+                auto e = entry(command.plugin_id);
+                auto cfg = e ? control::config_defaults(
+                                   control::parse_json(e->config_schema_json))
                              : Json::object();
-                if (b.contains("config") && cfg.is_object() &&
-                    b["config"].is_object())
-                    cfg.update(b["config"]);
-                auto r = commands.submit(
-                    {"",
-                     "instance_create",
-                     b.value("id", b.value("plugin", "instance")),
-                     {{"plugin_id", b.value("plugin", "")},
-                      {"config", cfg},
-                      {"desired_state", b.value("desired_state", "running")},
-                      {"priority", b.value("priority", Json("normal"))}},
-                     0,
-                     1},
-                    "", "");
-                (void)r;
+                if (b.contains("config"))
+                    cfg = control::merge_config(std::move(cfg), b["config"]);
+                command.config = std::move(cfg);
+                command.run_state =
+                    b.value("desired_state", "running") == "paused"
+                        ? RunState::kPaused
+                        : RunState::kRunning;
+                command.priority =
+                    control::priority_band(b.value("priority", Json("normal")))
+                        .value_or(2);
+                command.to_rev = 1;
+                if (commands.submit(std::move(command)).state ==
+                    control::SubmissionState::kAccepted)
+                    reserved.insert(id);
             }
             const auto initial_snapshot = std::atomic_load(&snapshot);
             for (const auto& f : initial_snapshot->at("features"))
                 if (override_for(f["id"]).value("enabled", false)) {
-                    auto r = commands.submit({"",
-                                              "feature_enable",
-                                              f["id"],
-                                              {{"config", f["default_config"]}},
-                                              0,
-                                              1},
-                                             "", "");
-                    (void)r;
+                    Command command(CommandKind::kEnableFeature, f["id"]);
+                    command.instance_id =
+                        control::feature_instance_id(command.target, reserved);
+                    reserved.insert(command.instance_id);
+                    command.version = f["plugin_version"];
+                    command.config = f["default_config"];
+                    command.expected_revision = 0;
+                    command.to_rev = 1;
+                    commands.submit(std::move(command));
                 }
+            ready.set_value("");
             uint64_t last_publish = 0;
             while (!stopping) {
                 for (auto& slot : watch_slots) {
@@ -872,16 +806,17 @@ struct Runtime::Impl {
                     if (!stream)
                         continue;
                     if (action & 4)
-                        hub.control(server::ws::event(
-                            IL_SEV_WARN, stream, server::epoch_ns(),
-                            "watchdog_stall",
-                            std::to_string(slot.stalls.load())));
+                        publication->event(IL_SEV_WARN, stream,
+                                           control::epoch_ns(),
+                                           "watchdog_stall",
+                                           std::to_string(slot.stalls.load()));
                     if (action & 3)
                         for (const auto& [id, i] : instances)
                             if (i->stream == stream) {
-                                auto reply = commands.submit(
-                                    {"", "instance_delete", id}, "", "");
-                                (void)reply;
+                                Command command(CommandKind::kDeleteInstance,
+                                                id);
+                                command.owner_feature = i->owner_feature;
+                                commands.submit(std::move(command));
                             }
                 }
                 for (auto& [id, i] : instances)
@@ -899,22 +834,22 @@ struct Runtime::Impl {
                     (void)s;
                 }
                 if (auto c = commands.take()) {
-                    Status s = Status::Ok();
+                    std::optional<control::OperationError> failure;
                     try {
-                        s = execute(*c);
+                        failure = execute(*c);
                     } catch (const std::exception& e) {
                         IL_LOG_ERROR("operation {} exception {}", c->id,
                                      e.what());
-                        s = Status::Error(StatusCode::kInternal,
-                                          "operation exception");
+                        failure = control::OperationError{
+                            "runtime", "operation exception"};
                     }
                     publish();
-                    commands.finish(*c, error(s));
-                    hub.control(
-                        server::ws::event(s.ok() ? IL_SEV_INFO : IL_SEV_ERROR,
-                                          0, server::epoch_ns(), "operation",
-                                          commands.get(c->id).dump()));
-                    publish();
+                    commands.finish(*c, failure);
+                    if (const auto operation = commands.get(c->id))
+                        publication->event(
+                            failure ? IL_SEV_ERROR : IL_SEV_INFO, 0,
+                            control::epoch_ns(), "operation",
+                            control::operation_json(*operation).dump());
                 }
                 if (clock.NowNs() - last_publish >= 100000000ULL) {
                     publish();
@@ -956,7 +891,8 @@ struct Runtime::Impl {
         }
     }
 };
-Runtime::Runtime(HostConfig c) : impl_(std::make_unique<Impl>(std::move(c))) {}
+Runtime::Runtime(HostConfig c, std::shared_ptr<Publication> output)
+    : impl_(std::make_unique<Impl>(std::move(c), std::move(output))) {}
 Runtime::~Runtime() {
     stop();
     if (impl_->unsafe_resident) {
@@ -974,7 +910,7 @@ std::string Runtime::start() {
     s = i.blocking.Start();
     if (!s.ok())
         return s.message();
-    i.l1 = std::thread([&i] { i.l1_loop(); });
+    i.l1 = std::thread([&i] { i.metrics.run(); });
     i.runner.start();
     std::promise<std::string> ready;
     auto future = ready.get_future();
@@ -993,8 +929,7 @@ void Runtime::stop() {
     i.runner.stop();
     i.compute.Stop();
     i.blocking.Stop();
-    i.l1_stopping = true;
-    i.l1_ready.notify_all();
+    i.metrics.stop();
     if (i.l1.joinable())
         i.l1.join();
 }
@@ -1004,106 +939,22 @@ bool Runtime::shutting_down() const {
 Json Runtime::snapshot() const {
     auto out = *std::atomic_load(&impl_->snapshot);
     out["health"]["stalled_count"] = impl_->watchdog.stalled_count();
-    out["health"]["consumed_batches"] = impl_->consumed_batches.load();
-    out["health"]["pending_cleanups"] = impl_->pending_cleanups.load();
+    out["health"]["consumed_batches"] = impl_->metrics.consumed_batches.load();
+    out["health"]["pending_cleanups"] = impl_->metrics.pending_cleanups.load();
     out["health"]["dropped_retired_batches"] =
-        impl_->dropped_retired_batches.load() +
-        impl_->hub.dropped_retired_batches.load();
+        impl_->metrics.dropped_retired_batches.load() +
+        impl_->publication->stats().dropped_retired;
     return out;
 }
-Json Runtime::metrics(const std::map<std::string, std::string>& q) const {
-    const auto snap = snapshot();
+Json Runtime::metrics(const control::MetricQuery& query) const {
+    const auto snap = std::atomic_load(&impl_->snapshot);
     std::map<uint32_t, std::string> names;
-    for (const auto& i : snap.value("instances", Json::array()))
-        names[i["stream_id"]] = i["id"];
-    uint64_t from = q.count("from") ? std::stoull(q.at("from")) : 0,
-             to = q.count("to") ? std::stoull(q.at("to")) : UINT64_MAX;
-    if (from > to)
-        throw std::invalid_argument("from exceeds to");
-    size_t max = q.count("max_points")
-                     ? std::min<uint64_t>(2000, std::stoull(q.at("max_points")))
-                     : 2000;
-    if (!max)
-        throw std::invalid_argument("max_points must be positive");
-    const uint64_t step = q.count("step") ? std::stoull(q.at("step")) : 0;
-    if (q.count("step") && !step)
-        throw std::invalid_argument("step must be positive nanoseconds");
-    Json out = Json::array();
-    const auto retained = std::atomic_load(&impl_->metric_snapshot);
-    const auto retired = std::atomic_load(&impl_->retired_streams);
-    for (const auto& [series_id, record] : *retained) {
-        const auto& entry = *record->entry;
-        const auto id = entry.instance;
-        if (retired->count(id) || !names.count(id))
-            continue;
-        if (q.count("instance") && q.at("instance") != names.at(id) &&
-            q.at("instance") != std::to_string(id))
-            continue;
-        if (q.count("metric") && q.at("metric") != entry.metric)
-            continue;
-        Json labels = Json::object();
-        for (const auto& [key, value] : entry.labels)
-            labels[key] = value;
-        Json s = {
-            {"series_id", series_id},
-            {"stream_id", id},
-            {"instance", names.at(id)},
-            {"metric", entry.metric},
-            {"labels", labels},
-            {"unit", entry.unit},
-            {"type", entry.value_type == IL_TYPE_GAUGE     ? "gauge"
-                     : entry.value_type == IL_TYPE_COUNTER ? "counter"
-                                                           : "histogram"}};
-        Json points = Json::array();
-        for (const auto& point : record->points) {
-            if (point.ts_ns < from || point.ts_ns > to || point.words.empty())
-                continue;
-            const auto value = entry.value_type == IL_TYPE_GAUGE
-                                   ? data::Codec::gauge_value(point.words[0])
-                                   : double(point.words[0]);
-            points.push_back({{"t", point.ts_ns},
-                              {"min", value},
-                              {"max", value},
-                              {"avg", value},
-                              {"last", value},
-                              {"count", 1}});
-        }
-        if (!points.empty() && (points.size() > max || step)) {
-            std::vector<data::NumericPoint> input;
-            for (const auto& p : points)
-                input.push_back({p["t"], p["last"]});
-            auto first = input.front().ts_ns, last = input.back().ts_ns;
-            auto sampled = data::Downsampler::sample(
-                input, first, last,
-                std::max(step, std::max(uint64_t(1), (last - first) / max + 1)),
-                max);
-            points = Json::array();
-            for (const auto& p : sampled)
-                points.push_back({{"t", p.ts_ns},
-                                  {"min", p.numeric.min},
-                                  {"max", p.numeric.max},
-                                  {"avg", p.numeric.avg()},
-                                  {"last", p.numeric.last},
-                                  {"count", p.numeric.count}});
-        }
-        s["points"] = points;
-        if (q.count("_catalog")) {
-            s["first_ts"] =
-                points.empty() ? Json(nullptr) : points.front()["t"];
-            s["last_ts"] = points.empty() ? Json(nullptr) : points.back()["t"];
-            s["points"] = points.size();
-        }
-        out.push_back(std::move(s));
-    }
-    return {{"series", out}};
+    for (const auto& instance : snap->value("instances", Json::array()))
+        names.emplace(instance["stream_id"].get<uint32_t>(),
+                      instance["id"].get<std::string>());
+    return impl_->metrics.query(query, names);
 }
-data::SeriesRegistry::Dictionary Runtime::dictionary() const {
-    return impl_->hub.dictionary();
-}
-server::Commands& Runtime::commands() {
+control::Commands& Runtime::commands() {
     return impl_->commands;
 }
-server::ws::Hub& Runtime::hub() {
-    return impl_->hub;
-}
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

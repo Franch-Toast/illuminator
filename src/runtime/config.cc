@@ -1,9 +1,9 @@
-#include "src/cli/config.h"
+#include "src/runtime/config.h"
 #include <yaml-cpp/yaml.h>
 #include <set>
-namespace illuminator::cli {
+namespace illuminator::runtime {
 namespace {
-using server::Json;
+using control::Json;
 Json convert(const YAML::Node& n) {
     if (!n || n.IsNull())
         return nullptr;
@@ -147,4 +147,4 @@ HostConfig parse_config(const std::string& path) {
     }
     return c;
 }
-}  // namespace illuminator::cli
+}  // namespace illuminator::runtime

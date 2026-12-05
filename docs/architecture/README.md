@@ -2,7 +2,7 @@
 
 > 读者：实现 illuminator 的 C++ / 前端工程师、架构评审者、后续维护者。
 > 前置：熟悉 Linux 系统编程（epoll/timerfd/dlopen）、C ABI、Bazel bzlmod、React。
-> 状态：一期 demo 已落地——`src/{abi,core,data,plugin,server,cli,testkit}`、`src/plugins/cpu_proc`、`build/plugin.bzl` 与 `web/` 均有实现；`cpu_ebpf`、`--persist`、浏览器自动化 E2E 等未实现。每篇文档末尾的「实现状态（2026-11-28）」小节是当前唯一准确的口径。文中标「待验证」的条目仍需实测确认。
+> 状态：一期 demo 与控制面边界重构已落地——`src/{abi,core,data,plugin,control,runtime,server,cli,testkit}`、`src/plugins/cpu_proc`、`build/plugin.bzl` 与 `web/` 均有实现；`cpu_ebpf`、`--persist`、浏览器自动化 E2E 等未实现。每篇文档末尾的「实现状态」记录对应专题的代码基线。文中标「待验证」的条目仍需实测确认。
 
 ## 1. 问题陈述
 
@@ -57,26 +57,23 @@
 
 ### 4.1 分层
 
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│ cli            illuminator serve / ctl                                   │
-├──────────────────────────────────────────────────────────────────────────┤
-│ server         REST(Beast) · WS 二进制帧 · 查询引擎 · operation manager  │
-├──────────────────────────────────────────────────────────────────────────┤
-│ plugin         Catalog · Loader(dlopen/dlclose) · Lifecycle · HostServices│
-├──────────────────────────────────────────────────────────────────────────┤
-│ data           SeriesRegistry · BatchBuilder · Aggregator · Retention     │
-│                Downsampler · Codec                                       │
-├──────────────────────────────────────────────────────────────────────────┤
-│ core           Reactor · TimerService · Scheduler · Pools · Clock         │
-│                Budget · Backpressure · Watchdog · Status · Logging        │
-├──────────────────────────────────────────────────────────────────────────┤
-│ abi            POD 结构体 · 版本 · 错误码 · 能力位（零依赖，纯 C99）      │
-└──────────────────────────────────────────────────────────────────────────┘
-                     ▲ 插件 .so 只依赖 abi，不依赖以上任何一层
+```mermaid
+graph TD
+    CLI["cli · 参数与进程装配"] --> Runtime["runtime · 宿主生命周期与指标存储"]
+    CLI --> Server["server · HTTP / WS"]
+    Runtime --> Control["control · 功能状态、操作与查询接口"]
+    Server --> Control
+    Server --> Publication["runtime:publication · 批次与事件发布接口"]
+    Runtime --> Publication
+    Runtime --> Plugin["plugin · Catalog、Loader、Lifecycle"]
+    Plugin --> Data["data · Series、Batch、Codec"]
+    Server --> Data
+    Data --> Core["core · 调度、定时、线程池、背压"]
+    Core --> ABI["abi · C 插件契约"]
+    Plugins["plugins/* · 采集实现"] --> ABI
 ```
 
-依赖严格单向：`abi ← core ← data ← plugin ← server ← cli`；`plugins/*` 只依赖 `abi`；`testkit` 可依赖 `abi/core/data` 但不被生产目标依赖。
+`control` 管理功能归属、配置版本、操作状态与并发占用。管理线程按命令调用插件能力并发布只读快照。HTTP 负责协议映射，WebSocket 实现发布接口。新增常规采集项的入口是 `src/plugins/` 与插件描述符，新增数据语义还需考虑数据契约及双方解码。构建约束见[工程与构建](06-engineering.md)。
 
 ### 4.2 数据流
 
@@ -150,11 +147,13 @@ L1 (1)        ──▶ Aggregator::consume（单写者）→ 字典增量 → H
 │   │   └── platform/null/    # 非 Linux 桩：返回 kUnimplemented
 │   ├── data/                 # series registry、batch builder、aggregator、retention、downsampler、codec
 │   ├── plugin/               # catalog、loader（dlopen/dlclose 策略）、lifecycle、host services
-│   ├── server/               # http（Beast 适配）、router、ws（frames/hub/session）、op、query、web assets
+│   ├── control/              # 功能状态、类型化命令与操作队列、幂等、读取接口
+│   ├── runtime/              # 宿主装配、管理线程、调度接线、L1 指标存储
+│   ├── server/               # HTTP、WS 传输与 web assets
 │   ├── plugins/
 │   │   ├── cpu_proc/         # /proc/stat 采样插件 → cpu_proc.so（C11）
 │   │   └── cpu_ebpf/         # 二期：eBPF ring 采样插件（一期不做）
-│   ├── cli/                  # illuminator 可执行文件（serve/check/ctl/version）、运行时接线、扫描、runner
+│   ├── cli/                  # 命令行与进程装配（serve/check/ctl/version）
 │   └── testkit/              # FakeHost、ManualClock、ScriptedReactor、fixture 插件
 ├── web/                      # React + Vite + Tailwind v4 + shadcn/ui 风格组件 + Radix（pnpm 独立构建）
 │   ├── src/

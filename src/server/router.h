@@ -1,8 +1,11 @@
 #pragma once
 #include <atomic>
-#include "src/server/commands.h"
-#include "src/server/runtime_iface.h"
+#include "src/control/commands.h"
+#include "src/control/view.h"
+#include "src/server/problem.h"
 namespace illuminator::server {
+using control::Commands;
+using control::View;
 struct Request {
     std::string method, target, body;
     std::map<std::string, std::string> headers;
@@ -13,12 +16,11 @@ struct Request {
 };
 class Router {
    public:
-    Router(RuntimeView& view, Commands& commands)
-        : view_(view), commands_(commands) {}
+    Router(View& view, Commands& commands) : view_(view), commands_(commands) {}
     Reply handle(const Request& request);
 
    private:
-    RuntimeView& view_;
+    View& view_;
     Commands& commands_;
     std::atomic<uint64_t> next_instance_{1};
 };

@@ -1,15 +1,15 @@
 import { useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { Feature } from '../api/types'
-import { Alert, Button, Sheet, SheetContent, SheetDescription, SheetTitle, Status, Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/primitives'
-import { ConfigForm } from '../forms/ConfigForm'
-import { readConfigSchema } from '../forms/schema'
-import { normalizeUiSchema } from '../panels/model'
-import { api, featureQuery, queryClient } from './queries'
+import type { Feature } from '../../api/types'
+import { Alert, Button, Sheet, SheetContent, SheetDescription, SheetTitle, Status, Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/primitives'
+import { ConfigForm } from '../../forms/ConfigForm'
+import { readConfigSchema } from '../../forms/schema'
+import { normalizeUiSchema } from '../../panels/model'
+import { api, featureQuery, queryClient } from '../../api/queries'
 import { useFeatureAction } from './featureActions'
 import { featureStatus } from './FeatureSidebar'
-import { EventList } from './OverviewPage'
-import { OperationProgress } from './operation'
+import { EventList } from '../../components/EventList'
+import { OperationProgress } from '../../components/operation'
 const statNames: Record<string, string> = { step_us_ewma: '调度耗时 (µs)', step_overruns: '调度超时', dropped_samples: '丢弃样本', dropped_data_frames: '丢弃数据帧', series_count: '指标序列', stalled_count: '调度停滞' }
 export function FeatureSettingsSheet({ feature: supplied, close }: { feature: Feature; close: () => void }) {
   const detail = useQuery(featureQuery(supplied.id))

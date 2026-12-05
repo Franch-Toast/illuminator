@@ -3,7 +3,7 @@
 #include <gtest/gtest.h>
 namespace illuminator::server {
 namespace {
-class View : public RuntimeView {
+class TestView : public control::View {
    public:
     Json value = {
         {"plugins", Json::array()},
@@ -22,13 +22,12 @@ class View : public RuntimeView {
                   {{"interval_ms", {{"type", "integer"}, {"minimum", 100}}}}},
                  {"additionalProperties", false}}}}})}};
     Json snapshot() const override { return value; }
-    Json metrics(const std::map<std::string, std::string>&) const override {
+    Json metrics(const control::MetricQuery&) const override {
         return {{"series", Json::array()}};
     }
-    data::SeriesRegistry::Dictionary dictionary() const override { return {}; }
 };
 TEST(Control, FeatureStatusCodesAndRevision) {
-    View v;
+    TestView v;
     Commands c;
     Router r(v, c);
     EXPECT_EQ(r.handle({"POST", "/api/v1/features/no:enable", "{}", {}}).status,
@@ -63,7 +62,7 @@ TEST(Control, FeatureStatusCodesAndRevision) {
     EXPECT_FALSE(enabled.headers.count("Location"));
 }
 TEST(Control, ReplayPrecedesSnapshotAndTargetValidation) {
-    View v;
+    TestView v;
     Commands c;
     Router r(v, c);
     Request req{"POST",
@@ -76,29 +75,6 @@ TEST(Control, ReplayPrecedesSnapshotAndTargetValidation) {
     EXPECT_EQ(first.body["id"], second.body["id"]);
     req.body = "{\"config\":{}}";
     EXPECT_EQ(r.handle(req).status, 409);
-}
-TEST(Control, BoundedQueueTargetSerializationAndPinnedResults) {
-    Commands c(1);
-    auto a = c.submit({"", "instance_create", "a"}, "a", "a");
-    EXPECT_EQ(a.status, 202);
-    EXPECT_EQ(c.submit({"", "instance_create", "b"}, "b", "b").status, 429);
-    EXPECT_EQ(c.submit({"", "instance_create", "a"}, "c", "c").status, 409);
-    auto work = c.take();
-    ASSERT_TRUE(work);
-    c.finish(*work);
-    for (int i = 0; i < 199; ++i) {
-        auto name = std::to_string(i);
-        ASSERT_EQ(c.submit({"", "instance_create", name}, name, name).status,
-                  202);
-        auto w = c.take();
-        ASSERT_TRUE(w);
-        c.finish(*w);
-    }
-    EXPECT_EQ(c.submit({"", "instance_create", "overflow"}, "z", "z").status,
-              429);
-    auto replay = c.replay("a", "a");
-    ASSERT_TRUE(replay);
-    EXPECT_EQ(replay->body["id"], a.body["id"]);
 }
 TEST(Control, ValidatorSubset) {
     std::vector<plugin::Error> e;
@@ -116,7 +92,7 @@ TEST(Control, ValidatorSubset) {
 }  // namespace illuminator::server
 namespace illuminator::server {
 TEST(Control, ExplicitPluginVersionAndPriorityValidation) {
-    View v;
+    TestView v;
     v.value["plugins"] = Json::array({{{"id", "cpu"},
                                        {"version", "1.0.0"},
                                        {"state", "available"},
@@ -148,49 +124,7 @@ TEST(Control, ExplicitPluginVersionAndPriorityValidation) {
     ASSERT_EQ(created.status, 202);
     auto work = c.take();
     ASSERT_TRUE(work);
-    EXPECT_EQ(work->payload["version"], "1.0.0");
-    EXPECT_EQ(work->payload["priority"], "background");
-}
-}  // namespace illuminator::server
-
-#include <thread>
-namespace illuminator::server {
-TEST(Control, DeadlineIsObservableBeforeNativeReturnAndCannotBecomeSuccess) {
-    Commands commands;
-    Command command{"", "instance_create", "slow"};
-    command.deadline_ns = steady_ns() + 20000000;
-    const auto reply = commands.submit(command, "timeout-key", "same-request");
-    ASSERT_EQ(reply.status, 202);
-    auto work = commands.take();
-    ASSERT_TRUE(work);
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    const auto expired = commands.get(work->id);
-    EXPECT_EQ(expired["state"], "failed");
-    EXPECT_EQ(expired["error"]["code"], "timeout");
-    EXPECT_EQ(expired["execution_pending"], true);
-    EXPECT_EQ(commands.submit({"", "instance_delete", "slow"}, "", "").status,
-              409);
-    const auto replay = commands.replay("timeout-key", "same-request");
-    ASSERT_TRUE(replay);
-    EXPECT_EQ(replay->body["state"], "failed");
-    commands.finish(*work);
-    EXPECT_EQ(commands.get(work->id)["state"], "failed");
-    EXPECT_EQ(commands.get(work->id)["execution_pending"], false);
-    EXPECT_TRUE(commands.active("slow").is_null());
-    EXPECT_EQ(commands.submit({"", "instance_delete", "slow"}, "", "").status,
-              202);
-}
-TEST(Control, QueuedDeadlineExpiresWithoutEnteringManagement) {
-    Commands commands;
-    Command command{"", "instance_delete", "queued"};
-    command.deadline_ns = steady_ns() + 10000000;
-    const auto reply = commands.submit(command, "", "");
-    ASSERT_EQ(reply.status, 202);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const auto expired = commands.operations("failed");
-    ASSERT_EQ(expired.size(), 1u);
-    EXPECT_EQ(expired[0]["error"]["code"], "timeout");
-    EXPECT_FALSE(commands.take());
-    EXPECT_TRUE(commands.active("queued").is_null());
+    EXPECT_EQ(work->version, "1.0.0");
+    EXPECT_EQ(work->priority, 3);
 }
 }  // namespace illuminator::server

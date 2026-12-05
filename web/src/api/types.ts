@@ -103,6 +103,7 @@ export interface InstanceStats {
 
 export interface Instance {
   id: string
+  owner_feature?: string | null
   plugin_id: string
   stream_id?: number
   version: string
@@ -185,6 +186,8 @@ export interface Feature {
   availability: { can_enable: boolean; reason_code?: string; message?: string }
   config: Record<string, unknown>
   default_config?: Record<string, unknown>
+  desired_revision?: number
+  desired_config?: unknown
   revision: number
   instances: Instance[]
   config_schema?: unknown

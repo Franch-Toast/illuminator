@@ -1,17 +1,19 @@
-#include "src/cli/runtime.h"
+#include "src/runtime/runtime.h"
 #include "src/server/router.h"
 #include "src/server/server.h"
+#include "src/server/ws/hub.h"
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <thread>
 namespace illuminator::server {
 TEST(Integration, LoadCreateMetricsStopUnload) {
-    cli::HostConfig cfg;
+    runtime::HostConfig cfg;
     cfg.value = Json::object();
     cfg.plugin_dirs = {
         std::filesystem::canonical("src/testkit/fixture_plugin.so")
             .parent_path()};
-    cli::Runtime runtime(cfg);
+    auto hub = std::make_shared<ws::Hub>();
+    runtime::Runtime runtime(cfg, hub);
     ASSERT_TRUE(runtime.start().empty());
     Router router(runtime, runtime.commands());
     auto invoke = [&](std::string target, std::string body) {
@@ -21,7 +23,8 @@ TEST(Integration, LoadCreateMetricsStopUnload) {
             return Json(nullptr);
         auto id = reply.body["id"].get<std::string>();
         for (int n = 0; n < 400; ++n) {
-            auto op = runtime.commands().get(id);
+            auto op =
+                router.handle({"GET", "/api/v1/operations/" + id, "", {}}).body;
             if (op["state"] == "succeeded" || op["state"] == "failed")
                 return op;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -32,7 +35,7 @@ TEST(Integration, LoadCreateMetricsStopUnload) {
     EXPECT_EQ(
         invoke("features/fixture:enable", R"({"config":"sample"})")["state"],
         "succeeded");
-    for (int n = 0; n < 400 && runtime.dictionary().empty(); ++n)
+    for (int n = 0; n < 400 && hub->dictionary().empty(); ++n)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     EXPECT_FALSE(router.handle({"GET", "/api/v1/metrics", "", {}})
                      .body["series"]
@@ -48,12 +51,13 @@ TEST(Integration, LoadCreateMetricsStopUnload) {
 #include <boost/beast/websocket.hpp>
 namespace illuminator::server {
 TEST(Integration, LiveDataResyncDictionaryAndEpochBackfill) {
-    cli::HostConfig cfg;
+    runtime::HostConfig cfg;
     cfg.value = Json::object();
     cfg.plugin_dirs = {
         std::filesystem::canonical("src/testkit/fixture_plugin.so")
             .parent_path()};
-    cli::Runtime runtime(cfg);
+    auto hub = std::make_shared<ws::Hub>();
+    runtime::Runtime runtime(cfg, hub);
     ASSERT_TRUE(runtime.start().empty());
     Router router(runtime, runtime.commands());
     auto enable = router.handle({"POST",
@@ -61,12 +65,12 @@ TEST(Integration, LiveDataResyncDictionaryAndEpochBackfill) {
                                  R"({"config":"sample"})",
                                  {}});
     ASSERT_EQ(enable.status, 202);
-    for (int n = 0; n < 600 && runtime.dictionary().empty(); ++n)
+    for (int n = 0; n < 600 && hub->dictionary().empty(); ++n)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    ASSERT_FALSE(runtime.dictionary().empty());
+    ASSERT_FALSE(hub->dictionary().empty());
     const auto owner =
         runtime.snapshot()["instances"][0]["stream_id"].get<uint32_t>();
-    Server server(runtime, runtime.commands(), &runtime.hub());
+    Server server(runtime, runtime.commands(), hub.get());
     ASSERT_TRUE(server.start({"127.0.0.1:0", "", 2}).empty());
     boost::asio::io_context io;
     boost::beast::websocket::stream<boost::beast::tcp_stream> socket(io);
@@ -115,7 +119,7 @@ TEST(Integration, LiveDataResyncDictionaryAndEpochBackfill) {
     for (int n = 0; n < 20 && data_count < 2; ++n) {
         auto f = read();
         if (f[3] == ws::Ping)
-            send(ws::heartbeat(ws::Pong, epoch_ns()));
+            send(ws::heartbeat(ws::Pong, control::epoch_ns()));
         if (f[3] == ws::Data) {
             data::DecodedBatch b;
             ASSERT_TRUE(
@@ -146,7 +150,7 @@ TEST(Integration, LiveDataResyncDictionaryAndEpochBackfill) {
     for (int n = 0; n < 20 && !recovered; ++n) {
         auto f = read();
         if (f[3] == ws::Ping)
-            send(ws::heartbeat(ws::Pong, epoch_ns()));
+            send(ws::heartbeat(ws::Pong, control::epoch_ns()));
         if (f[3] == ws::Data) {
             data::DecodedBatch b;
             ASSERT_TRUE(
@@ -176,15 +180,16 @@ TEST(Integration, ServeFallbackAndExplicitWebRootExposeRealIndex) {
     std::ofstream(fallback / "index.html") << "<html>demo entry</html>";
     std::ofstream(override_root / "index.html")
         << "<html>override entry</html>";
-    cli::HostConfig config;
+    runtime::HostConfig config;
     config.value = Json::object();
     config.plugin_dirs = {};
-    cli::Runtime runtime(config);
+    auto hub = std::make_shared<ws::Hub>();
+    runtime::Runtime runtime(config, hub);
     ASSERT_TRUE(runtime.start().empty());
     for (const auto& requested :
          std::vector<std::string>{"", override_root.string()}) {
         const auto web = select_web_root(requested, false, fallback.string());
-        Server server(runtime, runtime.commands(), &runtime.hub());
+        Server server(runtime, runtime.commands(), hub.get());
         ASSERT_TRUE(server.start({"127.0.0.1:0", web.root, 2}).empty());
         boost::asio::io_context io;
         boost::asio::ip::tcp::socket socket(io);

@@ -1,11 +1,12 @@
-#include "src/cli/config.h"
+#include "src/runtime/config.h"
 #include "src/cli/logging.h"
 #include <set>
 #include <boost/asio/ip/address.hpp>
 #include "src/cli/commands.h"
-#include "src/cli/runtime.h"
+#include "src/runtime/runtime.h"
 #include "src/cli/supervisor.h"
 #include "src/server/server.h"
+#include "src/server/ws/hub.h"
 #include "src/server/static_assets.h"
 #include <iostream>
 #include <thread>
@@ -59,9 +60,9 @@ int run(int argc, char** argv) {
             return 2;
         }
     }
-    HostConfig config;
+    runtime::HostConfig config;
     try {
-        config = parse_config(path);
+        config = runtime::parse_config(path);
     } catch (const std::exception& e) {
         std::cerr << "config: " << e.what() << '\n';
         return 2;
@@ -106,13 +107,15 @@ int run(int argc, char** argv) {
         std::cerr << web.message << '\n';
     configure_logging(config);
     install_handlers();
-    Runtime runtime(config);
+    auto hub = std::make_shared<server::ws::Hub>(server::ws::Hub::Options{
+        config.ws_queue_bytes, config.ws_queue_frames});
+    runtime::Runtime runtime(config, hub);
     auto error = runtime.start();
     if (!error.empty()) {
         std::cerr << error << '\n';
         return 70;
     }
-    server::Server server(runtime, runtime.commands(), &runtime.hub());
+    server::Server server(runtime, runtime.commands(), hub.get());
     error =
         server.start({config.listen, config.web_root, config.server_threads});
     if (!error.empty()) {

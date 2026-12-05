@@ -1,5 +1,6 @@
 #pragma once
 #include "src/server/ws/frames.h"
+#include "src/runtime/publication.h"
 #include <deque>
 #include <mutex>
 #include <atomic>
@@ -12,7 +13,7 @@ class Peer {
     virtual void reset(uint32_t reason) = 0;
     virtual void close(uint16_t code) = 0;
 };
-class Hub {
+class Hub : public runtime::Publication {
    public:
     struct Options {
         size_t queue_bytes = 4 * 1024 * 1024, queue_frames = 2000;
@@ -21,9 +22,12 @@ class Hub {
     Hub();
     explicit Hub(Options options);
     void join(const std::shared_ptr<Peer>&);
-    void publish(std::shared_ptr<const data::BatchPool::Batch> batch);
+    void publish(std::shared_ptr<const data::BatchPool::Batch> batch) override;
     void control(Frame frame);
-    void erase(uint32_t instance);
+    void erase(uint32_t instance) override;
+    void event(uint8_t severity, uint32_t instance, uint64_t timestamp,
+               const std::string& code, const std::string& message) override;
+    runtime::PublicationStats stats() const override;
     data::SeriesRegistry::Dictionary dictionary() const;
     std::vector<Payload> history() const;
     void shutdown();

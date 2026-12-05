@@ -108,16 +108,21 @@ src/core             Reactor、定时器、调度器、线程池、预算、背�
 src/core/platform    POSIX 实现与跨平台桩
 src/data             series 字典、batch、聚合、保留、降采样、编解码
 src/plugin           Catalog、Loader、生命周期、宿主服务、卸载策略
-src/server           REST、WS v2、查询、operation 管理、前端资源嵌入
+src/control          功能状态、类型化命令、操作队列、幂等、读取接口
+src/runtime          插件与调度装配、管理线程、L1 指标存储与查询
+src/server           REST 适配、WS v2、订阅与前端资源嵌入
 src/plugins/cpu_proc /proc 采样插件
-src/cli              守护进程与命令行（serve/check/ctl/version）及运行时接线
+src/cli              命令行（serve/check/ctl/version）与进程装配
 src/testkit          FakeHost、ManualClock、ScriptedReactor、fixture 插件
+web/src/features     按功能组织页面、配置与订阅
 web/                 React 18 + Vite 6 + TypeScript + Tailwind v4 前端
 build/plugin.bzl     plugin_so 宏（仓库内唯一跟踪的 build/ 文件）
 docs/architecture    设计文档（运行时、ABI、数据模型、控制面、前端、工程、决策）
 ```
 
-依赖严格单向：`abi ← core ← data ← plugin ← server ← cli`；`server` 只依赖 `plugin` 的接口目标（`catalog_iface`、`lifecycle_iface`），实现桥接在 `src/cli`；插件只依赖 `abi`（由 `scripts/check_plugin_deps.sh` 在 CI 中强制）。
+CLI 装配宿主运行时与服务端。两者使用 `src/control` 的命令和读取接口交互。服务端的 WS Hub 实现运行时定义的发布接口，实现细节由各自模块持有。CI 检查插件 ABI 依赖和控制面、运行时、传输层的依赖方向。
+
+功能停用后保留已生效的配置和 revision。普通实例与功能实例可以并存。首选实例 ID 被占用时，启用 API 的 `X-Instance-Id` 返回为功能分配的 ID。详情见[控制面设计](docs/architecture/04-control-plane.md)。
 
 ## 前端技术栈
 

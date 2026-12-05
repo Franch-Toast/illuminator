@@ -11,8 +11,7 @@ struct Server::Impl {
     ws::Hub* hub;
     Options options;
     std::vector<std::thread> threads;
-    explicit Impl(RuntimeView& v, Commands& c, ws::Hub* h)
-        : router(v, c), hub(h) {}
+    explicit Impl(View& v, Commands& c, ws::Hub* h) : router(v, c), hub(h) {}
     void accept() {
         acceptor.async_accept(boost::asio::make_strand(io),
                               [this](boost::system::error_code ec,
@@ -25,7 +24,7 @@ struct Server::Impl {
                               });
     }
 };
-Server::Server(RuntimeView& v, Commands& c, ws::Hub* h)
+Server::Server(View& v, Commands& c, ws::Hub* h)
     : impl_(std::make_unique<Impl>(v, c, h)) {}
 Server::~Server() {
     stop();

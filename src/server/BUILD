@@ -12,21 +12,16 @@ cc_binary(
 cc_library(
     name = "control",
     srcs = [
-        "commands.cc",
-        "json_util.cc",
         "problem.cc",
         "router.cc",
     ],
     hdrs = [
-        "commands.h",
-        "json_util.h",
         "problem.h",
         "router.h",
-        "runtime_iface.h",
     ],
     visibility = ["//visibility:public"],
     deps = [
-        "//src/data",
+        "//src/control",
         "//src/plugin:schema",
         "@nlohmann_json//:json",
     ],
@@ -65,6 +60,7 @@ cc_test(
     srcs = ["control_test.cc"],
     deps = [
         ":control",
+        "//src/control",
         "@googletest//:gtest_main",
     ],
 )
@@ -90,8 +86,10 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":control",
+        "//src/control",
         "//src/core",
         "//src/data",
+        "//src/runtime:publication",
         "@boost.asio",
         "@boost.beast",
     ],
@@ -114,7 +112,7 @@ cc_test(
     deps = [
         ":server",
         ":web_assets_stub",
-        "//src/cli:runtime",
+        "//src/runtime",
         "@googletest//:gtest_main",
     ],
 )
@@ -122,9 +120,28 @@ cc_test(
 cc_test(
     name = "ws_test",
     srcs = ["ws_test.cc"],
+    data = ["//web:src/tests/fixtures/ws-v2-hello.hex"],
     deps = [
         ":server",
         ":web_assets_stub",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "runtime_integration_test",
+    srcs = ["runtime_integration_test.cc"],
+    data = [
+        "//src/cli:timing_fixture.so",
+        "//src/plugins/cpu_proc",
+        "//src/testkit:fixture_plugin.so",
+    ],
+    deps = [
+        ":server",
+        ":web_assets_stub",
+        "//src/control",
+        "//src/core",
+        "//src/runtime",
         "@googletest//:gtest_main",
     ],
 )
