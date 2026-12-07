@@ -17,7 +17,7 @@ void crash(int signal) {
 }
 }  // namespace
 void install_handlers() {
-    struct sigaction action{};
+    struct sigaction action {};
     sigemptyset(&action.sa_mask);
     action.sa_handler = stop;
     sigaction(SIGINT, &action, nullptr);

@@ -6,8 +6,8 @@
 namespace illuminator::core {
 
 struct Budget {
-  uint32_t max_step_us = 300;
-  uint32_t max_bytes = 64 * 1024;
+    uint32_t max_step_us = 300;
+    uint32_t max_bytes = 64 * 1024;
 };
 
 }  // namespace illuminator::core

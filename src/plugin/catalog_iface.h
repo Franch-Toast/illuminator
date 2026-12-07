@@ -20,9 +20,10 @@ struct PluginKey {
     }
 };
 
-// Per-library identity (plugin_id, abi_major, version), shared by its instances.
-// These four states describe discover/load/validation outcomes. Each instance
-// independently traverses InstanceState; quarantine is recorded as a reason.
+// Per-library identity (plugin_id, abi_major, version), shared by its
+// instances. These four states describe discover/load/validation outcomes. Each
+// instance independently traverses InstanceState; quarantine is recorded as a
+// reason.
 enum class CatalogState { kAvailable, kLoaded, kIncompatible, kFailed };
 
 struct CatalogEntry {

@@ -24,7 +24,10 @@ TEST(HostServicesTest, WakeupPostsToHostAndCancelFencesFurtherNotifications) {
         EXPECT_EQ(id, 1u);
         EXPECT_TRUE(reactor.Post(&task).ok());
     };
-    hooks.cancel_all = [&](uint32_t) { reactor.DrainPosted(); return true; };
+    hooks.cancel_all = [&](uint32_t) {
+        reactor.DrainPosted();
+        return true;
+    };
     HostServices host(clock, pool, registry.make_instance(1), std::move(hooks));
     int instance = 0;
     host.bind(&instance);
@@ -46,14 +49,22 @@ TEST(HostServicesTest, CancelFenceCanDrainCallbackThatAttemptsWakeup) {
     testkit::ScriptedReactor reactor(clock);
     data::BatchPool pool;
     data::SeriesRegistry registry;
-    struct Context { HostServices* host = nullptr; int instance = 0; } context;
-    core::PostTask task([](void* p, uint32_t) {
-        auto& ctx = *static_cast<Context*>(p);
-        ctx.host->abi().wakeup(ctx.host->abi().ctx, &ctx.instance);
-    }, &context);
+    struct Context {
+        HostServices* host = nullptr;
+        int instance = 0;
+    } context;
+    core::PostTask task(
+        [](void* p, uint32_t) {
+            auto& ctx = *static_cast<Context*>(p);
+            ctx.host->abi().wakeup(ctx.host->abi().ctx, &ctx.instance);
+        },
+        &context);
     HostServices::Hooks hooks;
     hooks.wakeup = [&](uint32_t) { EXPECT_TRUE(reactor.Post(&task).ok()); };
-    hooks.cancel_all = [&](uint32_t) { reactor.DrainPosted(); return true; };
+    hooks.cancel_all = [&](uint32_t) {
+        reactor.DrainPosted();
+        return true;
+    };
     HostServices host(clock, pool, registry.make_instance(1), std::move(hooks));
     context.host = &host;
     host.bind(&context.instance);
@@ -70,15 +81,19 @@ TEST(HostServicesTest, TwoInstancesInSeparatePoolsShareProcessByteLimit) {
     data::BatchPool pool_b(2, 128, {100, 1000, 48});
     std::vector<data::BatchPool::Batch> batches;
     HostServices::Hooks hooks;
-    hooks.batch = [&](data::BatchPool::Batch batch) { batches.push_back(std::move(batch)); };
+    hooks.batch = [&](data::BatchPool::Batch batch) {
+        batches.push_back(std::move(batch));
+    };
     HostServices a(clock, pool_a, registry.make_instance(1), hooks);
     HostServices b(clock, pool_b, registry.make_instance(2), hooks);
     const auto commit_empty = [](HostServices& host) {
         int instance = 0;
         data::BatchBuilder::Call call(host.builder(), &instance, {});
         void* batch = nullptr;
-        const auto begin = host.abi().batch_begin(host.abi().ctx, &instance, 128, &batch);
-        if (begin.code != IL_OK) return begin.code;
+        const auto begin =
+            host.abi().batch_begin(host.abi().ctx, &instance, 128, &batch);
+        if (begin.code != IL_OK)
+            return begin.code;
         return host.abi().batch_commit(host.abi().ctx, batch).code;
     };
     ASSERT_EQ(commit_empty(a), IL_OK);  // 32-byte batch header.
@@ -95,7 +110,9 @@ TEST(HostServicesTest, ArenaTrackingIncludesUncommittedAndUnconsumedBatches) {
     data::BatchPool pool;
     std::vector<data::BatchPool::Batch> batches;
     HostServices::Hooks hooks;
-    hooks.batch = [&](data::BatchPool::Batch batch) { batches.push_back(std::move(batch)); };
+    hooks.batch = [&](data::BatchPool::Batch batch) {
+        batches.push_back(std::move(batch));
+    };
     HostServices host(clock, pool, registry.make_instance(1), hooks);
     UnloadFacts facts;
     facts.grace_elapsed = true;
@@ -104,7 +121,9 @@ TEST(HostServicesTest, ArenaTrackingIncludesUncommittedAndUnconsumedBatches) {
     {
         data::BatchBuilder::Call call(host.builder(), &instance, {});
         void* batch = nullptr;
-        ASSERT_EQ(host.abi().batch_begin(host.abi().ctx, &instance, 128, &batch).code, IL_OK);
+        ASSERT_EQ(
+            host.abi().batch_begin(host.abi().ctx, &instance, 128, &batch).code,
+            IL_OK);
         EXPECT_EQ(host.arenas_in_use(), 1u);
         facts.arenas_released = host.arenas_in_use() == 0;
         EXPECT_EQ(policy.decide(facts).action, UnloadAction::kQuarantine);
@@ -129,7 +148,9 @@ TEST(HostServicesTest, AbandonedBatchIsAbortedAtCallBoundary) {
     {
         data::BatchBuilder::Call call(host.builder(), &instance, {});
         void* batch = nullptr;
-        ASSERT_EQ(host.abi().batch_begin(host.abi().ctx, &instance, 128, &batch).code, IL_OK);
+        ASSERT_EQ(
+            host.abi().batch_begin(host.abi().ctx, &instance, 128, &batch).code,
+            IL_OK);
         EXPECT_EQ(host.arenas_in_use(), 1u);
     }
     EXPECT_EQ(host.arenas_in_use(), 0u);

@@ -175,41 +175,63 @@ Status Loader::discover(std::string path) {
 }
 
 Status Loader::probe(std::string path) {
-    if (!on_management()) return wrong_lane();
+    if (!on_management())
+        return wrong_lane();
     path = full_path(path);
-    struct stat st{};
+    struct stat st {};
     if (stat(path.c_str(), &st) != 0) {
         const auto snapshot = catalog_.snapshot();
         auto it = snapshot->paths.find(path);
         CatalogEntry entry;
-        if (it != snapshot->paths.end()) entry = it->second;
-        entry.path = path; entry.file_missing = true;
+        if (it != snapshot->paths.end())
+            entry = it->second;
+        entry.path = path;
+        entry.file_missing = true;
         if (entry.state != CatalogState::kLoaded) {
-            entry.state = CatalogState::kFailed; entry.reason = "file_missing";
+            entry.state = CatalogState::kFailed;
+            entry.reason = "file_missing";
         }
-        catalog_.publish(entry); probe_cache_.erase(path);
+        catalog_.publish(entry);
+        probe_cache_.erase(path);
         return Status::Error(StatusCode::kIo, "plugin file missing");
     }
-    const uint64_t mtime = uint64_t(st.st_mtim.tv_sec)*1000000000 + st.st_mtim.tv_nsec;
+    const uint64_t mtime =
+        uint64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     const auto stamp = std::make_pair(mtime, uint64_t(st.st_size));
-    if (probe_cache_.count(path) && probe_cache_[path] == stamp) return Status::Ok();
+    if (probe_cache_.count(path) && probe_cache_[path] == stamp)
+        return Status::Ok();
     for (auto& [key, library] : libraries_) {
-        if (library.entry.path != path) continue;
+        if (library.entry.path != path)
+            continue;
         library.entry.update_available = library.entry.mtime_ns != mtime;
         library.entry.file_missing = false;
-        catalog_.publish(library.entry); probe_cache_[path] = stamp;
+        catalog_.publish(library.entry);
+        probe_cache_[path] = stamp;
         return Status::Ok();
     }
-    CatalogEntry entry; entry.path = path; entry.state = CatalogState::kFailed;
+    CatalogEntry entry;
+    entry.path = path;
+    entry.state = CatalogState::kFailed;
 #if defined(__linux__)
     void* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!handle) { const char* e = dlerror(); entry.reason = std::string("dlopen_failed: ") + (e ? e : ""); }
-    else {
-        dlerror(); auto symbol = dlsym(handle, "il_plugin_entry");
-        if (dlerror() || !symbol) entry.reason = "symbol_missing: il_plugin_entry";
-        else entry = validate(reinterpret_cast<const il_plugin_v1* (*)()>(symbol)(), path, geteuid()==0);
-        // All strings have been copied; no function/descriptor pointer escapes probe.
-        if (!close_library(handle)) { entry.state = CatalogState::kFailed; entry.reason = "probe_dlclose_failed"; }
+    if (!handle) {
+        const char* e = dlerror();
+        entry.reason = std::string("dlopen_failed: ") + (e ? e : "");
+    } else {
+        dlerror();
+        auto symbol = dlsym(handle, "il_plugin_entry");
+        if (dlerror() || !symbol)
+            entry.reason = "symbol_missing: il_plugin_entry";
+        else
+            entry =
+                validate(reinterpret_cast<const il_plugin_v1* (*)()>(symbol)(),
+                         path, geteuid() == 0);
+        // All strings have been copied; no function/descriptor pointer escapes
+        // probe.
+        if (!close_library(handle)) {
+            entry.state = CatalogState::kFailed;
+            entry.reason = "probe_dlclose_failed";
+        }
     }
 #else
     entry.reason = "dlopen_unsupported";
@@ -217,40 +239,58 @@ Status Loader::probe(std::string path) {
     entry.mtime_ns = mtime;
     catalog_.publish(entry, entry.state != CatalogState::kAvailable);
     probe_cache_[path] = stamp;
-    return entry.state == CatalogState::kAvailable ? Status::Ok() : Status::Error(StatusCode::kConfiguration, "plugin probe failed");
+    return entry.state == CatalogState::kAvailable
+               ? Status::Ok()
+               : Status::Error(StatusCode::kConfiguration,
+                               "plugin probe failed");
 }
 
 Status Loader::refresh() {
-    if (!on_management()) return wrong_lane();
+    if (!on_management())
+        return wrong_lane();
     const auto snapshot = catalog_.snapshot();
-    for (const auto& [path, entry] : snapshot->paths) { const auto status = probe(path); (void)status; }
+    for (const auto& [path, entry] : snapshot->paths) {
+        const auto status = probe(path);
+        (void)status;
+    }
     return Status::Ok();
 }
 
 Status Loader::ensure_loaded(std::string path) {
-    if (!on_management()) return wrong_lane();
+    if (!on_management())
+        return wrong_lane();
     Library* library = nullptr;
     const auto status = open(full_path(path), &library);
-    if (!status.ok()) return status;
-    struct stat st{};
-    if (stat(library->entry.path.c_str(), &st)==0)
-        library->entry.mtime_ns = uint64_t(st.st_mtim.tv_sec)*1000000000 + st.st_mtim.tv_nsec;
+    if (!status.ok())
+        return status;
+    struct stat st {};
+    if (stat(library->entry.path.c_str(), &st) == 0)
+        library->entry.mtime_ns =
+            uint64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     library->entry.state = CatalogState::kLoaded;
     catalog_.publish(library->entry);
     return Status::Ok();
 }
 
 Status Loader::unload_path(std::string path) {
-    if (!on_management()) return wrong_lane();
+    if (!on_management())
+        return wrong_lane();
     path = full_path(path);
-    for (auto it=libraries_.begin();it!=libraries_.end();++it) {
+    for (auto it = libraries_.begin(); it != libraries_.end(); ++it) {
         auto& library = it->second;
-        if (library.entry.path != path) continue;
-        if (library.facts.references) return Status::Error(StatusCode::kState,"plugin has instances");
-        const auto decision = unload(library,clock_.NowNs(),true);
-        if (decision.action != UnloadAction::kClose) return Status::Error(StatusCode::kState,"plugin cannot be safely unloaded");
-        auto entry=library.entry; entry.state=CatalogState::kAvailable;
-        catalog_.publish(entry); libraries_.erase(it); return Status::Ok();
+        if (library.entry.path != path)
+            continue;
+        if (library.facts.references)
+            return Status::Error(StatusCode::kState, "plugin has instances");
+        const auto decision = unload(library, clock_.NowNs(), true);
+        if (decision.action != UnloadAction::kClose)
+            return Status::Error(StatusCode::kState,
+                                 "plugin cannot be safely unloaded");
+        auto entry = library.entry;
+        entry.state = CatalogState::kAvailable;
+        catalog_.publish(entry);
+        libraries_.erase(it);
+        return Status::Ok();
     }
     return Status::Ok();
 }
@@ -364,8 +404,10 @@ Status Loader::load(std::string path, InstanceOptions options,
     auto pending = std::shared_ptr<Lifecycle>(
         new Lifecycle(options.id, library->entry, library->descriptor, clock_,
                       pool_, std::move(series), std::move(options.hooks)));
-    library->arenas.erase(std::remove_if(library->arenas.begin(), library->arenas.end(),
-        [](const auto& arena) { return arena.expired(); }), library->arenas.end());
+    library->arenas.erase(
+        std::remove_if(library->arenas.begin(), library->arenas.end(),
+                       [](const auto& arena) { return arena.expired(); }),
+        library->arenas.end());
     library->arenas.push_back(pending->host_.arena_lifetime());
     instances_.emplace(options.id, Active{pending, library});
     ++library->facts.references;
@@ -408,7 +450,8 @@ void Loader::unref(Library& library, const Lifecycle& instance) {
     facts.callbacks_cancelled =
         facts.callbacks_cancelled && instance.host_.cancelled();
     facts.stopped_cleanly = facts.stopped_cleanly && instance.stopped_cleanly_;
-    facts.arenas_released = facts.arenas_released && instance.host_.arenas_in_use() == 0;
+    facts.arenas_released =
+        facts.arenas_released && instance.host_.arenas_in_use() == 0;
     if (--facts.references == 0)
         library.last_unref_ns = clock_.NowNs();
     library.entry.references = facts.references;
@@ -443,10 +486,12 @@ UnloadDecision Loader::unload(Library& library, uint64_t now, bool shutdown) {
                                        now - library.last_unref_ns >=
                                            options_.unload_grace_ms * kNsPerMs);
     // Re-evaluate at the grace deadline: consumers may have released batches
-    // since unref. No instance can create new batches after references reaches 0.
+    // since unref. No instance can create new batches after references reaches
+    // 0.
     if (facts.references == 0) {
-        facts.arenas_released = std::all_of(library.arenas.begin(), library.arenas.end(),
-                                          [](const auto& arena) { return arena.expired(); });
+        facts.arenas_released =
+            std::all_of(library.arenas.begin(), library.arenas.end(),
+                        [](const auto& arena) { return arena.expired(); });
     }
     facts.quarantine_full =
         quarantined_ && quarantined_ >= options_.max_quarantined;
@@ -479,8 +524,9 @@ Status Loader::collect(bool shutdown) {
             // all consumers release their references. Unsafe callbacks/threads,
             // explicit quarantine and mixed failure reasons remain resident.
             if (library.entry.quarantine_reason != kArena ||
-                !std::all_of(library.arenas.begin(), library.arenas.end(),
-                             [](const auto& arena) { return arena.expired(); })) {
+                !std::all_of(
+                    library.arenas.begin(), library.arenas.end(),
+                    [](const auto& arena) { return arena.expired(); })) {
                 ++it;
                 continue;
             }

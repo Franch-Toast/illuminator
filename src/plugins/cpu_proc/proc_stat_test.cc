@@ -36,13 +36,15 @@ TEST(ProcStat, ParsesBothFramesAndGuestDoesNotCountTwice) {
     EXPECT_EQ(second->fields, 31u);
     double usage = -1;
     ASSERT_TRUE(proc_cpu_usage(&first->cpus[0], &second->cpus[0], &usage));
-    EXPECT_DOUBLE_EQ(usage, 30.0); // delta total=100, idle+iowait=70.
+    EXPECT_DOUBLE_EQ(usage, 30.0);  // delta total=100, idle+iowait=70.
     ASSERT_TRUE(proc_cpu_usage(&first->cpus[1], &second->cpus[1], &usage));
     EXPECT_DOUBLE_EQ(usage, 30.0);
     double rate = 0;
-    ASSERT_TRUE(proc_counter_rate(first->ctxt, second->ctxt, 1000000000, 3000000000, &rate));
+    ASSERT_TRUE(proc_counter_rate(first->ctxt, second->ctxt, 1000000000,
+                                  3000000000, &rate));
     EXPECT_DOUBLE_EQ(rate, 100.0);
-    ASSERT_TRUE(proc_counter_rate(first->intr, second->intr, 1000000000, 3000000000, &rate));
+    ASSERT_TRUE(proc_counter_rate(first->intr, second->intr, 1000000000,
+                                  3000000000, &rate));
     EXPECT_DOUBLE_EQ(rate, 30.0);
 }
 
@@ -59,10 +61,12 @@ TEST(ProcStat, FourFieldKernelAndMissingOptionalFields) {
 
 TEST(ProcStat, RejectsCorruptOrOutOfRangeCounters) {
     auto sample = std::make_unique<proc_snapshot>();
-    for (const std::string bad : {"cpu 1 2 3", "ctxt 20\n", "cpu 1 -2 3 4",
-                                  "cpu 18446744073709551616 2 3 4", "cpu 1x 2 3 4",
-                                  "cpu 1 2 3 4\ncpu 2 3 4 5", "cpu1024 1 2 3 4"}) {
-        EXPECT_FALSE(proc_parse_stat(bad.data(), bad.size(), sample.get())) << bad;
+    for (const std::string bad :
+         {"cpu 1 2 3", "ctxt 20\n", "cpu 1 -2 3 4",
+          "cpu 18446744073709551616 2 3 4", "cpu 1x 2 3 4",
+          "cpu 1 2 3 4\ncpu 2 3 4 5", "cpu1024 1 2 3 4"}) {
+        EXPECT_FALSE(proc_parse_stat(bad.data(), bad.size(), sample.get()))
+            << bad;
     }
 }
 
@@ -87,8 +91,9 @@ TEST(ProcStat, LoadavgFixturesAndMalformedInput) {
     EXPECT_DOUBLE_EQ(loads[0], 1.5);
     EXPECT_DOUBLE_EQ(loads[1], 0.75);
     EXPECT_DOUBLE_EQ(loads[2], 0.2);
-    for (const std::string bad : {"", "1 2", "nan 2 3", "-1 2 3", "1. 2 3", "1x 2 3"})
+    for (const std::string bad :
+         {"", "1 2", "nan 2 3", "-1 2 3", "1. 2 3", "1x 2 3"})
         EXPECT_FALSE(proc_parse_loadavg(bad.data(), bad.size(), loads)) << bad;
 }
 
-} // namespace
+}  // namespace

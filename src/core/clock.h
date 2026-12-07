@@ -6,9 +6,9 @@
 namespace illuminator::core {
 
 class Clock {
- public:
-  virtual ~Clock() = default;
-  virtual uint64_t NowNs() const noexcept = 0;
+   public:
+    virtual ~Clock() = default;
+    virtual uint64_t NowNs() const noexcept = 0;
 };
 
 }  // namespace illuminator::core

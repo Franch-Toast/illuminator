@@ -28,7 +28,9 @@ HostServices::HostServices(
     };
     data::BatchBuilder::install<get_builder>(abi_);
     abi_.now_ns = [](void* ctx) noexcept { return self(ctx).clock_.NowNs(); };
-    abi_.wakeup = [](void* ctx, void* instance) noexcept { self(ctx).wakeup(instance); };
+    abi_.wakeup = [](void* ctx, void* instance) noexcept {
+        self(ctx).wakeup(instance);
+    };
     abi_.cancel_all = [](void* ctx, void* instance) noexcept {
         auto& host = self(ctx);
         if (instance && host.instance_.load() == instance)

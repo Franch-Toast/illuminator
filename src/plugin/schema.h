@@ -9,7 +9,10 @@
 namespace illuminator::plugin {
 
 bool valid_json(std::string_view text);
-struct Error { std::string path; std::string message; };
+struct Error {
+    std::string path;
+    std::string message;
+};
 // Validates only the explicitly supported JSON Schema subset. Unknown
 // constraints fail closed; annotation keywords carry no validation semantics.
 bool validate_config(const nlohmann::json& schema, const nlohmann::json& config,

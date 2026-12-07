@@ -83,7 +83,7 @@ TEST_F(PluginTest, NegotiatesMinorAndChecksAllDescriptorFields) {
     null_function(&il_plugin_v1::stop, "fn_null: stop");
     null_function(&il_plugin_v1::destroy, "fn_null: destroy");
 
-    const auto bad_text = [&](il_str il_plugin_v1::* member, il_str value,
+    const auto bad_text = [&](il_str il_plugin_v1::*member, il_str value,
                               const char* reason) {
         auto bad = baseline;
         bad.*member = value;
@@ -378,14 +378,18 @@ TEST_F(PluginTest, StrictLoadUnloadThousandTimesReleasesAllHandlesAndSlabs) {
 }
 
 TEST_F(PluginTest, RetainedArenasQuarantineAfterGraceAndRetryAfterRelease) {
-    const auto temp = std::filesystem::path(std::getenv("TEST_TMPDIR")) / "fixture-arena-leak.so";
-    std::filesystem::copy_file(path, temp, std::filesystem::copy_options::overwrite_existing);
+    const auto temp = std::filesystem::path(std::getenv("TEST_TMPDIR")) /
+                      "fixture-arena-leak.so";
+    std::filesystem::copy_file(
+        path, temp, std::filesystem::copy_options::overwrite_existing);
     std::vector<data::BatchPool::Batch> batches;
     Loader loader(catalog, clock, registry, pool, {UnloadMode::kAuto, 10, 32});
     Loader::InstanceOptions options;
     options.id = 12;
     options.config = "\"sample\"";
-    options.hooks.host.batch = [&](data::BatchPool::Batch batch) { batches.push_back(std::move(batch)); };
+    options.hooks.host.batch = [&](data::BatchPool::Batch batch) {
+        batches.push_back(std::move(batch));
+    };
     std::shared_ptr<Lifecycle> instance;
     ASSERT_TRUE(loader.load(temp.string(), options, &instance).ok());
     ASSERT_TRUE(instance->step(instance->generation(), {}).status.ok());
@@ -406,18 +410,23 @@ TEST_F(PluginTest, RetainedArenasQuarantineAfterGraceAndRetryAfterRelease) {
     EXPECT_FALSE(mapped(temp.string()));
     EXPECT_EQ(loader.handle_count(), 0u);
     EXPECT_EQ(loader.quarantined(), 0u);
-    EXPECT_EQ(loader.arena_leak_unloads(), 1u);  // Historical counter never resets.
-    EXPECT_EQ(catalog.snapshot()->paths.at(temp.string()).quarantine_reason, 0u);
+    EXPECT_EQ(loader.arena_leak_unloads(),
+              1u);  // Historical counter never resets.
+    EXPECT_EQ(catalog.snapshot()->paths.at(temp.string()).quarantine_reason,
+              0u);
     std::filesystem::remove(temp);
 }
 
-TEST_F(PluginTest, ArenasReleasedDuringGraceAllowCloseWithLifecycleHandleRetained) {
+TEST_F(PluginTest,
+       ArenasReleasedDuringGraceAllowCloseWithLifecycleHandleRetained) {
     std::vector<data::BatchPool::Batch> batches;
     Loader loader(catalog, clock, registry, pool, {UnloadMode::kAuto, 10, 32});
     Loader::InstanceOptions options;
     options.id = 13;
     options.config = "\"sample\"";
-    options.hooks.host.batch = [&](data::BatchPool::Batch batch) { batches.push_back(std::move(batch)); };
+    options.hooks.host.batch = [&](data::BatchPool::Batch batch) {
+        batches.push_back(std::move(batch));
+    };
     std::shared_ptr<Lifecycle> instance;
     ASSERT_TRUE(loader.load(path, options, &instance).ok());
     ASSERT_TRUE(instance->step(instance->generation(), {}).status.ok());
@@ -434,18 +443,19 @@ TEST_F(PluginTest, ArenasReleasedDuringGraceAllowCloseWithLifecycleHandleRetaine
 }
 
 TEST_F(PluginTest, FailedCancellationRetainsNativeAndCanBeRetried) {
-    Loader loader(catalog,clock,registry,pool,{UnloadMode::kAuto,0,32});
-    bool barrier=false;
-    Loader::InstanceOptions options;options.id=99;
-    options.hooks.host.cancel_all=[&](uint32_t){return barrier;};
+    Loader loader(catalog, clock, registry, pool, {UnloadMode::kAuto, 0, 32});
+    bool barrier = false;
+    Loader::InstanceOptions options;
+    options.id = 99;
+    options.hooks.host.cancel_all = [&](uint32_t) { return barrier; };
     std::shared_ptr<Lifecycle> life;
-    ASSERT_TRUE(loader.load(path,options,&life).ok());
+    ASSERT_TRUE(loader.load(path, options, &life).ok());
     EXPECT_TRUE(loader.has_instance(99));
-    EXPECT_FALSE(loader.remove(99,100ms).ok());
+    EXPECT_FALSE(loader.remove(99, 100ms).ok());
     EXPECT_TRUE(loader.has_instance(99));
-    EXPECT_EQ(life->state(),InstanceState::kFailed);
-    barrier=true;
-    EXPECT_TRUE(loader.remove(99,100ms).ok());
+    EXPECT_EQ(life->state(), InstanceState::kFailed);
+    barrier = true;
+    EXPECT_TRUE(loader.remove(99, 100ms).ok());
     EXPECT_FALSE(loader.has_instance(99));
     EXPECT_TRUE(loader.collect().ok());
 }

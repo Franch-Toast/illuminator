@@ -6,8 +6,8 @@
 namespace illuminator::core::platform::posix {
 
 class PosixClock final : public Clock {
- public:
-  uint64_t NowNs() const noexcept override;
+   public:
+    uint64_t NowNs() const noexcept override;
 };
 
 }  // namespace illuminator::core::platform::posix

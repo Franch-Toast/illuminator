@@ -210,7 +210,7 @@ cc_library(
 
 ## 6. CI 五个 job
 
-工作流文件 `.github/workflows/ci.yml`，共 **5 个 job**：`build-test`、`sanitizers`、`lint`、`deps-policy`、`frontend`。eBPF 条件构建与发布各自是**独立工作流**（`ebpf.yml`、`release.yml`），不在 `ci.yml` 里。镜像用 `ubuntu:20.04` 容器（`lint` 用 `ubuntu:22.04` 以拿到 `clang-format`），digest 待固定。
+工作流文件 `.github/workflows/ci.yml`，共 **5 个 job**：`build-test`、`sanitizers`、`lint`、`deps-policy`、`frontend`。eBPF 条件构建与发布各自使用独立工作流（`ebpf.yml`、`release.yml`）。`build-test`、`lint`、`deps-policy` 和 ASan 使用 `ubuntu:20.04` 容器，TSan 和前端直接在 GitHub 托管虚拟机运行。
 
 ### job 1：`build-test`
 
@@ -234,21 +234,13 @@ build-test:
 
 ### job 2：`sanitizers`
 
-矩阵 `[asan, tsan]`，`fail-fast: false`；同一 job 内装 clang-17（APT LLVM 仓库），分别跑 `--config=asan` 与 `--config=tsan`。
-
-```yaml
-sanitizers:
-  strategy: { fail-fast: false, matrix: { sanitizer: [asan, tsan] } }
-  steps:
-    - name: Install LLVM 17
-    - run: bazel test //src/... --config=${{ matrix.sanitizer }}
-```
+矩阵 `[asan, tsan]`，`fail-fast: false`。两项均使用 Clang 17，分别跑 `--config=asan --config=clang` 和 `--config=tsan --config=clang`。TSan 在独立的 `ubuntu-24.04` 虚拟机上将 `vm.mmap_rnd_bits` 设为 28，供 LLVM 17 预留影子内存地址。测试失败时按矩阵项上传 Bazel 输出和测试日志。 [运行器选择](../../.agents/notes/implemented/process/2026-12-07-tsan-runner-address-layout.md)
 
 ### job 3：`lint`
 
 ```yaml
 lint:
-  container: ubuntu:22.04
+  container: ubuntu:20.04
   steps:
     - name: buildifier (BUILD / MODULE.bazel 格式)
       run: buildifier --mode=check --lint=warn MODULE.bazel BUILD web/BUILD $(find src -name BUILD -o -name '*.bzl' | sort)

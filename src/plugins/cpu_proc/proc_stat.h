@@ -15,8 +15,11 @@ extern "C" {
 #define PROC_LOAD_BYTES (4 * 1024)
 
 enum proc_field {
-    PROC_CTXT = 1, PROC_INTR = 2, PROC_FORKS = 4,
-    PROC_RUNNING = 8, PROC_BLOCKED = 16
+    PROC_CTXT = 1,
+    PROC_INTR = 2,
+    PROC_FORKS = 4,
+    PROC_RUNNING = 8,
+    PROC_BLOCKED = 16
 };
 
 typedef struct proc_cpu {
@@ -34,9 +37,10 @@ typedef struct proc_snapshot {
 int proc_parse_stat(const char* text, size_t size, proc_snapshot* out);
 int proc_parse_loadavg(const char* text, size_t size, double loads[3]);
 /* idle includes iowait; guest/guest_nice are already included in user/nice. */
-int proc_cpu_usage(const proc_cpu* previous, const proc_cpu* current, double* usage);
-int proc_counter_rate(uint64_t previous, uint64_t current,
-                      uint64_t previous_ns, uint64_t current_ns, double* rate);
+int proc_cpu_usage(const proc_cpu* previous, const proc_cpu* current,
+                   double* usage);
+int proc_counter_rate(uint64_t previous, uint64_t current, uint64_t previous_ns,
+                      uint64_t current_ns, double* rate);
 
 #ifdef __cplusplus
 }

@@ -24,7 +24,7 @@ build:dbg --copt=-g
 build:dbg --strip=never
 
 # Linux sanitizer toolchain: GCC + ld.gold cannot resolve libtsan_preinit.o.
-# CI installs clang-17 from the LLVM apt repository for Ubuntu 20.04.
+# Both CI sanitizer jobs install Clang 17 at these paths.
 build:clang --action_env=CC=/usr/bin/clang-17
 build:clang --action_env=CXX=/usr/bin/clang++-17
 

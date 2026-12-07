@@ -12,9 +12,9 @@ struct WebRootSelection {
 };
 // An explicit or configured root wins over embedded resources. The local demo
 // fallback ($PWD/web/dist) is used only when neither of those is available.
-WebRootSelection select_web_root(
-    const std::string& configured_root, bool has_embedded_assets,
-    const std::string& fallback = "");
+WebRootSelection select_web_root(const std::string& configured_root,
+                                 bool has_embedded_assets,
+                                 const std::string& fallback = "");
 // The local demo fallback, relative to the process working directory.
 std::filesystem::path local_web_root();
 struct StaticReply {
