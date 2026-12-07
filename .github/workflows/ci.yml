@@ -12,6 +12,9 @@ concurrency:
 
 env:
   BAZEL_VERSION: "7.6.1"
+  # bazelisk ignores BAZEL_VERSION; only USE_BAZEL_VERSION or .bazelversion pin.
+  # Set explicitly so a missing checkout file cannot silently select latest.
+  USE_BAZEL_VERSION: "7.6.1"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -42,6 +45,7 @@ jobs:
             "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
           chmod +x /usr/local/bin/bazel
           bazel version
+          bazel version --gnu_format | grep -qx "${USE_BAZEL_VERSION}"
 
       - name: Cache bazel repository & action cache
         uses: actions/cache@v4
@@ -167,6 +171,7 @@ jobs:
         run: |
           buildifier --mode=check --lint=warn \
             MODULE.bazel BUILD \
+            build/plugin.bzl tools/BUILD \
             web/BUILD \
             $(find src -name BUILD -o -name '*.bzl' | sort)
 

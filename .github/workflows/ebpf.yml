@@ -3,6 +3,9 @@ name: eBPF
 # eBPF 插件按需校验：默认构建与主 CI 不依赖 bpftool/clang，此工作流单独验证条件构建。
 # 真实 attach 需要 CAP_BPF / root，托管 runner 不具备，只做编译与骨架生成校验。
 
+env:
+  USE_BAZEL_VERSION: "7.6.1"
+
 on:
   push:
     branches: [main, architecture_optimize]

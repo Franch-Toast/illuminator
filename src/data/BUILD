@@ -19,7 +19,10 @@ cc_library(
         "status_map.h",
     ],
     visibility = ["//visibility:public"],
-    deps = ["//src/abi:il_plugin", "//src/core"],
+    deps = [
+        "//src/abi:il_plugin",
+        "//src/core",
+    ],
 )
 
 cc_test(

@@ -3,6 +3,9 @@ name: Release
 # Tag 触发：Bazel 构建二进制 + 前端产物，打包为 tar.gz 并上传到 Release。
 # 不使用 Dockerfile / Makefile，全部构建均通过 Bazel 与 pnpm 完成。
 
+env:
+  USE_BAZEL_VERSION: "7.6.1"
+
 on:
   push:
     tags:

@@ -32,10 +32,12 @@ build:asan --strip=never
 build:asan --copt=-fsanitize=address
 build:asan --copt=-fno-omit-frame-pointer
 build:asan --linkopt=-fsanitize=address
+build:asan --define=il_san=1
 
 build:tsan --strip=never
 build:tsan --copt=-fsanitize=thread
 build:tsan --linkopt=-fsanitize=thread
+build:tsan --define=il_san=1
 
 # eBPF 插件（on_cpu_profile）：需要 bpftool + clang + libbpf-dev。
 # 默认构建不生成 BPF skeleton，普通 CI 只运行非特权测试。

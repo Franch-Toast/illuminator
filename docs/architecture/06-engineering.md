@@ -36,7 +36,7 @@
 | `src/cli` | `:illuminator`（hermetic，链 `web_assets_stub`）、`:illuminator_web`（链 `web_assets`，`manual`） | public |
 | `src/testkit` | `:testkit`（FakeHost/ManualClock/ScriptedReactor/fixture `.so`） | `//src/plugins:__subpackages__, //src/...:*_test` |
 | `web` | `:dist`（genrule）、`:web_assets`（生成的 `cc_library`，`manual`） | `//src/server` |
-| `tools` | `:json_to_c_header`（JSON → C 头文件 py_binary） | `//src/plugins/...` |
+| `tools` | `:json_to_c_header.py`（JSON → C 头文件脚本，genrule 以 `python3` 调用） | `//src/plugins/...` |
 
 ### 2.1 依赖边界（CI 强制）
 
@@ -57,7 +57,9 @@
 ```python
 # build/plugin.bzl（实现）
 def plugin_so(name, srcs, deps = [], visibility = None, **kwargs):
-    """Expose //pkg:name and produce name.so; entry must have default visibility."""
+    """Expose //pkg:name and produce name.so; entry must have default visibility.
+    ...
+    """
     copts = kwargs.pop("copts", [])
     linkopts = kwargs.pop("linkopts", [])
     cc_binary(
@@ -65,8 +67,11 @@ def plugin_so(name, srcs, deps = [], visibility = None, **kwargs):
         srcs = srcs,
         deps = deps,
         copts = copts + ["-fvisibility=hidden", "-fno-exceptions", "-fno-rtti"],
+        # sanitizer 运行时在宿主可执行文件里解析 __asan_report_* 等符号，
+        # linkshared 插件无法满足 --no-undefined，故 il_san 时关闭该检查。
         linkopts = linkopts + select({
-            "@platforms//os:linux": ["-Wl,--no-undefined"],
+            "//:il_san_linux": [],
+            "//:linux": ["-Wl,--no-undefined"],
             "//conditions:default": [],
         }),
         linkshared = True,
@@ -76,6 +81,8 @@ def plugin_so(name, srcs, deps = [], visibility = None, **kwargs):
     native.alias(name = name, actual = ":" + name + ".so",
                  visibility = visibility or ["//visibility:public"])
 ```
+
+`--config=asan` / `--config=tsan` 会额外传入 `--define=il_san=1`，对应根 `BUILD` 中的 `//:il_san_linux` 配置。
 
 使用：
 
@@ -397,14 +404,14 @@ bazel build //src/cli:illuminator_web
 
 | 文档章节 | 实现 | 位置 / 目标 |
 |----------|------|-------------|
-| §1 工具链 | `.bazelversion` 固定 7.6.1；bzlmod 依赖：`rules_cc`、`platforms`、`nlohmann_json` 3.12、`yaml-cpp` 0.9、`spdlog` 1.17、`googletest` 1.15.2、`boost.asio`/`boost.beast` 1.90.0.bcr.1 | `MODULE.bazel`、`.bazelversion` |
+| §1 工具链 | `.bazelversion` 固定 7.6.1，CI 另设 `USE_BAZEL_VERSION` 并断言实际版本；bzlmod 依赖：`rules_cc`、`platforms`、`nlohmann_json` 3.12、`yaml-cpp` 0.9、`spdlog` 1.17、`googletest` 1.15.2、`boost.asio`/`boost.beast` 1.90.0.bcr.1 | `MODULE.bazel`、`.bazelversion`、`.github/workflows/ci.yml` |
 | §1 C++17 与警告 | `-std=c++17`、`-Wall -Wextra`、`-fno-omit-frame-pointer`、`--strip=never`、`--stamp` + `workspace_status_command` | `.bazelrc`、`tools/workspace_status.sh` |
 | §1 sanitizer 配置 | `--config=asan`、`--config=tsan`、`--config=opt`、`--config=dbg`、`--config=ci`、`--config=ebpf`（eBPF 仅配置位，无目标） | `.bazelrc` |
 | §2 目标划分 | `//src/abi`、`//src/core`、`//src/core/platform/{posix,null}`、`//src/data`、`//src/plugin:{plugin,catalog_iface,lifecycle_iface,schema}`、`//src/server:{server,control,web_assets,web_assets_stub}`、`//src/cli:{illuminator,illuminator_web,runtime}`、`//src/plugins/cpu_proc`、`//src/testkit`、`//tools:json_to_c_header` | 各 `BUILD` |
 | §2 abi 依赖边界 | `//src/abi:il_plugin` 无 `deps`，`hdrs` 只有 `il_plugin.h` | `src/abi/BUILD` |
 | §2.1 依赖边界 | 控制面独立编译。运行时依赖控制面与插件宿主，服务端仅使用发布接口、只读视图与命令入口 | `src/control/BUILD`、`src/runtime/BUILD`、`scripts/check_architecture_deps.sh` |
 | §2.1 依赖白名单脚本 | `scripts/check_plugin_deps.sh`（`bazel query` + `except //src/abi/...`）；`plugins/` 非空，已生效 | `scripts/check_plugin_deps.sh` |
-| §3 `plugin_so` 宏 | `cc_binary(<name>.so)` + `--no-undefined`（Linux）+ `-fno-exceptions/-fno-rtti/-fvisibility=hidden`，并提供同名 alias | `build/plugin.bzl`；被 `src/plugins/cpu_proc/BUILD` 使用 |
+| §3 `plugin_so` 宏 | `cc_binary(<name>.so)` + `--no-undefined`（Linux，sanitizer 构建除外）+ `-fno-exceptions/-fno-rtti/-fvisibility=hidden`，并提供同名 alias | `build/plugin.bzl`、根 `BUILD`；被 `src/plugins/cpu_proc/BUILD` 使用 |
 | §3 导出符号判据 | `nm -D --defined-only` + 去重后只允许 `il_plugin_entry` | 见 §3 命令；用于手工/CI 校验 |
 | §5 单测与集成 | 22 个 `cc_test`：abi 2、core 7、data 1、plugin 2、testkit 1、server 4（http/control/ws/integration）、cli 2（config/runtime）、cpu_proc 2、其余 1 | `//src/**/*_test` |
 | §5 端到端 | `src/cli/e2e_cpu.py`（真实 serve → enable → WS → PATCH → disable）；短压测脚本 `loadgen.py` | `src/cli/e2e_cpu.py`、`src/cli/loadgen.py` |

@@ -108,7 +108,7 @@ illuminator version
 
 ## 编写插件
 
-- **构建**：用 `//build:plugin.bzl` 的 `plugin_so(name, srcs, deps = ["//src/abi:il_plugin"])`，自动加 `-fvisibility=hidden -fno-exceptions -fno-rtti` 与 `--no-undefined`，产物为 `<name>.so`。
+- **构建**：用 [`build/plugin.bzl`](build/plugin.bzl) 的 `plugin_so(name, srcs, deps = ["//src/abi:il_plugin"])`，自动加 `-fvisibility=hidden -fno-exceptions -fno-rtti` 与非 sanitizer 构建的 `--no-undefined`（ASan/TSan 下关闭，因为运行时符号由宿主可执行文件提供），产物为 `<name>.so`。
 - **ABI 契约**：`il_plugin_entry()` 是唯一导出符号，描述符自带 `config_schema_json`/`metric_schema_json`/`ui_schema_json`；细节见 [02-plugin-abi.md](docs/architecture/02-plugin-abi.md)。
 - **示例**：`src/plugins/cpu_proc/` 是完整的参考实现（C11 + `proc_stat.c` 解析 + fixture 单测）。
 - **接入**：把 `.so` 放到 `plugin_dirs` 中的目录（默认 `./plugins`），重启后 Catalog 扫描发现；`/features` 会自动出现对应条目（一期 `feature.id == plugin_id`）。

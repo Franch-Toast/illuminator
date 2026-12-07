@@ -37,6 +37,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 /data/
+plugins/
 
 # User configuration (use illuminator.yaml.example as template)
 illuminator.yaml
