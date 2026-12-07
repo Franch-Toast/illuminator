@@ -164,7 +164,7 @@ Complete(slot):                             # 任务返回后由 worker 调用
 | 单步时间 | 300 µs | `scheduler.step_budget_us` | 传给 `step(inst, budget_us, out_flags)` |
 | 单步字节 | 64 KiB | `scheduler.step_budget_bytes` | 本步可写入 arena 的上限；超出 `batch_*` 返回 `IL_ERR_BACKPRESSURE` |
 
-- 预算是**协作式**的：宿主只能把 `budget_us` 告诉插件，插件在 `step()` 内自查并提前返回；宿主在 `step()` 返回后才会计时。**同步 C 调用无法被抢占**，这是本设计的已知边界（见 §7、ADR-006）。
+- 预算是**协作式**的：宿主只能把 `budget_us` 告诉插件，插件在 `step()` 内自查并提前返回；宿主在 `step()` 返回后才会计时。**同步 C 调用无法被抢占**，这是本设计的已知边界（见 §7、[ADR-006](../../.agents/notes/implemented/architecture/2026-11-26-adr-006-cooperative-step-budget.md)）。
 - 预算耗尽不算错误：未用完的 tick 直接结束，下一周期重新调度。
 - `IL_STEP_MORE` 位在 ABI 中保留（`il_step_flag`），但**一期调度器不实现多 turn 续跑**：插件返回该位置位时，调度器记录一次 `step_more_ignored` 计数、按「本步已完成」处理、重新入队到 band 尾。二期若要支持续跑，只需改调度器而不用改 ABI。
 - 每实例记录 `step_us_ewma`、`step_overruns`、`budget_exhausted`，经 REST 快照暴露。

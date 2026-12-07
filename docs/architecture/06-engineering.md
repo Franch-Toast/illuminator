@@ -130,7 +130,7 @@ nm -D --defined-only bazel-bin/src/plugins/cpu_proc/cpu_proc.so \
 
 
 
-一期范围不含 `cpu_ebpf`（[ADR-004](07-decisions.md)），本节的 `bpf_skeleton` 与 `--config=ebpf` 只作为二期方案记录；当前 `build/` 下只有 `plugin.bzl`，`src/plugins/` 下只有 `cpu_proc`。
+一期范围不含 `cpu_ebpf`（[ADR-004](../../.agents/notes/implemented/feature/2026-11-26-adr-004-phase-one-scope.md)），本节的 `bpf_skeleton` 与 `--config=ebpf` 只作为二期方案记录；当前 `build/` 下只有 `plugin.bzl`，`src/plugins/` 下只有 `cpu_proc`。
 
 目标（二期）：**默认构建不依赖 bpftool / clang-17 / 内核头**，CI 普通 job 仍可完整构建与测试。
 

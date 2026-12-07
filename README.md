@@ -60,6 +60,20 @@ VITE_MOCK=1 pnpm -C web dev
 
 `//web:dist` 与消费它的 `//src/server:web_assets` 都带 `no-sandbox` + `requires-network` 标签，在沙箱内调用 `pnpm install`，**不是 hermetic 构建**；无网 CI 用 `//src/server:web_assets_stub`。
 
+## 开发决策笔记
+
+项目约定见 [AGENTS.md](AGENTS.md)。重要改动前先查 [`.agents/notes/`](.agents/notes/) 中的历史取舍，和相关代码一起维护现行决定。Codex 用 `$write-notes-like-deepseek`，Claude Code 用 `/write-notes-like-deepseek`。可以接着写「先查 WS v2 的现行笔记与源码，列出 RESYNC 必须维持的时序，再评估新方案。」
+
+首次检出，或切换到更新了 Skill 版本的分支后，在仓库根目录同步 Git 子模块。
+
+```bash
+git submodule update --init -- .agents/vendor/write-notes-like-deepseek
+```
+
+从仓库根目录运行 `scripts/verify_notes.sh` 校验笔记。Node 24 可以直接运行项目内 TypeScript，Node 20 或 22 使用固定版本的 `tsx`。
+
+升级 Skill 时运行 `git submodule update --remote -- .agents/vendor/write-notes-like-deepseek`。核对上游改动并跑过笔记校验后，将子模块的新提交指针纳入 PR。
+
 ## 运行
 
 ```bash

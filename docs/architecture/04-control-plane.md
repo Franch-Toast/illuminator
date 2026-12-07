@@ -17,7 +17,7 @@
 | 请求上限 | 请求体 ≤ 1 MiB，头部 ≤ 16 KiB；超限 413 |
 | 超时 | 读超时 15 s，写超时 15 s；WS 心跳 5 s，15 s 未回 PONG 关闭 |
 
-不采用 `cpp-httplib`（WS 每连接一线程、无背压查询）与 `uWebSockets`（不在 BCR、需要 C++20）。理由见 ADR-002。
+HTTP/WS 传输库的备选与取舍见 [ADR-002](../../.agents/notes/implemented/architecture/2026-11-26-adr-002-beast-asio-transport.md)。
 
 **线程归属**：HTTP handler 运行在 server 线程，**不得**直接触碰 Scheduler/Catalog 内部状态；所有变更请求封装为命令投递给 management 线程，handler 只返回 202 + operation id。默认线程总数为 9（Reactor 设计车道未启动，见 [01 §2](01-runtime.md)）。
 

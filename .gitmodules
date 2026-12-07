@@ -1,0 +1,3 @@
+[submodule "write-notes-like-deepseek"]
+	path = .agents/vendor/write-notes-like-deepseek
+	url = https://github.com/Franch-Toast/write-notes-like-deepseek.git
