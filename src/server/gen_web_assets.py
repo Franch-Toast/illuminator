@@ -4,6 +4,8 @@ import json
 import mimetypes
 import sys
 import tarfile
+
+# Note:.agents/notes/implemented/process/2026-11-26-adr-003-frontend-build-and-packaging.md
 with tarfile.open(sys.argv[1]) as archive, open(sys.argv[2], 'w') as out:
     out.write('#include "src/server/static_assets.h"\nnamespace illuminator::server {\nconst std::vector<Asset>& embedded_assets() { static const std::vector<Asset> assets={\n')
     for member in sorted(archive.getmembers(), key=lambda m: m.name):

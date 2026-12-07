@@ -63,6 +63,7 @@ void MetricStore::erase(uint32_t stream) {
     }
     l1_ready.notify_one();
 }
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-014-host-side-aggregation.md
 void MetricStore::run() {
     while (true) {
         Item item;
@@ -98,6 +99,7 @@ void MetricStore::run() {
                 ++dropped_batches;
                 continue;
             }
+            // Note:.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md
             data::Codec::translate_timestamps(b.mutable_data(), b.size(),
                                               steady_anchor, epoch_anchor);
             ++consumed_batches;

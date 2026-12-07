@@ -233,6 +233,7 @@ class Session : public Peer, public std::enable_shared_from_this<Session> {
         if (!building_dictionary_)
             write();
     }
+    // Note:.agents/notes/implemented/architecture/2026-11-26-adr-011-series-dictionary-columnar-data.md
     void full_dictionary() {
         building_dictionary_ = true;
         known_.clear();
@@ -363,6 +364,7 @@ class Session : public Peer, public std::enable_shared_from_this<Session> {
             self->cadence();
         });
     }
+    // Note:.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md
     void write() {
         if (current_)
             return;

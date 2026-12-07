@@ -260,6 +260,7 @@ Lifecycle::StepResult Lifecycle::step(uint64_t expected,
     const auto abi_result =
         descriptor_.step(instance_, budget.max_step_us, &result.flags);
     result.bytes_written = call.bytes_written();
+    // Note:.agents/notes/implemented/architecture/2026-11-26-adr-006-cooperative-step-budget.md
     if (result.flags & IL_STEP_MORE)
         step_more_ignored_.fetch_add(1);
     if (abi_result.code != IL_OK) {

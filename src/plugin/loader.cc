@@ -255,6 +255,7 @@ Status Loader::unload_path(std::string path) {
     return Status::Ok();
 }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-013-in-process-plugins.md
 Status Loader::open(const std::string& path, Library** library) {
     for (auto& [key, loaded] : libraries_) {
         if (loaded.entry.path != path)
@@ -461,6 +462,7 @@ Status Loader::collect() {
     return collect(false);
 }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-001-plugin-unload-auto.md
 Status Loader::collect(bool shutdown) {
     if (!on_management())
         return wrong_lane();

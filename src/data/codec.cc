@@ -109,6 +109,7 @@ uint64_t Codec::chunk_bytes(uint32_t count, uint32_t value_words,
            words * 8;
 }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-011-series-dictionary-columnar-data.md
 Status Codec::encode(const ChunkInput* chunks, size_t count, uint32_t flags,
                      uint8_t* output, size_t capacity,
                      size_t* written) noexcept {

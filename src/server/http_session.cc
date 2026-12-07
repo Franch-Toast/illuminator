@@ -48,6 +48,7 @@ class Session : public std::enable_shared_from_this<Session> {
             return;
         auto req = parser_->release();
         const std::string target(req.target());
+        // Note:.agents/notes/implemented/architecture/2026-11-26-adr-012-rest-control-ws-data.md
         if (hub_ && target == "/api/v1/stream" &&
             beast::websocket::is_upgrade(req)) {
             stream_.expires_never();

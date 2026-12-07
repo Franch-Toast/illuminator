@@ -62,6 +62,7 @@ void Aggregator::Window::advance(uint64_t ts) {
         flush();
 }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-014-host-side-aggregation.md
 CounterRate Aggregator::counter_rate(uint64_t previous_ts, uint64_t previous,
                                      uint64_t ts, uint64_t value) noexcept {
     if (ts <= previous_ts)

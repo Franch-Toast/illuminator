@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 
+# Note:.agents/notes/implemented/process/2026-12-07-ci-bazel-pin-and-plugin-tooling.md
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, type=Path)

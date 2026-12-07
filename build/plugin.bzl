@@ -22,6 +22,7 @@ def plugin_so(name, srcs, deps = [], visibility = None, **kwargs):
         linkopts = linkopts + select({
             # Sanitizer runtimes resolve their report symbols in the host
             # executable, so a linkshared plugin cannot satisfy --no-undefined.
+            # Note:.agents/notes/implemented/process/2026-12-07-ci-bazel-pin-and-plugin-tooling.md
             "//:il_san_linux": [],
             "//:linux": ["-Wl,--no-undefined"],
             "//conditions:default": [],

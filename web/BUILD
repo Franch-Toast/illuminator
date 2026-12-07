@@ -2,6 +2,7 @@
 # time and Node/pnpm come from PATH. requires-network/no-sandbox are intentional.
 # Follow-up: model the locked npm graph and Node/pnpm toolchains as Bazel inputs
 # (e.g. rules_js), then remove network access and no-sandbox from this rule.
+# Note:.agents/notes/implemented/process/2026-11-26-adr-003-frontend-build-and-packaging.md
 genrule(
     name = "dist",
     srcs = glob(

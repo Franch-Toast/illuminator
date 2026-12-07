@@ -32,6 +32,7 @@ void SchedulerRunner::execute(void* ptr) {
         0);
     (void)completed;
 }
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md
 bool SchedulerRunner::dispatch_one() {
     core::ScheduledWork work;
     if (!scheduler_.TryTake(&work))

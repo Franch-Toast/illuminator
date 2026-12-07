@@ -135,6 +135,7 @@ enum il_severity  { IL_SEV_INFO = 0, IL_SEV_WARN = 1, IL_SEV_ERROR = 2 };
 
 /* ---------- 插件描述符 ---------- */
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-009-c99-plugin-abi.md
 typedef struct il_plugin_v1 {
   /* --- 描述字段（create 之前由宿主读取） --- */
   uint32_t struct_size;      /* = sizeof(il_plugin_v1) */

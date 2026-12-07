@@ -121,6 +121,7 @@ struct Runtime::Impl {
         ~Timing() { stop(); }
     };
 
+    // Note:.agents/notes/implemented/architecture/2026-11-26-adr-008-fixed-execution-pools.md
     Impl(HostConfig c, std::shared_ptr<Publication> output)
         : config(std::move(c)),
           commands(config.max_pending_ops,

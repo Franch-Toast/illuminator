@@ -144,6 +144,7 @@ export function JsonPanel({ panel }: PanelProps) {
 
 function FlamegraphPanel() { return <p className="muted">火焰图面板已注册，等待 profile 数据源。</p> }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-015-schema-driven-panels.md
 export const panelRegistry = new Map<string, ComponentType<PanelProps>>([
   ['timeseries', TimeSeriesPanel], ['heatmap', HeatmapPanel], ['stat', StatPanel], ['gauge', AggregatePanel],
   ['flamegraph', FlamegraphPanel], ['table', TablePanel], ['list', TablePanel], ['bar', AggregatePanel], ['pie', AggregatePanel],

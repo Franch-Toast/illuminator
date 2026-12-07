@@ -24,6 +24,7 @@ struct SeriesRegistry::State {
 
     Limits limits;
     std::mutex mutex;
+    // Note:.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md
     uint64_t next_id = 1;
     std::atomic<uint32_t> live{0};
 };
@@ -90,6 +91,7 @@ const SeriesEntry* SeriesRegistry::Instance::find(uint32_t id) const noexcept {
     return it == entries->end() || (*it)->id != id ? nullptr : it->get();
 }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-011-series-dictionary-columnar-data.md
 core::Status SeriesRegistry::Instance::series(il_str metric, const il_str* keys,
                                               const il_str* vals,
                                               uint32_t count, uint8_t type,

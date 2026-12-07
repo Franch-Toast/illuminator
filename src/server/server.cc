@@ -4,6 +4,7 @@
 #include <boost/asio.hpp>
 #include <thread>
 namespace illuminator::server {
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-002-beast-asio-transport.md
 struct Server::Impl {
     boost::asio::io_context io;
     boost::asio::ip::tcp::acceptor acceptor{boost::asio::make_strand(io)};

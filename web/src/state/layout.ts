@@ -1,4 +1,6 @@
 import type { PanelSpec } from '../api/types'
+
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-015-schema-driven-panels.md
 export const layoutVersion = 2
 export const layoutKey = (featureId: string) => `il.layout.feature.${featureId}`
 interface SavedPanel { id: string; span: number; order: number; hidden?: boolean; height?: 'small' | 'medium' | 'large' }

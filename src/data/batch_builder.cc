@@ -301,6 +301,7 @@ il_status BatchBuilder::append_event(void* token) noexcept {
     return error(IL_ERR_UNSUPPORTED, "plugin events are reserved in v1.0");
 }
 
+// Note:.agents/notes/implemented/architecture/2026-11-26-adr-010-host-owned-batch-arena.md
 il_status BatchBuilder::commit(void* token) noexcept {
     auto* active = find(token);
     if (!active)

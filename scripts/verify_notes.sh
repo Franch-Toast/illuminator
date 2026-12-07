@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
+# Note:.agents/notes/implemented/process/2026-12-07-project-decision-notes.md
 export AGENT_NOTE_ROOT=.agents/notes
 if [[ ! -d "$AGENT_NOTE_ROOT" ]]; then
     echo "Agent Note directory missing: $AGENT_NOTE_ROOT" >&2
