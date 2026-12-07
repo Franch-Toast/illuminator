@@ -12,11 +12,11 @@ Status: implemented
 - 原生 `py_binary` 在 Bazel 9 中被移除，`tools/BUILD` 加载即报 `name 'py_binary' is not defined`，`deps()` 查询退出 7，构建报 `no such target '//tools:json_to_c_header'`。
 - `build/plugin.bzl` 对所有 Linux 插件目标加 `-Wl,--no-undefined`，而 ASan/TSan 运行时的 `__asan_report_*`/TSan 符号由宿主可执行文件提供，`linkshared` 的 `.so` 无法解析，sanitizer job 即使越过前两关也会链接失败。
 
-钉住 Bazel 后，GCC 任务的断言将 `bazel 7.6.1` 当成版本不符。依赖策略任务在最小 Ubuntu 20.04 容器中查询插件的传递依赖，Bazel 因缺少 GCC 无法初始化 C++ 工具链并退出 7。同轮 CI 的 TSan 在预留影子内存时失败，排查依赖测试日志。 [CI 运行记录](https://github.com/Franch-Toast/illuminator/actions/runs/47829653203) · [TSan 运行器决策](2026-12-07-tsan-runner-address-layout.md)
+钉住 Bazel 后，GCC 任务的版本断言仍出现误报。Bazelisk v1.22.0 执行 `bazel version --gnu_format` 时，会在 `bazel 7.6.1` 前额外输出自己的版本行。依赖策略任务在最小 Ubuntu 20.04 容器中查询插件的传递依赖，Bazel 因缺少 GCC 无法初始化 C++ 工具链并退出 7。TSan 在预留影子内存时失败，排查依赖测试日志。 [最初的 CI 失败](https://github.com/Franch-Toast/illuminator/actions/runs/47829653203) · [Bazelisk 断言失败](https://github.com/Franch-Toast/illuminator/actions/runs/47868876244/job/146802552211) · [TSan 运行器决策](2026-12-07-tsan-runner-address-layout.md)
 
 ## Decision
 
-1. **显式钉版本**。`.github/workflows/{ci,ebpf,release}.yml` 顶层设置 `USE_BAZEL_VERSION: "7.6.1"`。`ci.yml` 将 `bazel version --gnu_format` 的完整输出与 `bazel ${USE_BAZEL_VERSION}` 比较，失败时打印期望值和实际值。`BAZEL_VERSION` 用于缓存 key。
+1. **显式钉版本**。`.github/workflows/{ci,ebpf,release}.yml` 顶层设置 `USE_BAZEL_VERSION: "7.6.1"`。`ci.yml` 用 `bazel --version` 取得 Bazel 版本行并与 `bazel ${USE_BAZEL_VERSION}` 比较，失败时打印期望值和实际值。`BAZEL_VERSION` 用于缓存 key。
 2. **去掉原生 `py_binary`**：`tools/BUILD` 用 `exports_files(["json_to_c_header.py"])` 暴露脚本，`src/plugins/cpu_proc/BUILD` 的 genrule 改为 `python3 $(location //tools:json_to_c_header.py) ...`，`tools` 属性引用该文件。构建期工具不再依赖 Bazel 的 Python 规则，7/8/9 均可用。
 3. **sanitizer 下关闭符号完整性检查**：根 `BUILD` 新增 `//:linux` 与 `//:il_san_linux` 两个 `config_setting`（后者是前者的严格特化）；`.bazelrc` 的 `build:asan`/`build:tsan` 追加 `--define=il_san=1`；`plugin_so` 的 select 在 `//:il_san_linux` 下传空 linkopts，非 sanitizer 构建仍保留 `-Wl,--no-undefined`。
 4. **依赖策略任务安装编译工具链**。两项依赖校验在安装 `build-essential` 后执行。Bazel 的 `deps()` 会加载工具链目标以计算传递依赖。
@@ -30,7 +30,7 @@ Status: implemented
 - **只靠 `.bazelversion` 钉版本**：这正是本次失效点。bazelisk 找不到文件时静默回退 latest，没有断言时失败信息指向 `py_binary` 而非版本漂移。
 - **只钉版本、不迁移 `py_binary`**：版本断言能救当下，但 Bazel 9 起该规则不存在，升级即复发。
 - **全局删除 `--no-undefined`**：sanitizer 能过，但非 sanitizer 构建失去插件 `.so` 的链接期未定义符号检查，与 ABI 边界校验的目标冲突。
-- **用 `grep -Fxq` 匹配完整 GNU 版本行**可以只改一行。显式比较还能在版本不符时同时打印期望值和实际值，便于从安装步骤直接定位。
+- **用 `grep -Fxq` 从 GNU 版本输出中匹配 Bazel 版本行**可以忽略 Bazelisk 横幅。使用 `bazel --version` 可直接得到单行版本，保留期望值与实际值对照，也省去筛选横幅的步骤。
 
 ## Consequences
 
@@ -50,4 +50,4 @@ Status: implemented
 - `bazel aquery //src/plugins/cpu_proc:cpu_proc.so`：asan/tsan 链接参数含 `-fsanitize=...` 且不含 `--no-undefined`；`--config=ci` 仍含 `-Wl,--no-undefined`。
 - `scripts/check_plugin_deps.sh`、`scripts/check_architecture_deps.sh`、`scripts/check_ci_targets.sh` 均通过。 [工程文档](../../../../docs/architecture/06-engineering.md)
 - 在与 CI 相同的最小 Ubuntu 20.04 容器里，插件依赖校验先复现缺失 GCC 的退出码 7。补装 `build-essential` 后，插件和架构依赖校验均通过。
-- 独立执行 CI 的版本断言时，Bazel 7.6.1 通过，期望版本设为 7.6.2 时退出 1。模拟 Bazel 测试退出 3 时，测试步骤记录输出并以 3 退出。
+- 使用 CI 下载的 Bazelisk v1.22.0 执行版本断言，确认 `bazel --version` 只输出 `bazel 7.6.1`，断言通过。期望版本设为 7.6.2 时，断言打印实际版本并退出 1。模拟 Bazel 测试退出 3 时，测试步骤记录输出并以 3 退出。

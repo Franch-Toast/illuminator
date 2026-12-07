@@ -46,7 +46,7 @@ jobs:
             "https://github.com/bazelbuild/bazelisk/releases/download/v1.22.0/bazelisk-linux-amd64"
           chmod +x /usr/local/bin/bazel
           expected_version="bazel ${USE_BAZEL_VERSION}"
-          actual_version=$(bazel version --gnu_format)
+          actual_version=$(bazel --version)
           if [ "$actual_version" != "$expected_version" ]; then
             printf 'Expected %s, got %s\n' "$expected_version" "$actual_version" >&2
             exit 1
@@ -147,8 +147,8 @@ jobs:
         if: matrix.sanitizer == 'tsan'
         run: |
           # Note:.agents/notes/implemented/process/2026-12-07-tsan-runner-address-layout.md
-          sysctl vm.mmap_rnd_bits
-          sudo sysctl -w vm.mmap_rnd_bits=28
+          sudo -n sysctl vm.mmap_rnd_bits
+          sudo -n sysctl -w vm.mmap_rnd_bits=28
 
       - name: Test with ${{ matrix.sanitizer }}
         id: sanitizer-test
