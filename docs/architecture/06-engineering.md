@@ -18,6 +18,8 @@
 | YAML | yaml-cpp 0.9（BCR） | `illuminator.yaml` |
 | HTTP/WS | Boost.Beast + Asio 1.90.0（BCR `boost.beast`） | 见 04 |
 
+主 CI、eBPF 和发布工作流都用 `USE_BAZEL_VERSION` 显式选择 Bazel 版本。`BAZEL_VERSION` 用于 CI 缓存，Bazelisk 从 `USE_BAZEL_VERSION` 或 `.bazelversion` 选择版本，未找到配置时可能回退到最新版。主 CI 用 `bazel --version` 断言实际版本，让版本漂移在构建前暴露。
+
 ## 2. 包与目标
 
 | 目录 | 主要目标 | 类型 |
@@ -37,6 +39,8 @@
 | `src/testkit` | `:testkit`（FakeHost/ManualClock/ScriptedReactor/fixture `.so`） | `//src/plugins:__subpackages__, //src/...:*_test` |
 | `web` | `:dist`（genrule）、`:web_assets`（生成的 `cc_library`，`manual`） | `//src/server` |
 | `tools` | `:json_to_c_header.py`（JSON → C 头文件脚本，genrule 以 `python3` 调用） | `//src/plugins/...` |
+
+schema 生成脚本只依赖 Python 标准库。构建用 `exports_files` 暴露脚本，由 genrule 调用 CI 已提供的 `python3`。为单个脚本引入 `rules_python` 会增加 BCR 依赖和下载，旧版 Bazel 的原生 `py_binary` 在 Bazel 9 已移除。
 
 ### 2.1 依赖边界（CI 强制）
 
@@ -137,7 +141,7 @@ nm -D --defined-only bazel-bin/src/plugins/cpu_proc/cpu_proc.so \
 
 
 
-一期范围不含 `cpu_ebpf`（[ADR-004](../../.agents/notes/implemented/feature/2026-11-26-adr-004-phase-one-scope.md)），本节的 `bpf_skeleton` 与 `--config=ebpf` 只作为二期方案记录；当前 `build/` 下只有 `plugin.bzl`，`src/plugins/` 下只有 `cpu_proc`。
+`cpu_ebpf` 留待后续接入。`bpf_skeleton` 与 `--config=ebpf` 是二期方案，当前实际采集插件为 `cpu_proc`。eBPF 工作流找不到 `cpu_ebpf` 目标时跳过编译和测试。[一期目标](README.md#21-目标一期必须达成) · [eBPF 工作流](../../.github/workflows/ebpf.yml)
 
 目标（二期）：**默认构建不依赖 bpftool / clang-17 / 内核头**，CI 普通 job 仍可完整构建与测试。
 
@@ -260,7 +264,7 @@ deps-policy:
       run: scripts/check_plugin_deps.sh
 ```
 
-脚本对 `//src/plugins/...` 生效：现在有 `cpu_proc`，依赖白名单开始实际拦截。
+插件依赖白名单对 `//src/plugins/...` 生效。任务先安装 `build-essential`，因为 Bazel 查询插件的传递依赖时会初始化 C++ 工具链，即使步骤本身只运行 `bazel query`。
 
 ### job 5：`frontend`
 

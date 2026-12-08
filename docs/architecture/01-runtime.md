@@ -33,7 +33,7 @@
 
 实际线程数 = `compute_threads + blocking_threads + server_threads + 1(management) + 1(timing) + 1(L1)`，默认 **9**。WS 连接数不影响线程数（每连接只有 strand 与有界队列）。**与实例数无关**。
 
-> 实现取舍：当前 `src/runtime/runtime.cc` 没有启动 `core::Reactor`，timerfd 由 timing 车道以 1 ms 周期调用 `DispatchDue` 驱动；`Reactor` 类与 one-shot/rearm 语义仍在 `//src/core/platform/posix` 中可用，留给需要 epoll 事件源（如 inotify）的路径。该差异记在文末状态表。
+> 当前 `src/runtime/runtime.cc` 的 timing 线程约每 1 ms 直接调用 `DispatchDue`。`core::Reactor` 及其 one-shot/rearm 语义供后续 epoll 事件源接线使用。线程车道与固定有界执行池的取舍见 [ADR-005](../../.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md)。
 
 ### 2.1 为什么不是「每插件一线程」
 
@@ -86,16 +86,15 @@ TimerService
   └─ 字段：now_ns, next_deadline_ns
 ```
 
-- **不做时间轮**：实例数 < 1000，最小堆 `push/pop` 是 O(log n)，代码量约为时间轮的 1/4，边界用例（同 deadline、取消、重入）更少且更易测。时间轮留作后续，`TimerService` 接口与实现解耦。
-- **时钟**：一律 `CLOCK_MONOTONIC`。`system_ns()` 仅用于展示与 WS 帧时间戳换算，绝不用于调度。
-- **绝对截止时间**：每个定时器保存 `abs_deadline_ns`，触发后按 `period_ns` 推进 `abs_deadline_ns += period_ns`（不是 `now + period`），避免累积漂移。
-- **timerfd 设置**：每次都把 timerfd 重设为「堆顶 deadline - now」，用 `TFD_TIMER_ABSTIME`，精度 1 ms（`it_interval=0`，只做一次性到期）。
+- **最小堆**适用于千级定时器的设计规模，`push/pop` 为 `O(log n)`。分层时间轮的插入和到期处理可以做到 `O(1)`，级联、取消与跨槽行为需要更多验证。固定 tick 扫全表实现直接，每轮成本随定时器数量增长。保留 `TimerService` 接口，实测堆操作成为 CPU 热点时再评估时间轮。
+- **时钟和相位**使用 `CLOCK_MONOTONIC`。周期任务触发后，deadline 推进到原相位上第一个晚于当前时间的绝对截止时间，避免累积漂移。
+- **timerfd** 以 `TFD_TIMER_ABSTIME` 设置堆顶的绝对 deadline，`it_interval=0`。当前生产路径定时检查的粒度由 timing 线程约 1 ms 的休眠决定。
 
 ### 4.2 错过策略（misfire）
 
 | 策略 | 语义 | 用途 |
 |------|------|------|
-| `fire_once`（默认） | 落后 N 个周期时只补跑 1 次，随后把 deadline 重置到 `now + period` | 采集类指标：宁可少一个点，不要补出虚假历史 |
+| `fire_once`（默认） | 错过多个周期时只补跑 1 次，下一 deadline 保持原相位 | 适用于只需要当前样本的周期采集 |
 | `skip` | 落后即跳过本次，不补 | 对齐到固定窗口的批处理 |
 | `backfill` | 按 missed 次数补跑，但有 `max_backfill`（默认 8）上限 | 必须补齐的离散事件（一期默认不用） |
 
@@ -103,11 +102,11 @@ TimerService
 
 ### 4.3 tick 合并
 
-同一 Reactor tick 内到期的多个实例，合并为**一次** `Scheduler::enqueue_batch(ids)`，把 N 次唤醒压成 1 次 `epoll_wait` 返回 + 1 次 eventfd 写入。
+一次 `DispatchDue` 将到期的采样任务合并为一次 `Scheduler::EnqueueBatch`。调度器对同一实例保留最早的 deadline。
 
-- 合并只影响唤醒次数，不改变每实例的截止时间语义；
-- 合并后的批次内按 `(band, deadline)` 排序，保证同一 tick 内的处理顺序确定、可测试；
-- 每个实例同时最多存在 1 个「待处理 tick」标记，重复到期直接合并（不会排队成两个任务）。
+- 合并后的任务按优先级带、deadline 和实例槽位入队。
+- 每个实例最多保留一个待处理的定时任务。
+- `bazel test //src/core:timer_service_test //src/core:scheduler_test` 覆盖错过周期、相位、回调内取消和批量投递。
 
 ## 5. 调度器
 
@@ -371,7 +370,7 @@ Complete(slot):                             # 任务返回后由 worker 调用
 
 | 条目 | 归属 | 说明 |
 |------|------|------|
-| 独立 Reactor 线程（§2/§3） | 待定 | `core::Reactor` 未在 runtime 中启动；timerfd 由 timing 车道 1 ms 轮询驱动。语义未变（绝对 deadline + 合并投递），但 epoll 事件源（如 inotify）目前不走 Reactor |
+| 独立 Reactor 线程（§2/§3） | 待定 | timing 线程约每 1 ms 调用 `DispatchDue`，按绝对 deadline 合并投递。epoll 事件源仍待接线 |
 | inotify 事件源形态（§3、§4.3） | 已实现但非 Reactor 形态 | `Scanner` 用 `inotify_init1` + 500 ms 去抖，由 management 循环 `poll()`；容器不支持时告警并保留启动扫描（`src/runtime/scanner.cc`） |
 | 单 Reactor 1000 实例压测（V3） | 未验证 | 仅做 100 实例 × 1 Hz + 50 WS 短压测（0.305 核 / 32.5 MiB / 丢弃 0）；15 分钟 soak 未做 |
 | §10 中 `scheduler_serial_test`、`scheduler_fairness_test`、`timer_merge_test`、`shutdown_order_test` 等**目标名** | — | 语义已被实际目标覆盖，不为对齐文档另建空目标 |
@@ -381,7 +380,7 @@ Complete(slot):                             # 任务返回后由 worker 调用
 
 | 项 | 文档 | 实现 | 收口方 |
 |----|------|------|--------|
-| Reactor 车道 | §2/§3 为 1 个独立线程，epoll 驱动 timerfd | runtime 未启动 Reactor；timing 车道每 1 ms 调 `DispatchDue` 读取 timerfd | 文档已按实现标注；是否恢复 epoll 事件循环待裁决 |
+| Reactor 车道 | §2/§3 为 1 个独立线程，epoll 驱动 timerfd | timing 车道约每 1 ms 调用 `DispatchDue` 并检查堆顶 deadline | 是否接入 epoll 事件循环待裁决 |
 | 实例状态数量 | §8 画 12 个状态（含 Incompatible / Unloaded / Quarantined） | 实例态 9 种；`incompatible` 属库态，`unloaded`/`quarantined` 记为卸载结果而非状态 | 文档已按实现改写（§8） |
 | 背压限额的落地范围 | §6 描述为「每实例 inbox + 批次通道」 | 实现只有批次通道（`BatchPool::Account`），任务队列容量是编译期常量 `kTasksPerInstance` | 当前行为可接受；如需可配置随调度器调整 |
 | `Discovered` 态 | §8.1 作为独立「目录扫描发现」阶段 | `Lifecycle` 构造时即置 `kDiscovered`，`Load` 成功立刻迁到 `kLoaded`，该态只是短暂中间态 | plugin 层；当前行为可接受 |

@@ -21,6 +21,8 @@
 
 ### 2.1 目标（一期必须达成）
 
+一期集中验证新增采集插件能以低接入成本跑通宿主加载、采样、传输与展示。`cpu_proc` 作为端到端用例，持久化格式、栈采样与符号化、ESM 视图包的版本约束留待各自的设计和验收。
+
 1. **Linux 优先、跨平台可移植**：平台相关代码集中在 `src/core/platform/posix`，其余通过接口访问；非 Linux 平台提供返回 `kUnimplemented` 的桩实现，保证接口先行。
 2. **插件化监控组件**：同进程、版本化纯 C99 ABI 的 `.so`，只需新增一个目录 + 一个 BUILD 目标即可接入新的监控项。
 3. **热插拔**：实例级装载/卸载/重配在运行中完成；库级卸载按 `unload_policy` 决定是否真正 `dlclose`。
@@ -34,10 +36,10 @@
 |------|------|----------|
 | L3 持久化（`.ilr`/SQLite 落盘） | 一期价值低、格式未定 | 保留 sink 插件 kind 与 `IL_KIND_SINK` 枚举位 |
 | 前端 ESM 视图插件热挂载 | 需要同源版本约束与沙箱设计，超出「布局可扩展」的最小要求 | `panelRegistry` + 未知 type 回落，二期再引入 ESM 包 |
-| 火焰图 / 栈采样可视化 | 需要 `profile` 类型的完整符号化链路 | ABI 已有 `IL_CAP_PROFILE`、数据模型已有 profile 编码 |
+| 火焰图 / 栈采样可视化 | 需要 `profile` 类型的完整符号化链路 | ABI 预留 `IL_CAP_PROFILE` 和 `IL_TYPE_PROFILE`，数据模型预留 profile 编码 |
 | 进程隔离 / 崩溃隔离 | 同进程 ABI 解决的是 ABI 与所有权边界，不是故障隔离 | ABI 全部 POD、batch 是自描述字节流，可原样搬到子进程 + 共享内存 ring |
 | 插件间依赖解析、通用 DAG 编排 | 一期只有 source 类插件 | `kind` 字段与 Catalog 索引已按 (id, abi_major, version) 设计 |
-| 多 Reactor 分片 | 千级实例下单 Reactor 的吞吐待验证 | 当前 runtime 由 timing 线程驱动定时器，见 [ADR-008](../../.agents/notes/implemented/architecture/2026-11-26-adr-008-fixed-execution-pools.md) |
+| 多 Reactor 分片 | 千级实例下单 Reactor 的吞吐待验证 | 当前 runtime 由 timing 线程驱动定时器，见 [ADR-005](../../.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md) |
 | 时间轮定时器 | 最小堆代码量小、易测 | `TimerService` 接口与实现解耦 |
 
 ## 3. 设计原则（硬不变量）
@@ -130,7 +132,7 @@ timing (1)    ──▶ TimerService::DispatchDue + watchdog 原子槽
 L1 (1)        ──▶ Aggregator::consume（单写者）→ 字典增量 → Hub::publish
 ```
 
-上图包含预留的 Reactor 车道。当前 runtime 的默认执行车道为 compute 2 + blocking 2 + server 2 + management 1 + timing 1 + L1 1，共 9 个工作线程，另有进程主线程。WS 连接不占独立线程：每连接一个 asio strand，同一时刻只有一个在途 `async_write`（见 [运行时](01-runtime.md)与 [ADR-016](../../.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md)）。
+上图包含预留的 Reactor 车道。当前 runtime 的默认执行车道为 compute 2 + blocking 2 + server 2 + management 1 + timing 1 + L1 1，共 9 个工作线程，另有进程主线程。WS 连接共用 server 线程，每连接一个 asio strand，同一时刻只有一个在途 `async_write`。[运行时](01-runtime.md) · [ADR-012](../../.agents/notes/implemented/architecture/2026-11-26-adr-012-rest-control-ws-data.md)
 
 车道划分与理由见 [ADR-005](../../.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md)。
 
@@ -170,7 +172,7 @@ L1 (1)        ──▶ Aggregator::consume（单写者）→ 字典增量 → H
 | 编号 | 决策 | 详述 |
 |------|------|------|
 | ABI-1 | 纯 C99 ABI，唯一导出 `il_plugin_entry()`，`struct_size` + `abi_major/minor` 协商 | [02-plugin-abi.md](02-plugin-abi.md) |
-| RT-1 | 固定有界执行池，当前由 timing 线程驱动定时器 | [ADR-008](../../.agents/notes/implemented/architecture/2026-11-26-adr-008-fixed-execution-pools.md) |
+| RT-1 | 固定有界执行池，当前由 timing 线程驱动定时器 | [ADR-005](../../.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md) |
 | RT-2 | compute（含 blocking 子池）、server、management、timing、L1；独立 Reactor 是设计预留 | [ADR-005](../../.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md) |
 | RT-3 | timerfd + 用户态最小堆，`CLOCK_MONOTONIC`，默认 `fire_once` | [01-runtime.md](01-runtime.md) |
 | RT-4 | 协作式预算 300 µs / 64 KiB，保留 `IL_STEP_MORE` 但不实现多 turn 续跑 | [01-runtime.md](01-runtime.md) |
@@ -182,7 +184,7 @@ L1 (1)        ──▶ Aggregator::consume（单写者）→ 字典增量 → H
 | PL-1 | 卸载策略 `auto`：引用计数归零 + 5 s 宽限 + in-flight==0 才真 `dlclose`，失败降级 quarantine | [02-plugin-abi.md](02-plugin-abi.md) |
 | SV-1 | Boost.Beast + asio（BCR 1.90.0），单 io_context，自管每连接有界写队列；每连接一个 strand + 单在途 `async_write` | [04-control-plane.md](04-control-plane.md) |
 | FE-1 | pnpm 独立构建 + Bazel genrule 打包 dist 嵌入二进制，不引入 aspect_rules_js | [05-frontend.md](05-frontend.md) / [06-engineering.md](06-engineering.md) |
-| SC-1 | 一期通过核心运行时、ABI、数据模型、REST/WS、React 与 `cpu_proc` 验证端到端接入 | [ADR-004](../../.agents/notes/implemented/feature/2026-11-26-adr-004-phase-one-scope.md) |
+| SC-1 | 一期通过核心运行时、ABI、数据模型、REST/WS、React 与 `cpu_proc` 验证端到端接入 | [一期目标](#21-目标一期必须达成) |
 
 需要判断设计取舍时，按主题或 `ADR-xxx` 检索[项目决策笔记](../../.agents/notes/)。维护流程见 [AGENTS.md](../../AGENTS.md)。
 

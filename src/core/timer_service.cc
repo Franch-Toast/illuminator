@@ -4,7 +4,7 @@
 
 namespace illuminator::core {
 
-// Note:.agents/notes/implemented/architecture/2026-11-26-adr-007-timerfd-min-heap.md
+// See docs/architecture/01-runtime.md, timer design.
 TimerService::TimerService(Clock& clock, TimerFd& timer_fd, size_t capacity)
     : clock_(clock), timer_fd_(timer_fd), capacity_(capacity) {
     heap_.reserve(capacity_);

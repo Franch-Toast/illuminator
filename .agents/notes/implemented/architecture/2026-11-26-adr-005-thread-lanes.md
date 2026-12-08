@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-compute 车道下设独立的 blocking 子池，按 `IL_CAP_BLOCKING_STEP` 路由。server 使用固定线程池，management 串行处理生命周期，另有专用 timing 与 L1 线程。四类车道的原设计预留 Reactor，当前 runtime 由 timing 车道驱动 `TimerService`；独立 Reactor 线程仍待裁决，见 [ADR-008](2026-11-26-adr-008-fixed-execution-pools.md)。
+宿主使用固定大小的 compute、blocking 和 server 线程池。compute 与 blocking 各自使用有界队列，按 `IL_CAP_BLOCKING_STEP` 路由。调度器用优先级带、带内轮转和协作式预算管理执行机会，并通过实例闸门保证每实例最多一个在途任务。management 串行处理生命周期，timing 驱动 `TimerService`，L1 消费采样批次。生产 runtime 预留 Reactor 车道，epoll 事件源的接线仍待裁决。插件进程边界见 [ADR-013](2026-11-26-adr-013-in-process-plugins.md)。
 
 ## Alternatives considered
 
@@ -18,8 +18,8 @@ compute 车道下设独立的 blocking 子池，按 `IL_CAP_BLOCKING_STEP` 路�
 
 ## Consequences
 
-活跃插件实例数与 WS 连接数都不直接决定线程数。部署需要为 `compute_threads`、`blocking_threads`、`server_threads` 配额；能力位声明错误会造成误路由，watchdog 只能检测阻塞。
+宿主线程规模由部署配置决定。部署需要为 `compute_threads`、`blocking_threads`、`server_threads` 分配资源。能力位声明错误会造成误路由，watchdog 只能检测阻塞。参考目标负载下的吞吐、延迟与定时精度，判断是否需要接入或分片 Reactor。
 
 ## Verification
 
-从 [runtime 装配](../../../../src/runtime/runtime.cc)和 [scheduler runner](../../../../src/runtime/scheduler_runner.cc)核对启动线程和路由。`bazel test //src/core:thread_pool_test //src/runtime:runtime_test`。 [运行时规格](../../../../docs/architecture/01-runtime.md)
+`bazel test //src/core:thread_pool_test //src/core:scheduler_test //src/core:reactor_test //src/runtime:runtime_test`。Reactor 单测验证接口与事件语义，生产接线及千实例长时间压测仍待验证（V3）。[运行时装配](../../../../src/runtime/runtime.cc) · [调度路由](../../../../src/runtime/scheduler_runner.cc) · [运行时验证缺口](../../../../docs/architecture/01-runtime.md#未实现--未验证)

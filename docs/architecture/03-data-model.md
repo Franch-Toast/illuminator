@@ -158,6 +158,7 @@ padding：chunk 末尾补 0 到 8 字节边界；chunk_bytes 含 padding
 
 ### 5.1 L1 细节
 
+- **时间域**：内部采样使用 monotonic 时间，L1 以同一对 `steady_anchor_ns` 和 `epoch_anchor_ns` 对齐发布批次与查询历史。REST 指标查询和 WS 数据流对外使用 epoch ns。诊断及生命周期事件在 runtime 发布时转换。下游直接使用已经换算的时间戳。
 - **窗口**：`data.rollup_windows: [1, 10, 60]`（秒），对齐到 `epoch_ns / window`，窗口内聚合，窗口结束后写入 retention。
 - **retention**：每个 `(series, window)` 一个环形缓冲，容量 `retention_points`（默认 600）。满了覆盖最旧点，不阻塞写入。
 - **写入路径**：`batch_commit` 后由 worker 线程（或专门的聚合任务）消费，不在 Reactor 上做。

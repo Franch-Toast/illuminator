@@ -24,7 +24,7 @@ struct SeriesRegistry::State {
 
     Limits limits;
     std::mutex mutex;
-    // Note:.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md
+    // Note:.agents/notes/implemented/architecture/2026-11-26-adr-011-series-dictionary-columnar-data.md
     uint64_t next_id = 1;
     std::atomic<uint32_t> live{0};
 };

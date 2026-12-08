@@ -19,7 +19,7 @@ PosixTimerFd::~PosixTimerFd() {
         close(fd_);
 }
 
-// Note:.agents/notes/implemented/architecture/2026-11-26-adr-007-timerfd-min-heap.md
+// See docs/architecture/01-runtime.md, timer design.
 Status PosixTimerFd::ArmAt(uint64_t deadline_ns) noexcept {
     if (fd_ < 0)
         return status_;

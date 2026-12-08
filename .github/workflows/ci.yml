@@ -14,7 +14,7 @@ env:
   BAZEL_VERSION: "7.6.1"
   # bazelisk ignores BAZEL_VERSION; only USE_BAZEL_VERSION or .bazelversion pin.
   # Set explicitly so a missing checkout file cannot silently select latest.
-  # Note:.agents/notes/implemented/process/2026-12-07-ci-bazel-pin-and-plugin-tooling.md
+  # See docs/architecture/06-engineering.md, toolchain baseline.
   USE_BAZEL_VERSION: "7.6.1"
 
 jobs:

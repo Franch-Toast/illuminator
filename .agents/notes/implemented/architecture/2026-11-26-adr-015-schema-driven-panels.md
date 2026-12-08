@@ -17,7 +17,7 @@ Status: implemented
 
 ## Consequences
 
-声明已有可视化类型即可接入新指标，新的可视化能力需要注册组件。schema 成为插件契约，字段形状与面板数量受校验。原状态里的前端 64 KiB 字节上限仍未实现，ESM 视图插件留待后续。 [ADR-004](../feature/2026-11-26-adr-004-phase-one-scope.md)
+声明已有可视化类型即可接入新指标，新的可视化能力需要注册组件。schema 成为插件契约，字段形状与面板数量受校验。原状态里的前端 64 KiB 字节上限仍未实现，ESM 视图插件留待后续。[一期范围](../../../../docs/architecture/README.md#22-非目标一期明确不做)
 
 ## Verification
 

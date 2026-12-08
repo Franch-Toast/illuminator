@@ -257,7 +257,7 @@ static il_status stop(void* instance, uint32_t timeout_ms) {
 static void destroy(void* instance) { free(instance); }
 
 #define STRING_FIELD(text) {text, sizeof(text) - 1}
-// Note:.agents/notes/implemented/feature/2026-11-26-adr-004-phase-one-scope.md
+// See docs/architecture/06-engineering.md, cpu_proc plugin contract.
 static const il_plugin_v1 descriptor = {
     sizeof(il_plugin_v1), IL_ABI_MAJOR, IL_ABI_MINOR, IL_KIND_SOURCE, IL_CAP_PULL_STEP,
     STRING_FIELD("cpu_proc"), STRING_FIELD("CPU"), STRING_FIELD("1.0.0"),

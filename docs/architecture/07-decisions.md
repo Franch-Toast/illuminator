@@ -1,6 +1,6 @@
 # 07 · 原 ADR 链接
 
-这些决定已迁移至 [`.agents/notes/`](../../.agents/notes/)。下列标题保留旧链接的锚点，新增和变更决策按 [AGENTS.md](../../AGENTS.md) 维护。
+下列标题保留旧 ADR 的链接锚点，并指向承载相应决定的 Note 或架构文档。新增和变更决策按 [AGENTS.md](../../AGENTS.md) 维护。
 
 迁移前的原文保存在 Git 提交 `1f5726c`，可运行 `git show 1f5726c:docs/architecture/07-decisions.md` 查看。
 
@@ -18,7 +18,7 @@
 
 ## ADR-004 一期范围收窄
 
-[阅读 ADR-004 的决策笔记](../../.agents/notes/implemented/feature/2026-11-26-adr-004-phase-one-scope.md)
+[一期目标与范围](README.md#21-目标一期必须达成)
 
 ## ADR-005 四类线程车道
 
@@ -30,11 +30,11 @@
 
 ## ADR-007 定时器用 timerfd + 最小堆，不做时间轮
 
-[阅读 ADR-007 的决策笔记](../../.agents/notes/implemented/architecture/2026-11-26-adr-007-timerfd-min-heap.md)
+[定时器方案与取舍](01-runtime.md#4-定时器)
 
 ## ADR-008 单 Reactor + 固定有界池
 
-[阅读 ADR-008 的决策笔记](../../.agents/notes/implemented/architecture/2026-11-26-adr-008-fixed-execution-pools.md)
+[固定有界执行池与线程车道（ADR-005）](../../.agents/notes/implemented/architecture/2026-11-26-adr-005-thread-lanes.md)
 
 ## ADR-009 插件走纯 C99 ABI
 
@@ -66,4 +66,4 @@
 
 ## ADR-016 WS 每连接 strand + 单 `async_write`；对外统一 epoch ns；`series_id` 不复用
 
-[阅读 ADR-016 的决策笔记](../../.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md)
+[WS 写入与重同步（ADR-012）](../../.agents/notes/implemented/architecture/2026-11-26-adr-012-rest-control-ws-data.md) · [采样时间域（ADR-014）](../../.agents/notes/implemented/architecture/2026-11-26-adr-014-host-side-aggregation.md) · [series ID 生命周期（ADR-011）](../../.agents/notes/implemented/architecture/2026-11-26-adr-011-series-dictionary-columnar-data.md)

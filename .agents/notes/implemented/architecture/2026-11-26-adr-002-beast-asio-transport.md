@@ -8,7 +8,7 @@ REST 与 WS 需要在既有 BCR 和 C++ 工具链内运行。慢订阅者的积�
 
 ## Decision
 
-服务端用 BCR 的 Boost.Beast 和 Boost.Asio 1.90.0，将 HTTP/1.1 和 WS 放在同一 `io_context`，每连接自行维护有界写队列。项目优先控制发送背压；当前负载规模下，HTTP 解析吞吐也没有成为选型依据。单次写入的并发语义见 [ADR-016](2026-11-28-adr-016-ws-invariants.md)。
+服务端用 BCR 的 Boost.Beast 和 Boost.Asio 1.90.0，将 HTTP/1.1 和 WS 放在同一 `io_context`，每连接自行维护有界写队列。项目优先控制发送背压；当前负载规模下，HTTP 解析吞吐也没有成为选型依据。单次写入的并发语义见 [ADR-012](2026-11-26-adr-012-rest-control-ws-data.md)。
 
 ## Alternatives considered
 

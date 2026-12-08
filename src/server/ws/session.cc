@@ -364,7 +364,7 @@ class Session : public Peer, public std::enable_shared_from_this<Session> {
             self->cadence();
         });
     }
-    // Note:.agents/notes/implemented/architecture/2026-11-28-adr-016-ws-invariants.md
+    // Note:.agents/notes/implemented/architecture/2026-11-26-adr-012-rest-control-ws-data.md
     void write() {
         if (current_)
             return;
